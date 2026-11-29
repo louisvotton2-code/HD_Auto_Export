@@ -275,10 +275,16 @@ test.describe('public HTTP catalog against an isolated fixture API', () => {
     const warning = page.getByTestId('public-filter-unavailable');
     await expect(warning).toBeVisible();
     await fixture(request, 'put', 'state', { filtersUnavailable: false });
+    const reads: string[] = [];
+    page.on('request', (outgoing) => {
+      const path = new URL(outgoing.url()).pathname.replace(/\/$/, '');
+      if (path === '/api/v1/vehicles' || path === '/catalog-facets.json') reads.push(path);
+    });
     await warning.getByRole('link').click();
     await expect(page.locator('select[name="make"] option[value="alpha"]')).toHaveCount(1);
     await expect(page.locator('main [data-public-vehicle]')).toHaveCount(2);
     expect(new URL(page.url()).searchParams.get('page')).toBe('2');
+    expect(reads).toEqual(['/catalog-facets.json']);
   });
 
   test('publication, sold and archived status changes are visible without a website rebuild', async ({

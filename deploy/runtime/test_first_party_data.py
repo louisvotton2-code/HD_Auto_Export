@@ -45,7 +45,8 @@ class FirstPartySupplierFacets(unittest.TestCase):
 class FirstPartySupplierKeywordMatch(unittest.TestCase):
     def test_rebuildable_keyword_matches_and_readiness_are_excluded(self):
         tables = ('external_catalog_keyword_match', 'external_catalog_keyword_match_en',
-                  'external_catalog_keyword_match_ru', 'external_catalog_keyword_match_state')
+                  'external_catalog_keyword_match_ru', 'external_catalog_keyword_match_state',
+                  'external_catalog_keyword_match_zh', 'external_catalog_keyword_match_zh_state')
         options = data.dump_options()
         schema_gate = data._validate_supplier_tables_sql()
         measurement = data.measurement_sql()

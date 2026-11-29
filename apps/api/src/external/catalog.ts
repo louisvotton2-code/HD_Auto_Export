@@ -154,7 +154,7 @@ function toCard(row: CatalogRow, photos: ImageRow[], locale: Locale, priceView?:
 /** Escape LIKE metacharacters; query text always means a literal substring. */
 export const literalPattern = (text: string) => `%${text.replace(/[\\%_]/g, value => `\\${value}`)}%`;
 type CatalogMatchQuery = Omit<PublicFilterQuery,'projection'>;
-type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover';
+type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover'|'chinese-projection';
 const hasThreeSearchCharacters=(q:string)=>/[\p{L}\p{N}]{3}/u.test(q);
 
 export function isScopedShortKeywordSearch(query:CatalogMatchQuery) {
@@ -168,7 +168,18 @@ function needsExternalFilterRecord(query:CatalogMatchQuery) {
 }
 
 export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery):Promise<KeywordMatchMode> {
-  if(query.locale==='zh'||!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
+  if(query.locale==='zh') {
+    // Structured scopes can already use selective indexes on the source.
+    if(!isChineseHanPair(query)||matches(query).structured)return 'legacy';
+    // Preserve the authoritative read path while this independently verified
+    // projection is absent, being rebuilt, or disabled.
+    const state=await tx.query<{present:boolean}>(`SELECT
+      to_regclass('public.external_catalog_keyword_match_zh_state') IS NOT NULL AS present`);
+    if(!state.rows[0]?.present)return 'legacy';
+    const result=await tx.query<{ready:boolean}>('SELECT ready FROM public.external_catalog_keyword_match_zh_state WHERE id=1');
+    return result.rows[0]?.ready===true?'chinese-projection':'legacy';
+  }
+  if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
   const scoped=isScopedShortKeywordSearch(query);
   if(!scoped&&(!hasThreeSearchCharacters(query.q)||needsExternalFilterRecord(query)))return 'legacy';
   const result=await tx.query<{ready:boolean}>('SELECT ready FROM external_catalog_keyword_match_state WHERE id=1');
@@ -466,9 +477,10 @@ function matchSource(query:CatalogMatchQuery,match:ReturnType<typeof matches>,{
     return `${filterFrom(query,selected?'selected_filter':'external_catalog_filter',false)}${scopedSearchJoin(query,mode!=='legacy')}
       ${filterVisible}${match.where}${scope}`;
   }
-  if(mode==='projection') {
+  if(mode==='projection'||mode==='chinese-projection') {
     const search=match.search.replace('s.search_document','f.search_document');
-    return `FROM external_catalog_keyword_match f WHERE f.locale=$1::text${match.structured}${search}${scope}`;
+    const table=mode==='chinese-projection'?'public.external_catalog_keyword_match_zh':'external_catalog_keyword_match';
+    return `FROM ${table} f WHERE f.locale=$1::text${match.structured}${search}${scope}`;
   }
   if(match.indexedHan&&query.make&&!selected) {
     // Intersect two narrow ID sets before reading the matching filter rows.
@@ -498,10 +510,17 @@ function canUseExternalPowerYearGroups(query:CatalogMatchQuery) {
     && (!query.exportStatus||query.exportStatus==='all');
 }
 
-export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false) {
-  // Keep the direct ordered scan for deep pages, cursors and unindexed short searches.
-  return query.projection==='card' && query.page===1 && !query.cursor && !query.pagination && (query.sort??'newest')==='newest'
-    && Boolean(query.q && !externalInquiryNumber(query.q) && (indexedHan||/[\p{L}\p{N}]{3}/u.test(query.q)));
+export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
+  return query.projection==='card' && !query.cursor && !query.pagination && (query.sort??'newest')==='newest'
+    && (query.page-1)*query.pageSize<=48;
+}
+
+export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
+  // Reuse the compact match set on shallow offset pages. Without a verified
+  // projection, only the established first-page path fuses count and page.
+  return isShallowNumberedCardPage(query) && (query.page===1||mode==='projection'||mode==='chinese-projection')
+    && Boolean(query.q && !externalInquiryNumber(query.q)
+      && (indexedHan||mode==='chinese-projection'||hasThreeSearchCharacters(query.q)));
 }
 
 export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=false,mode:KeywordMatchMode='legacy'): Promise<number> {
@@ -548,12 +567,13 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
   ), `:'';
   const matched=`SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
     needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
-  const includeTotal=countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan);
+  const includeTotal=countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
   // A newest search can reuse exact matches for both the total and the page.
   // Keep the wide public projection out of the match set.
   // Known unscoped brand words often exceed the small probe. Use a larger
   // bound for their narrow ID/time rows, but keep the same literal predicate.
-  const matchLimit=includeTotal&&query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q})
+  const matchLimit=includeTotal&&(mode==='chinese-projection' ||
+    query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q}))
     ? 49_152 : maxCombinedSearchMatches;
   const selection=includeTotal?`SELECT f.* FROM matching f WHERE (SELECT total FROM totals)<=${matchLimit}`:matched;
   const order=numeric?`ORDER BY ${catalogOrder(column,'f.listing_id',sort)}`:filterOrdered;
@@ -573,7 +593,7 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
   }
   // Literal matches already prove that each picked listing has this locale in
   // the same snapshot. Avoid reopening its search row during result hydration.
-  const localeJoin=query.locale!=='zh'&&match.search?''
+  const localeJoin=(query.locale!=='zh'||mode==='chinese-projection')&&match.search?''
     :' JOIN external_catalog_search s ON s.listing_id=c.listing_id AND s.locale=$1::text';
   const page=`SELECT ${query.projection==='card'?cardColumns:columns},to_char(c.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_published_at
       ${numeric?',picked.sort_value::text AS cursor_sort_value':''}
@@ -590,7 +610,7 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
   const total=result.rows[0]?.total;
   // Common terms may match most of the catalog. In that case keep the usual
   // ordered page plan and let the caller compute the exact total separately.
-  if(total!==undefined&&total>matchLimit) return listExternalPage(tx,query,limit,offset,time,after,quote,false,undefined,indexedHan);
+  if(total!==undefined&&total>matchLimit) return listExternalPage(tx,query,limit,offset,time,after,quote,false,undefined,indexedHan,mode);
   // An out-of-range offset still returns the exact total, with no vehicle row.
   const rows=result.rows.filter(row=>row.listing_id!==null);
   return {items:await materialize(tx,rows,query.locale,time,query.priceView,quote,query.projection==='card'),
@@ -745,18 +765,18 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
 
 export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quote:FxQuote|null=null, pairs?: readonly CatalogModelPair[],
   observe?: (phase:SupplierFacetPhase)=>void, beforeSupplement?:()=>Promise<void>) {
+  const {projection}=query;
+  const overview=isFacetOverview(projection);
+  const shortScoped=isScopedShortKeywordSearch(query);
   const indexedHan=await preferIndexedHanPair(tx,query);
+  const mode=!indexedHan&&(shortScoped||overview&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
   const scope=pairs?` AND ${catalogModelScope(values,pairs,'f.make_id','f.model_id')}`:'';
   const where=match.where+scope;
   const matchingValues=[...values];
-  const {projection}=query;
   const kinds=projection?projectedFacetKinds[projection]:fullFacetKinds;
   const dimensions=projection?projectedFacetDimensions[projection]:fullFacetDimensions;
-  const overview=isFacetOverview(projection);
-  const shortScoped=isScopedShortKeywordSearch(query);
-  const mode=shortScoped||overview&&!pairs ? await externalKeywordMatchMode(tx,query) : 'legacy';
   const full=projection===undefined;
   const currency=query.priceView==='usd'?'USD':'CNY';
   let priceAvailable='f.price_cny IS NOT NULL';

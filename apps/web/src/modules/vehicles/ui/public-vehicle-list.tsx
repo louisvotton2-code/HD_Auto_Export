@@ -186,6 +186,11 @@ export function PublicVehicleList({
     void resource.reload();
     if (facets.phase === 'error' && resource.retryAfter <= 0) void facets.reload();
   }
+  function reloadFacetOverview() {
+    // A shared cooldown can prevent a new keyword's list from loading at all.
+    if (!resource.dataCurrent && resource.phase === 'error') void resource.reload();
+    void facets.reload();
+  }
   function navigate(href: string) {
     const destination = new URL(href, window.location.href);
     const next = `${destination.pathname}${destination.search}`;
@@ -246,7 +251,7 @@ export function PublicVehicleList({
                 retryAfter={Math.max(resource.retryAfter, brand.retryAfter, modelOptions.retryAfter)}
                 navigate={navigate}
                 onSubmitFilters={recordFilterSubmit}
-                onRetry={reloadCatalog}
+                onRetry={reloadFacetOverview}
               />
             </CatalogSidebar>
             <section
