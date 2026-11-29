@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { INTERNAL_PUBLIC_CATALOG_CACHE_MAX_TTL_MS, INTERNAL_PUBLIC_HOMEPAGE_CACHE_MAX_TTL_MS, INTERNAL_PUBLIC_HOMEPAGE_SCOPE,
   PUBLIC_BROWSE_CACHE_MAX_TTL_MS, PUBLIC_BROWSE_CACHE_POLICY, PUBLIC_CATALOG_CACHE_MAX_TTL_MS,
   type Locale, type PublicCatalogCacheStamp } from '@hd/contracts/public';
-import type { Database } from '../db/index.js';
+import { classifyCapacityFailure, type Database } from '../db/index.js';
 import { ApiError } from '../errors.js';
 import { readBrowseFence } from './browse-fence.js';
 import { ACTIVE_FX_SQL } from './fx.js';
@@ -23,12 +23,15 @@ type DatabaseReader = { pool: Pick<Database['pool'], 'query'> };
 type CatalogUnavailableReason = 'revision-read' | 'revision-capacity' | 'revision-changed' | 'load-capacity' |
   'deadline' | 'expired' | 'cancelled' | 'closed' | 'invalid-input' | 'browse-fence';
 type RevisionConflict = 'catalog-advanced' | 'epoch-changed' | 'fx-changed' | 'revision-regressed' | 'offset-page-changed';
+type RevisionFailure = {phase:'query';database:ReturnType<typeof classifyCapacityFailure>} | {phase:'result'};
 export class PublicCatalogUnavailableError extends ApiError {
-  constructor(readonly reason: CatalogUnavailableReason, readonly revisionConflicts?: readonly RevisionConflict[], readonly sqlState?:'57014') {
+  constructor(readonly reason: CatalogUnavailableReason, readonly revisionConflicts?: readonly RevisionConflict[],
+    readonly sqlState?:'57014'|'53300', readonly revisionFailure?: RevisionFailure) {
     super(503, 'SERVICE_UNAVAILABLE', 'Public catalog is temporarily unavailable.', undefined, true);
   }
 }
 const unavailable = (reason: CatalogUnavailableReason) => new PublicCatalogUnavailableError(reason);
+const invalidRevisionResult = () => new PublicCatalogUnavailableError('revision-read',undefined,undefined,{phase:'result'});
 const validRevision = (value: unknown): value is string => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value);
 async function readRevisionRow(db: DatabaseReader, usd: boolean, scope: StorageScope, includeFilters = false) {
   const revisionColumn = {catalog:'revision',filters:'filter_revision',browse:'browse_generation'}[scope];
@@ -38,20 +41,21 @@ async function readRevisionRow(db: DatabaseReader, usd: boolean, scope: StorageS
       ${usd ? ',f.version::text AS fx_version,f.expires_at AS fx_expires_at' : ''} FROM public_catalog_state s
       ${usd ? `LEFT JOIN public_fx_quote f ON ${ACTIVE_FX_SQL}` : ''} WHERE s.id=1`);
     const row = result.rows[0];
-    if (result.rowCount !== 1 || !row || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.epoch) || !validRevision(row.revision)) throw unavailable('revision-read');
+    if (result.rowCount !== 1 || !row || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.epoch) || !validRevision(row.revision)) throw invalidRevisionResult();
     const revision:PublicCatalogRevision = {epoch:row.epoch,revision:row.revision};
     if (usd) {
       if (row.fx_version === null && row.fx_expires_at === null) revision.fx = null;
       else if (row.fx_version && row.fx_expires_at instanceof Date && Number.isFinite(row.fx_expires_at.getTime()))
         revision.fx = {version:row.fx_version,expiresAt:row.fx_expires_at.getTime()};
-      else throw unavailable('revision-read');
+      else throw invalidRevisionResult();
     }
     return { revision, filterRevision:row.filter_revision };
   } catch(error) {
-    if(error && typeof error==='object' && 'code' in error && error.code==='57014') {
-      throw new PublicCatalogUnavailableError('revision-read',undefined,'57014');
-    }
-    throw unavailable('revision-read');
+    if (error instanceof PublicCatalogUnavailableError) throw error;
+    const code = error && typeof error==='object' && 'code' in error ? error.code : undefined;
+    const sqlState = code==='57014' || code==='53300' ? code : undefined;
+    throw new PublicCatalogUnavailableError('revision-read',undefined,sqlState,
+      {phase:'query',database:classifyCapacityFailure(error)});
   }
 }
 export async function readPublicCatalogRevision(db: DatabaseReader, usd = false, scope: StorageScope = 'catalog'): Promise<PublicCatalogRevision> {
@@ -59,7 +63,7 @@ export async function readPublicCatalogRevision(db: DatabaseReader, usd = false,
 }
 async function readHomepageRevisions(db: DatabaseReader): Promise<HomepageRevisions> {
   const {revision,filterRevision}=await readRevisionRow(db,true,'catalog',true);
-  if (!validRevision(filterRevision)) throw unavailable('revision-read');
+  if (!validRevision(filterRevision)) throw invalidRevisionResult();
   return { catalog:revision, filters:{...revision,revision:filterRevision} };
 }
 
@@ -205,7 +209,10 @@ export class PublicCatalogCache {
     if (this.closed || this.values.activeRevisionReads >= this.maxRevisionReads) { this.values.rejectedLoads++; throw unavailable(this.closed?'closed':'revision-capacity'); }
     this.values.activeRevisionReads++;
     try { return await read(); }
-    catch { throw unavailable('revision-read'); }
+    catch (error) {
+      if (error instanceof PublicCatalogUnavailableError) throw error;
+      throw unavailable('revision-read');
+    }
     finally { this.values.activeRevisionReads--; }
   }
   private remove(key: string) {
