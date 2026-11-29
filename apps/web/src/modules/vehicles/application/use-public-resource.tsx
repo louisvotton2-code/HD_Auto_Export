@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react';
 import { retryAfterSeconds } from '@/shared/lib/retry-after';
+import { createRequestDeadline } from '@/shared/lib/request-deadline';
 import {
   publicNavigationVersion,
   subscribePublicNavigation,
@@ -123,14 +124,14 @@ export function usePublicResource<T>(
     const isCurrent = () => id === request.current.id && active.current.url === target;
     // Preserve the last settled result while a different selection is pending.
     setLoadingUrl(target);
+    const deadline = createRequestDeadline(controller.signal, 8000);
     try {
       const fallback = active.current.compatibilityUrl;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
       const read = (resourceUrl: string) => fetch(resourceUrl, {
         cache: 'no-store',
         credentials: 'omit',
         redirect: 'error',
-        signal,
+        signal: deadline.signal,
         headers: { Accept: 'application/json' },
       });
       let response = await read(target);
@@ -188,6 +189,7 @@ export function usePublicResource<T>(
         navigation: checkedNavigation,
       }));
     } finally {
+      deadline.dispose();
       if (id === request.current.id) {
         request.current.controller = undefined;
         setLoadingUrl(null);

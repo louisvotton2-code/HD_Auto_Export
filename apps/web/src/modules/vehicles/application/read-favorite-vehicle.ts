@@ -3,6 +3,7 @@ import type { Locale } from '@/i18n/routing';
 import { localizedVehicleSchema } from '../localized-projection';
 import { publicQueryString, publicUsdView } from '../public-query';
 import { retryAfterSeconds } from '@/shared/lib/retry-after';
+import { createRequestDeadline } from '@/shared/lib/request-deadline';
 
 export type FavoriteVehicleResult =
   | { kind: 'vehicle'; vehicle: PublicVehicle }
@@ -18,11 +19,12 @@ export async function readFavoriteVehicle(
   fetcher: typeof fetch = fetch,
 ): Promise<FavoriteVehicleResult> {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id)) return { kind: 'missing' };
+  const deadline = createRequestDeadline(signal, 8000);
   try {
     const response = await fetcher(
       `/api/v1/vehicles/${encodeURIComponent(id)}/?${publicQueryString({ locale, ...publicUsdView })}`,
       {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        signal: deadline.signal,
         credentials: 'omit',
         cache: 'no-store',
         redirect: 'error',
@@ -48,5 +50,7 @@ export async function readFavoriteVehicle(
   } catch (error) {
     if (signal.aborted) throw error;
     return { kind: 'error' };
+  } finally {
+    deadline.dispose();
   }
 }

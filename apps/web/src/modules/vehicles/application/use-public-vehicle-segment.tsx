@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { PublicVehicleSegmentQuerySchema, PublicVehicleInspectionQuerySchema, type PublicVehicleInspectionQuery, type PublicVehicle } from '@hd/contracts/public';
 import type { Locale } from '@/i18n/routing';
 import { retryAfterSeconds } from '@/shared/lib/retry-after';
+import { createRequestDeadline } from '@/shared/lib/request-deadline';
 import { usePublicFreshness } from './use-public-resource';
 import { parseVehicleSegment, mergeVehicleSegment, VehicleSegmentError, type VehicleSegmentKind, type VehicleSegmentPages } from '../public-segments';
 
@@ -77,6 +78,7 @@ export function usePublicVehicleSegment<K extends VehicleSegmentKind>(kind: K, v
     const stillCurrent = () => id === request.current.id && active.current.vehicle === scope.vehicle
       && active.current.locale === scope.locale && active.current.kind === scope.kind
       && active.current.filterKey === scope.filterKey && active.current.fresh;
+    const deadline = createRequestDeadline(controller.signal, 8000);
     try {
       const query = scope.kind === 'inspection'
         ? PublicVehicleInspectionQuerySchema.parse({ locale: scope.locale, limit: 50, cursor, category: scope.category, part: scope.part, outcome: scope.outcome, order: scope.order })
@@ -84,7 +86,7 @@ export function usePublicVehicleSegment<K extends VehicleSegmentKind>(kind: K, v
       const params = new URLSearchParams(Object.entries(query).filter(([,value]) => value !== undefined).map(([key,value]) => [key,String(value)]));
       const response = await fetch(`/api/v1/vehicles/${scope.vehicle.id}/${scope.kind}/?${params}`, {
         cache: 'no-store', credentials: 'omit', redirect: 'error', headers: { Accept: 'application/json' },
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+        signal: deadline.signal,
       });
       if (!response.ok) {
         await response.body?.cancel();
@@ -111,7 +113,10 @@ export function usePublicVehicleSegment<K extends VehicleSegmentKind>(kind: K, v
         setState({ scope: scope.vehicle, locale: scope.locale, filterKey: scope.filterKey, page: null, started: true, phase: status === 404 ? 'missing' : 'changed' });
         if (status === 404) onMissing.current?.();
       } else setState(old => ({ ...old, phase: 'error' }));
-    } finally { if (id === request.current.id) request.current.controller = undefined; }
+    } finally {
+      deadline.dispose();
+      if (id === request.current.id) request.current.controller = undefined;
+    }
   }, [cooldown]);
   const valid = state.scope === vehicle && state.locale === locale && state.filterKey === filterKey;
   const page = valid ? state.page : null;
