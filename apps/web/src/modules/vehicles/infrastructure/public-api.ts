@@ -41,16 +41,18 @@ export async function requestPublicApi(
   fetcher: typeof fetch = fetch,
   incoming?: Pick<Headers, 'get'>,
   postJson?: string,
+  signal?: AbortSignal,
 ) {
   const target = new URL(path, publicApiOrigin());
   if (target.origin !== publicApiOrigin() || !target.pathname.startsWith('/api/v1/'))
     throw new PublicApiError(503);
   try {
+    const timeout = AbortSignal.timeout(5000);
     const response = await fetcher(target.href, {
       cache: 'no-store',
       ...(postJson !== undefined ? { method: 'POST', body: postJson } : {}),
       redirect: 'error',
-      signal: AbortSignal.timeout(5000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: {
         Accept: 'application/json, image/*;q=0.9',
         ...(postJson !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -78,9 +80,10 @@ export async function readPublicJson<T>(
   schema: { parse: (value: unknown) => T },
   incoming?: Pick<Headers, 'get'>,
   postJson?: string,
+  signal?: AbortSignal,
 ) {
   try {
-    const response = await requestPublicApi(path, fetch, incoming, postJson);
+    const response = await requestPublicApi(path, fetch, incoming, postJson, signal);
     return await readPublicJsonBody(response, schema);
   } catch (error) {
     if (error instanceof PublicApiError) throw error;
