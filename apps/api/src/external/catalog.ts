@@ -766,6 +766,8 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   }
   const inputColumns=overview?[...new Set([...dimensions,'model_id','trim_id','generation_id'])]:dimensions;
   const matchedDimensions=inputColumns.map(column=>column==='price_available'?`${priceAvailable} AS price_available`:`f.${column}`);
+  // Neither variant dictionary counts rows with both identifiers absent.
+  const variantPresence=projection==='variants'?' AND (f.trim_id IS NOT NULL OR f.generation_id IS NOT NULL)':'';
   const groupBy=dimensions.join(',');
   const groups=overview?externalOverviewGroups(projection==='overview-models'):
     `${full?', summary AS (SELECT coalesce(sum(row_count),0)::int AS total FROM atoms)':''}, facets AS (
@@ -796,7 +798,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
     FROM external_catalog_overview_groups f ${groupVisible}${where}
   )`:`matched AS NOT MATERIALIZED (
     SELECT ${matchedDimensions.join(',')},f.label_order
-    ${matchSource(query,match,{scope,mode,needsFilter:full})}
+    ${matchSource(query,match,{scope,mode,needsFilter:full})}${variantPresence}
   ), atoms AS MATERIALIZED (
     SELECT ${groupBy},${overview?`${facetAvailability},`:''}
       min(label_order COLLATE "C") FILTER (WHERE make_id IS NOT NULL) AS label_order,count(*)::int AS row_count

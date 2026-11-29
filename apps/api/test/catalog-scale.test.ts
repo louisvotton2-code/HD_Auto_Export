@@ -372,6 +372,16 @@ test('nested facet counts preserve the latest nonnull label when the newest hist
     await tx.query("INSERT INTO external_listing_overrides(listing_id,data) VALUES($1,'{\"facts\":{\"trim\":{}}}')",[latest]);
     await trimName('Current trim label');
 
+    await tx.query("UPDATE external_catalog SET facts=facts-'trim'-'generation' WHERE listing_id=$1",[externalIds[0]]);
+    await tx.query("UPDATE external_catalog SET facts=facts-'trim' WHERE listing_id=$1",[externalIds[1]]);
+    await tx.query("UPDATE external_catalog SET facts=facts-'generation' WHERE listing_id=$1",[externalIds[2]]);
+    const scopedVariants=filters({...scope,projection:'variants'});
+    const indexed=await externalFacets(tx,scopedVariants);
+    assert.deepEqual(indexed.map(row=>[row.kind,row.count]).sort(),[['generation',6],['trim',6]]);
+    await tx.query('DROP INDEX external_catalog_filter_variant_cover_idx');
+    assert.deepEqual((await externalFacets(tx,scopedVariants)).sort((a,b)=>a.kind.localeCompare(b.kind)),
+      indexed.sort((a,b)=>a.kind.localeCompare(b.kind)));
+
     const overview=await externalFacets(tx,filters({projection:'overview'}));
     assert.equal(overview.find(row=>row.kind==='hasTrims')?.count,1);
     assert.equal(overview.find(row=>row.kind==='hasGenerations')?.count,1);
