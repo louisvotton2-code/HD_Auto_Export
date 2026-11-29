@@ -515,6 +515,16 @@ export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
     && (query.page-1)*query.pageSize<=48;
 }
 
+type RegisteredKeywordTerm = { id: number; total: number };
+export async function readRegisteredKeywordTerm(tx:Queryable,query:PublicVehicleQuery,mode:KeywordMatchMode):
+Promise<RegisteredKeywordTerm|undefined> {
+  if ((mode!=='projection'&&mode!=='chinese-projection')||!isShallowNumberedCardPage(query)||!query.q||
+    query.q.includes('\n')||externalInquiryNumber(query.q)||matches(query).structured) return undefined;
+  const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count::int AS total
+    FROM public.external_keyword_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
+  return term;
+}
+
 export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
   // Reuse the compact match set on shallow offset pages. Without a verified
   // projection, only the established first-page path fuses count and page.
@@ -553,9 +563,10 @@ function externalUsdSort(quote:FxQuote|null, values:unknown[]) {
 }
 
 export async function listExternalPage(tx: Queryable, query: PublicVehicleQuery, limit: number, offset: number, time: number, after?: CatalogAnchor,quote:FxQuote|null=null, countMatches=false,
-  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy'):
+  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm):
 Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];total?:number}> {
-  const match=matches(query,quote,indexedHan),{values}=match;
+  const match=matches(query,quote,indexedHan);
+  const values=term?[query.locale,term.id]:match.values;
   const sort=query.sort??'newest',numeric=numericSort(sort);
   let column=sort==='mileage_asc'?'f.mileage_km':sort==='year_desc'?'f.model_year':'f.price_cny';
   if(sort.startsWith('price_')&&query.priceView==='usd')column=externalUsdSort(quote,values);
@@ -565,9 +576,11 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
   const selected=selectedIds?`selected_filter AS MATERIALIZED (
     SELECT * FROM external_catalog_filter WHERE listing_id=ANY($${values.push(selectedIds)}::uuid[])
   ), `:'';
-  const matched=`SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
-    needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
-  const includeTotal=countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
+  const matched=term
+    ? 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
+    : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
+      needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
+  const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
   // A newest search can reuse exact matches for both the total and the page.
   // Keep the wide public projection out of the match set.
   // Known unscoped brand words often exceed the small probe. Use a larger

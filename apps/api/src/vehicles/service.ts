@@ -24,7 +24,7 @@ import {emptyLocalization,syncLocalization,applyLocalizationInput,projectDisplay
 import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
-import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -491,7 +491,7 @@ export class InventoryService {
     return cards;
   }
 
-  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false) {}
+  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false) {}
 
   async getTranslationBundle(id:string,actor:Actor) {
     return this.db.transaction(async tx=>{
@@ -959,8 +959,10 @@ export class InventoryService {
       const keywordMode=includeExternal&&!indexedHan&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query))
         ? await externalKeywordMatchMode(tx,query) : 'legacy';
       const countWithSearchPage=includeExternal&&canCountExternalSearchPage(query,indexedHan,keywordMode);
-      let externalTotal:number|undefined;
-      if(includeExternal&&!countWithSearchPage) {
+      const term=this.publicKeywordTermPostings&&includeExternal
+        ? await readRegisteredKeywordTerm(tx,query,keywordMode) : undefined;
+      let externalTotal=term?.total;
+      if(includeExternal&&!countWithSearchPage&&externalTotal===undefined) {
         phase?.('supplier_count');
         externalTotal=await countExternal(tx,query,quote,indexedHan,keywordMode);
       }
@@ -995,7 +997,7 @@ export class InventoryService {
       if(includeExternal&&items.length<limit) {
         phase?.('supplier_page');
         const external=await listExternalPage(tx,query,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
-          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,keywordMode);
+          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,keywordMode,term);
         items.push(...external.items);anchors.push(...external.anchors.map(after=>({stream:'external' as const,after})));
         externalTotal=external.total??externalTotal;
       }

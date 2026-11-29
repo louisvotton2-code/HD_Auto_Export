@@ -10,9 +10,12 @@ import { buildApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { createDatabase, type PublicFailureDiagnostic } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { applyFormalCandidate } from '../src/external/store.js';
+import { readRegisteredKeywordTerm } from '../src/external/catalog.js';
+import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
+import { PublicVehicleQuerySchema } from '@hd/contracts/public';
+import { applyFormalCandidate, ExternalStore } from '../src/external/store.js';
 
-async function createBrowseFixture(t:TestContext,useFence=false) {
+async function createBrowseFixture(t:TestContext,useFence=false,useTerms=false) {
   const address = new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   if (!['postgres:','postgresql:'].includes(address.protocol) || address.hostname!=='127.0.0.1' ||
     address.pathname!=='/postgres' || address.search || address.hash) throw new Error('Only isolated loopback PostgreSQL is supported.');
@@ -34,7 +37,7 @@ async function createBrowseFixture(t:TestContext,useFence=false) {
   created=true;
   const config=readConfig({NODE_ENV:'test',DATABASE_URL:address.href,AUTH_SECRET:randomBytes(32).toString('hex'),MEDIA_ROOT:media,
     HD_DEPLOYMENT_ENV:'test',HD_RELEASE_ID:'b'.repeat(40),CATALOG_READ_MODE:'combined',PUBLIC_CATALOG_CACHE:'memory',
-    PUBLIC_BROWSE_CACHE_ENABLED:'true',TRUST_PROXY:'192.0.2.10/32',...(useFence?{HD_BROWSE_GENERATION_FILE:fence}:{})});
+    PUBLIC_BROWSE_CACHE_ENABLED:'true',PUBLIC_KEYWORD_TERM_POSTINGS:String(useTerms),TRUST_PROXY:'192.0.2.10/32',...(useFence?{HD_BROWSE_GENERATION_FILE:fence}:{})});
   const start=()=>buildApp({...config,ssrService:{secret,peers:['192.0.2.10/32']}});
   const {app,db}=runtime=await start();
   await migrateDatabase(db);
@@ -219,6 +222,125 @@ test('a real PostgreSQL connection limit fails a warm browse read safely and rec
     await db.pool.query(`DROP OWNED BY "${role}"`);
     await db.pool.query(`DROP ROLE "${role}"`);
   }
+});
+
+test('verified keyword postings serve the exact start of the public list and follow source changes',async t=>{
+  const {db,call,manual,supplier,source}=await createBrowseFixture(t,false,true);
+  const q='Browse supplier fixture';
+  const input={locale:'en',view:'localized',projection:'card',q,page:1,pageSize:24};
+  const normalized=PublicVehicleQuerySchema.parse(input);
+  const route='/vehicles?'+new URLSearchParams(Object.entries(input).map(([k,v])=>[k,String(v)]));
+  const status=async()=>await readRegisteredKeywordTerm(db.pool,normalized,'projection');
+  await advanceKeywordMatch(db,'start',8);
+  await advanceKeywordMatch(db,'backfill',8);
+  await advanceKeywordMatch(db,'verify',8);
+  await advanceKeywordMatch(db,'activate',8);
+  const term=(await db.pool.query<{id:number}>('SELECT begin_external_keyword_term_postings($1,$2) AS id',['en',q])).rows[0]!.id;
+  assert.equal(await status(),undefined);
+  const step=async()=>(await db.pool.query<{phase:string}>(
+    'SELECT advance_external_keyword_term_postings($1,1) AS phase',[term])).rows[0]!.phase;
+  assert.equal(await step(),'building');
+  assert.equal(await step(),'verifying');
+  assert.equal(await step(),'verifying');
+  const counts=async()=>(await db.pool.query(
+    'SELECT member_count::int AS members,verified_count::int AS verified FROM external_keyword_terms WHERE term_id=$1',[term])).rows[0];
+  assert.deepEqual(await counts(),{members:1,verified:1});
+  const {rows:[beforeText]}=await db.pool.query(
+    "SELECT title_text FROM external_catalog_search WHERE listing_id=$1 AND locale='en'",[supplier]);
+  const setTitle=(text:string)=>db.pool.query(
+    "UPDATE external_catalog_search SET title_text=$2 WHERE listing_id=$1 AND locale='en'",[supplier,text]);
+  // Edits behind the verification cursor must update both counts before the
+  // next step, without rescanning the verified portion of the source.
+  await setTitle('a different synthetic title');
+  assert.deepEqual(await counts(),{members:0,verified:0});
+  await setTitle(beforeText.title_text);
+  assert.deepEqual(await counts(),{members:1,verified:1});
+  assert.equal(await status(),undefined);
+  assert.equal(await step(),'ready');
+  assert.deepEqual(await status(),{id:term,total:1});
+  for(const variant of [{q:'not-registered'},{make:'toyota'},{page:4},{sort:'price_asc'},{priceMin:'1',priceCurrency:'USD',priceView:'usd'}]){
+    const query=PublicVehicleQuerySchema.parse({...input,...variant});
+    assert.equal(await readRegisteredKeywordTerm(db.pool,query,'projection'),undefined);
+  }
+  const fetched=await call(route);
+  assert.equal(fetched.statusCode,200,fetched.body);
+  assert.equal(fetched.json().meta.total,1);
+  assert.deepEqual(fetched.json().data.items.map((item:{id:string})=>item.id),[source]);
+  const next=await call(route.replace('page=1','page=2'));
+  assert.equal(next.statusCode,200,next.body);
+  assert.equal(next.json().meta.total,1);
+  assert.deepEqual(next.json().data.items,[]);
+
+  // The ordinary transaction changes price without rewriting term membership.
+  const ordering=()=>db.pool.query(`SELECT xmin::text,published_at FROM external_keyword_term_members WHERE term_id=$1`,[term]).then(r=>r.rows);
+  const previous=await ordering();
+  await db.pool.query('UPDATE external_catalog SET price_cny=65432 WHERE listing_id=$1',[supplier]);
+  assert.deepEqual(await ordering(),previous);
+  const detail=await call('/vehicles/'+source+'?locale=en&view=localized');
+  assert.equal(detail.statusCode,200,detail.body);
+  assert.equal(Number(detail.json().data.price.money.amount),65432);
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.query("UPDATE external_catalog_search SET title_text='other' WHERE listing_id=$1 AND locale='en'",[supplier]);
+    assert.equal((await tx.query('SELECT member_count::int n FROM external_keyword_terms WHERE term_id=$1',[term])).rows[0].n,0);
+    assert.deepEqual(await status(),{id:term,total:1});
+    throw Error('fixture rollback');
+  }),/fixture rollback/);
+  assert.deepEqual(await status(),{id:term,total:1});
+
+  // Existing source writers need only their original projection privileges.
+  // The trigger owns mutation of the new derived tables.
+  const oldRole='hd_term_writer_'+randomBytes(8).toString('hex');
+  await db.pool.query(`CREATE ROLE "${oldRole}" NOLOGIN`);
+  try {
+    await db.pool.query(`GRANT SELECT,UPDATE ON public.external_catalog_keyword_match TO "${oldRole}"`);
+    await db.transaction(async tx=>{
+      const doc=(await tx.query('SELECT search_document FROM external_catalog_keyword_match WHERE locale=$1 AND listing_id=$2',['en',supplier])).rows[0].search_document;
+      await tx.query(`SET LOCAL ROLE "${oldRole}"`);
+      const {rows:[privileges]}=await tx.query("SELECT has_table_privilege(current_user,'public.external_keyword_term_members','UPDATE') AS allowed");
+      assert.equal(privileges.allowed,false);
+      await tx.query("UPDATE external_catalog_keyword_match SET search_document='fixture other' WHERE locale='en' AND listing_id=$1",[supplier]);
+      await tx.query('RESET ROLE');
+      assert.equal((await tx.query('SELECT member_count::int n FROM external_keyword_terms WHERE term_id=$1',[term])).rows[0].n,0);
+      await tx.query(`SET LOCAL ROLE "${oldRole}"`);
+      await tx.query("UPDATE external_catalog_keyword_match SET search_document=$2 WHERE locale='en' AND listing_id=$1",[supplier,doc]);
+    });
+    assert.deepEqual(await status(),{id:term,total:1});
+  } finally {
+    await db.pool.query(`DROP OWNED BY "${oldRole}"`);
+    await db.pool.query(`DROP ROLE "${oldRole}"`);
+  }
+
+  // A transactional hide removes the listing and rotates the existing
+  // browse generation. The same warmed cache key therefore returns zero.
+  const store=new ExternalStore(db);
+  const actor={id:'browse-cache-editor',requestId:randomUUID()};
+  const setHidden=async(hidden:boolean)=>{
+    const {version}=await store.getListing(source,'en');
+    await store.bulkVisibility({items:[{id:source,version}],hidden},randomUUID(),actor);
+  };
+  await setHidden(true);
+  assert.deepEqual(await status(),{id:term,total:0});
+  const hidden=await call(route);
+  assert.equal(hidden.statusCode,200,hidden.body);
+  assert.equal(hidden.json().meta.total,0);
+  assert.notEqual(hidden.headers['x-hd-browse-generation'],fetched.headers['x-hd-browse-generation']);
+  assert.equal((await call('/vehicles/'+source+'?locale=en&view=localized')).statusCode,404);
+  await setHidden(false);
+  assert.deepEqual(await status(),{id:term,total:1});
+  await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+  assert.deepEqual(await status(),{id:term,total:0});
+  assert.equal((await call('/vehicles/'+source+'?locale=en&view=localized')).statusCode,404);
+
+  // Existing price/generation details still function after removing the
+  // registration. Disabled terms always fall through the same public SQL.
+  await db.pool.query('UPDATE external_catalog_keyword_match_state SET ready=false WHERE id=1');
+  assert.equal(await status(),undefined);
+  await advanceKeywordMatch(db,'activate',8);
+  assert.equal(await status(),undefined,'restoring source readiness cannot revive an old registry');
+  await db.pool.query('SELECT disable_external_keyword_term_postings($1)',[term]);
+  await db.pool.query('SELECT cleanup_external_keyword_term_postings($1)',[term]);
+  assert.equal((await db.pool.query('SELECT 1 FROM external_keyword_term_members WHERE term_id=$1',[term])).rowCount,0);
+  assert.equal((await call('/vehicles/'+manual+'?locale=en&view=localized')).statusCode,200);
 });
 
 test('the OPS hold bypasses browse snapshots and persists through rollback and API restart', async t => {

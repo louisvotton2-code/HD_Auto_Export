@@ -226,23 +226,31 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await applyDeltaPolicy();
   await defer();
   assert.deepEqual(await ledger('id'), pendingThroughZh);
+  const keywordTermPostings = { created_at: String(files[61]!.folderMillis), hash: files[61]!.hash };
+  const applyTermPostings = (target = db) => migrateDatabase(target, '--apply-keyword-term-postings');
+  await Promise.all([applyTermPostings(), applyTermPostings()]);
+  assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings]);
+  await defer();
+  assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings]);
   await db.transaction(tx => tx.query(files[50]!.sql[0]!));
   await db.pool.query(`CREATE INDEX CONCURRENTLY external_catalog_search_zh_han_pairs_idx ON public.external_catalog_search
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughZh, history[50]];
+  const completedById = [...pendingThroughZh, keywordTermPostings, history[50]];
+
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), completedByTimestamp);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyDeltaPolicy();
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), completedByTimestamp);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings]);
+  await applyTermPostings();
 
   await t.test('0056 also applies after completing 0050 on the exact 0055 ledger', async subtest => {
     const completedName = `${name}_complete`;
@@ -282,6 +290,10 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     await applyZhKeywordMatch(completedDb);
     await applyZhKeywordMatch(completedDb);
     assert.deepEqual((await completedLedger()).rows, completedByTimestamp);
+    await applyTermPostings(completedDb);
+    await applyTermPostings(completedDb);
+    assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings]);
+    assert.equal((await completedDb.pool.query('SELECT 1 FROM external_keyword_terms')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_full_delta_policy')).rowCount, 0);
     assert.deepEqual(await cursors(completedDb), completedBefore);
   });
