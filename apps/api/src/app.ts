@@ -285,10 +285,12 @@ export async function buildApp(config:Config=readConfig(), options:{
     else problem=new ApiError(500,'INTERNAL_ERROR','Request could not be completed.');
     const route=request.routeOptions.url;
     const catalogError=error instanceof PublicCatalogUnavailableError?error:undefined;
+    const revisionFailure=catalogError?.revisionFailure;
     if(options.onPublicFailure && route && capacityRoutes.has(route)) {
       // Report only fixed categories. Diagnostics must not alter the public response.
       const cause=catalogError?.sqlState?{code:catalogError.sqlState}:error;
-      try {options.onPublicFailure({route:route as PublicFailureDiagnostic['route'],status:problem.status,...classifyCapacityFailure(cause)});}
+      const failure=revisionFailure?.phase==='query'?revisionFailure.database:classifyCapacityFailure(cause);
+      try {options.onPublicFailure({route:route as PublicFailureDiagnostic['route'],status:problem.status,...failure});}
       catch {/* capacity observer only */}
     }
     if(problem.status>=500&&route!==analyticsContactPath&&route!==analyticsIpVisitPath) {
@@ -296,6 +298,7 @@ export async function buildApp(config:Config=readConfig(), options:{
       app.log.error({requestId:request.id,route,errorCode:detail.code??detail.name,...catalogReadDiagnostics(request),
         ...(metrics&&catalogError?{catalogReason:catalogError.reason,
           ...(catalogError.sqlState?{databaseSqlState:catalogError.sqlState}:{}),
+          ...(revisionFailure?{catalogRevisionFailure:revisionFailure}:{}),
           ...(catalogError.revisionConflicts?{catalogRevisionConflicts:catalogError.revisionConflicts}:{}),
           activeLoads:metrics.activeLoads,queuedLoads:metrics.queuedLoads,activeRevisionReads:metrics.activeRevisionReads,
           timeouts:metrics.timeouts,versionRetries:metrics.versionRetries,uncachedFilterLoads:metrics.uncachedFilterLoads,

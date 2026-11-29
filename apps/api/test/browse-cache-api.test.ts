@@ -8,7 +8,7 @@ import { makeExternalCandidateFixture, makePublicVehicleFixture, makeVehicleDraf
 import { CATALOG_SEARCH_TERM_TOO_SHORT, InternalPublicBrowseGenerationResponseSchema } from '@hd/contracts/public';
 import { buildApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
-import { createDatabase } from '../src/db/index.js';
+import { createDatabase, type PublicFailureDiagnostic } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
 import { applyFormalCandidate } from '../src/external/store.js';
 
@@ -72,7 +72,7 @@ async function createBrowseFixture(t:TestContext,useFence=false) {
     await writeFile(nextFence,value,{mode:0o644,flag:'wx'});
     await rename(nextFence,fence);
   };
-  return {app,db,manual,supplier,source,fixture,call,generation,internalPrefix,fence,writeFence,
+  return {app,db,config,manual,supplier,source,fixture,call,generation,internalPrefix,fence,writeFence,
     async restart(){ await runtime!.app.close(); runtime=undefined; runtime=await start(); }};
 }
 
@@ -168,6 +168,57 @@ test('anonymous browse API shares a fenced snapshot and direct detail still foll
   assert.equal(ensureBrowse(await call(facets),changed).data.total,0);
   assert.deepEqual(ensureBrowse(await call(featured),changed).data.sections,[]);
   assert.equal((await call('/vehicles/'+manual+'?locale=zh')).statusCode,404);
+});
+
+test('a real PostgreSQL connection limit fails a warm browse read safely and recovery sees committed changes', async t => {
+  const {db,config,manual,supplier,source}=await createBrowseFixture(t);
+  const role='hd_browse_limited_'+randomBytes(8).toString('hex');
+  const password=randomBytes(24).toString('hex');
+  await db.pool.query(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}' CONNECTION LIMIT 1`);
+  let limited:Awaited<ReturnType<typeof buildApp>>|undefined;
+  try {
+    await db.pool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${role}"`);
+    const address=new URL(config.databaseUrl);
+    address.username=role;
+    address.password=password;
+    const failures:PublicFailureDiagnostic[]=[];
+    limited=await buildApp({...config,databaseUrl:address.href,poolMax:2},{onPublicFailure:event=>failures.push(event)});
+    const list='/api/v1/vehicles?locale=zh&catalog=curated&view=localized&page=1&pageSize=24&projection=card';
+    const detail='/api/v1/vehicles/'+source+'?locale=zh&view=localized';
+    const warm=await limited.app.inject({url:list});
+    assert.equal(warm.statusCode,200,warm.body);
+    assert.equal(warm.json().meta.total,2);
+    const original=await limited.app.inject({url:detail});
+    assert.equal(original.statusCode,200,original.body);
+    const occupied=await limited.db.pool.connect();
+    try {
+      // Keep the sole authenticated role connection borrowed. The version
+      // reader tries to open a second connection and PostgreSQL rejects it.
+      const failed=await limited.app.inject({url:list});
+      assert.equal(failed.statusCode,503,failed.body);
+      assert.equal(failed.headers['cache-control'],'no-store');
+      assert.equal(failed.headers['x-hd-browse-generation'],undefined);
+      assert.equal(failed.json().error.code,'SERVICE_UNAVAILABLE');
+      assert.doesNotMatch(failed.body,new RegExp(`53300|pool|connection|${role}`,'i'));
+      assert.deepEqual(failures,[{route:'/api/v1/vehicles',status:503,code:'DB_TOO_MANY_CONNECTIONS',stage:'pool_acquire'}]);
+      await db.pool.query('UPDATE external_catalog SET price_cny=65432 WHERE listing_id=$1',[supplier]);
+      await db.pool.query("UPDATE vehicles SET publication_state='archived' WHERE id=$1",[manual]);
+    } finally { occupied.release(); }
+    const refreshed=await limited.app.inject({url:list});
+    assert.equal(refreshed.statusCode,200,refreshed.body);
+    assert.notEqual(refreshed.headers['x-hd-browse-generation'],warm.headers['x-hd-browse-generation']);
+    assert.equal(refreshed.json().meta.total,1);
+    assert.equal(refreshed.json().data.items[0].id,source);
+    const repriced=await limited.app.inject({url:detail});
+    assert.equal(repriced.statusCode,200,repriced.body);
+    assert.notDeepEqual(repriced.json().data.price,original.json().data.price);
+    await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+    assert.equal((await limited.app.inject({url:detail})).statusCode,404);
+  } finally {
+    await limited?.app.close();
+    await db.pool.query(`DROP OWNED BY "${role}"`);
+    await db.pool.query(`DROP ROLE "${role}"`);
+  }
 });
 
 test('the OPS hold bypasses browse snapshots and persists through rollback and API restart', async t => {
