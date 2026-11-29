@@ -254,6 +254,48 @@ test('supplier overview rollups backfill and stay exact with the public filter c
     }
   });
 
+  await t.test('scoped model and variant failures identify the supplier phase and database connection', async ctx => {
+    const publicCache = { ...apiConfig.publicCache, requestTimeoutMs: 600, maxConcurrentLoads: 1 };
+    const runtime = await buildApp({ ...apiConfig, poolMax: 1, publicCache });
+    const locker = await db.pool.connect();
+    try {
+      await runtime.app.ready();
+      const { pid } = (await runtime.db.pool.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!;
+      const failures: Record<string, unknown>[] = [];
+      ctx.mock.method(runtime.app.log, 'error', (record: Record<string, unknown>) => { failures.push(record); });
+      const base = { catalog: 'curated', locale: 'zh', view: 'localized', priceView: 'usd', make: brand };
+      const url = (params: Record<string, string>) => `/api/v1/vehicle-filters?${new URLSearchParams(params)}`;
+      const variants = { ...base, projection: 'variants', model: 'synthetic-r1' };
+      for (const { params, phase } of [
+        { params: { ...base, projection: 'models' }, phase: 'supplier_global_rollup' },
+        { params: variants, phase: 'supplier_facets' },
+      ]) {
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE external_catalog_filter IN ACCESS EXCLUSIVE MODE');
+        const failed = await runtime.app.inject(url(params));
+        assert.equal(failed.statusCode, 503, failed.body);
+        assert.equal(failed.headers['retry-after'], '5');
+        const failure = failures.find(entry => entry.requestId === failed.json().meta.requestId);
+        assert.equal(failure?.projection, params.projection);
+        assert.equal(failure.facetsPhase, phase);
+        assert.equal(failure.databaseBackendPid, pid);
+
+        await locker.query('ROLLBACK');
+        const valid = await runtime.app.inject(url(params));
+        assert.equal(valid.statusCode, 200, valid.body);
+        assert.deepEqual(PublicVehicleFiltersSchema.parse(valid.json()).data,
+          await raw.filters(PublicFilterQuerySchema.parse(params)));
+      }
+      const empty = await runtime.app.inject(url({ ...variants, model: 'missing-model' }));
+      assert.equal(empty.statusCode, 200, empty.body);
+      assert.deepEqual(PublicVehicleFiltersSchema.parse(empty.json()).data.trims, []);
+      assert.equal((await runtime.app.inject(url({ ...base, projection: 'variants' }))).statusCode, 400);
+    } finally {
+      try { await locker.query('ROLLBACK'); }
+      finally { locker.release(); await runtime.app.close(); }
+    }
+  });
+
   await t.test('precise filters and different projections retain the raw path', async () => {
     for (const extra of [{ q: '汇总回归样车 8' }, { model: 'synthetic-r1' }, { mileageMin: 1000 },
       { priceMin: '100000', priceCurrency: 'CNY' }, { exportStatus: 'unknown' }, { yearMin: undefined }]) await compare(extra, false);

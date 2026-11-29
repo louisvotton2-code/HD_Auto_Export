@@ -62,6 +62,26 @@ describe('public HTTP adapter and same-origin proxy', () => {
     ).toBe(400);
     expect(fetcher).not.toHaveBeenCalled();
   });
+  it('cancels the scoped catalog facet fetch when the caller disconnects', async () => {
+    const caller = new AbortController();
+    const fetcher = vi.fn((_url: string, { signal }: { signal: AbortSignal }) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }));
+    vi.stubGlobal('fetch', fetcher);
+    const result = proxyPublicRequest(new Request(
+      'http://website.test/catalog-facets.json?locale=en&make=mercedes-benz&model=cca-model-214',
+      { signal: caller.signal },
+    ), ['vehicle-filters'], true);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    const upstream = fetcher.mock.calls[0]![1].signal;
+    expect(upstream.aborted).toBe(false);
+    expect(fetcher.mock.calls[0]?.[0]).toContain('projection=variants');
+    caller.abort();
+    expect(upstream.aborted).toBe(true);
+    expect((await result).status).toBe(503);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
   it('keeps missing vehicles distinct from outages and removes internal error details', async () => {
     vi.stubGlobal(
       'fetch',

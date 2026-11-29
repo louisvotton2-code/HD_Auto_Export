@@ -162,7 +162,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   const longCacheRequests=new WeakSet<object>();
   type CatalogReadPhase=MarketReadPhase|HomeModelFilterPhase|PublicListReadPhase|PublicCacheReadPhase|'cache_lookup_or_shared'|'cache_validate'|'response';
   type CatalogReadTiming={
-    kind:'market-price'|'home-models'|'overview'|'overview-models'|'list'|'filters'|'catalog-page'; phase:CatalogReadPhase; started:number;
+    kind:'market-price'|'home-models'|'overview'|'overview-models'|'models'|'variants'|'list'|'filters'|'catalog-page'; phase:CatalogReadPhase; started:number;
     stageMs:Partial<Record<CatalogReadPhase,number>>; backendPid?:number;
   };
   const catalogReadTimings=new WeakMap<FastifyRequest,CatalogReadTiming>();
@@ -184,7 +184,7 @@ export async function buildApp(config:Config=readConfig(), options:{
     const database=backendPid===undefined?{}:{databaseBackendPid:backendPid};
     if(kind==='market-price')return {marketPhase:phase,marketStageMs:elapsed};
     if(kind==='home-models')return {projection:kind,homeModelsPhase:phase,homeModelsStageMs:elapsed,...database};
-    if(kind==='overview'||kind==='overview-models')return {projection:kind,facetsPhase:phase,facetsStageMs:elapsed,...database};
+    if(kind==='overview'||kind==='overview-models'||kind==='models'||kind==='variants')return {projection:kind,facetsPhase:phase,facetsStageMs:elapsed,...database};
     if(kind==='catalog-page')return {catalogPhase:phase,catalogStageMs:elapsed};
     return {searchRoute:kind,searchPhase:phase,searchStageMs:elapsed,...database};
   };
@@ -564,7 +564,7 @@ export async function buildApp(config:Config=readConfig(), options:{
     const legacy=internal&&request.headers['x-hd-catalog-scope']!=='filters';
     const {projection,locale:_locale,view,priceView,catalog:_catalog,...selection}=query;
     const usd=priceView==='usd', signal=requestSignals.get(request);
-    const trackProjection=projection==='home-models'||projection==='overview'||projection==='overview-models';
+    const trackProjection=projection==='home-models'||projection==='overview'||projection==='overview-models'||projection==='models'||projection==='variants';
     const advance=trackProjection?beginCatalogTiming(request,projection)
       :isCatalogTextSearch(query)?beginCatalogTiming(request,'filters'):undefined;
     const timing=catalogReadTimings.get(request);

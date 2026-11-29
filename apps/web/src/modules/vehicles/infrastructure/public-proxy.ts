@@ -150,7 +150,9 @@ export async function proxyPublicRequest(
       const { make, model } = query as { make?: string; model?: string };
       if ((model && !make) || (make && selectedModels.length)) return failure(400);
       const scoped = { ...query, view: 'localized', ...catalogFacetProjection({ make, model, selectedModel: selectedModels[0] }) };
-      const filters = await readPublicJson(`/api/v1/vehicle-filters?${queryString(scoped)}`, publicFiltersSchema, request.headers);
+      const filters = await readPublicJson(
+        `/api/v1/vehicle-filters?${queryString(scoped)}`, publicFiltersSchema, request.headers, undefined, request.signal,
+      );
       return Response.json(
         make ? projectCatalogFacetScope(filters, make, model) : projectCatalogFacetOverview(filters),
         { headers },

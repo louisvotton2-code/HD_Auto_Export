@@ -53,6 +53,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   const applyDeltaPolicy = () => migrateDatabase(db, '--apply-delta-policy');
   const applyMarketProjection = (database = db) => migrateDatabase(database, '--apply-market-quote-projection');
   const applyMarketIndexes = (database = db) => migrateDatabase(database, '--apply-market-price-indexes');
+  const applyVariantCover = (database = db) => migrateDatabase(database, '--apply-variant-cover-index');
   const prebuildDomesticQuotes = (database: typeof db) => database.pool.query(`CREATE INDEX CONCURRENTLY
     external_catalog_market_domestic_idx ON public.external_catalog (listing_id) INCLUDE (price_cny)
     WHERE coalesce(facts#>>'{location,country}','CN')='CN'`);
@@ -60,7 +61,12 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     external_listings_market_formal_idx ON public.external_listings (id)
     WHERE provider='chinacarapi' AND platform_id IN ('che168','dongchedi')
       AND external_id ~ '^[0-9]{1,100}$' AND upstream_state='active' AND formal_canonical_id IS NOT NULL AND formal_primary`);
-  const runMigrationCli = (mode: '--defer-han-pair-index' | '--complete-han-pair-index') =>
+  const prebuildVariantCover = (database: typeof db) => database.pool.query(`CREATE INDEX CONCURRENTLY
+    external_catalog_filter_variant_cover_idx ON public.external_catalog_filter
+    (make_id, model_id, locale_mask) INCLUDE (trim_id, generation_id, label_order)
+    WHERE active AND locale_mask<>0 AND make_id IS NOT NULL AND model_id IS NOT NULL
+      AND (trim_id IS NOT NULL OR generation_id IS NOT NULL)`);
+  const runMigrationCli = (mode: '--defer-han-pair-index' | '--complete-han-pair-index' | '--apply-variant-cover-index') =>
     promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/db/migrate.ts', mode], {
       cwd: fileURLToPath(new URL('../', import.meta.url)), env: { DATABASE_URL: address.href },
     });
@@ -176,6 +182,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await Promise.all([applyMarketIndexes(), applyMarketIndexes()]);
   const market = { created_at: String(files[57]!.folderMillis), hash: files[57]!.hash };
   assert.deepEqual(await ledger('id'), [...pendingWithDeltaPolicy, market]);
+  await assert.rejects(applyVariantCover(), /Expected the exact 0058 ledger/);
   const marketProjection = { created_at: String(files[58]!.folderMillis), hash: files[58]!.hash };
   await db.transaction(async tx => {
     await tx.query('LOCK TABLE external_catalog IN ROW EXCLUSIVE MODE');
@@ -190,6 +197,20 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   assert.equal((await db.pool.query('SELECT FROM external_market_quote_models')).rowCount, 0);
   assert.equal((await db.pool.query('SELECT FROM external_market_quote_rows')).rowCount, 0);
   assert.deepEqual(await cursors(), beforeCursors);
+  const variantCover = { created_at: String(files[59]!.folderMillis), hash: files[59]!.hash };
+  const pendingThroughQuotes = [...pendingWithDeltaPolicy, market, marketProjection];
+  await assert.rejects(applyVariantCover(), /Variant facet index must be prebuilt/);
+  await db.pool.query(`CREATE INDEX CONCURRENTLY external_catalog_filter_variant_cover_idx
+    ON public.external_catalog_filter (listing_id)`);
+  await assert.rejects(applyVariantCover(), /Variant facet index definition or state does not match/);
+  assert.deepEqual(await ledger('id'), pendingThroughQuotes);
+  await db.pool.query('DROP INDEX CONCURRENTLY public.external_catalog_filter_variant_cover_idx');
+  await prebuildVariantCover(db);
+  const [, variantCli] = await Promise.all([applyVariantCover(), runMigrationCli('--apply-variant-cover-index')]);
+  assert.match(variantCli.stdout, /Database migrations applied/);
+  assert.deepEqual(await ledger('id'), [...pendingThroughQuotes, variantCover]);
+  await applyMarketIndexes();
+  await applyMarketProjection();
   await applyDeltaPolicy();
   await defer();
   await db.transaction(tx => tx.query(files[50]!.sql[0]!));
@@ -197,14 +218,15 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingWithDeltaPolicy, market, marketProjection, history[50]];
+  const completedById = [...pendingThroughQuotes, variantCover, history[50]];
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
-  const completedByTimestamp = [...completeThroughDelta, market, marketProjection];
+  const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover];
   assert.deepEqual(await ledger('id'), completedById);
   assert.deepEqual(await ledger('created_at'), completedByTimestamp);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyDeltaPolicy();
+  await applyVariantCover();
   assert.deepEqual(await ledger('id'), completedById);
   assert.deepEqual(await ledger('created_at'), completedByTimestamp);
 
@@ -241,6 +263,8 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     await applyMarketIndexes(completedDb);
     await applyMarketProjection(completedDb);
     await applyMarketProjection(completedDb);
+    await prebuildVariantCover(completedDb);
+    await applyVariantCover(completedDb);
     assert.deepEqual((await completedLedger()).rows, completedByTimestamp);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_full_delta_policy')).rowCount, 0);
     assert.deepEqual(await cursors(completedDb), completedBefore);

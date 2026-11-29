@@ -122,6 +122,9 @@ test('scoped filter views preserve exact three-language facets and leave the ful
     const fullBrand=await inventory.filters(filters({locale,make}));
     const models=await inventory.filters(filters({locale,make,projection:'models'}));
     assert.deepEqual(models,{catalog:'curated',makes:[],models:fullBrand.models,powertrains:[]});
+    const narrowed={locale,make,powertrain:'hev'};
+    assert.deepEqual((await inventory.filters(filters({...narrowed,projection:'models'}))).models,
+      (await inventory.filters(filters(narrowed))).models);
   }
   const empty=await inventory.filters(filters({q:'absent vehicles',projection:'overview'}));
   assert.equal(empty.total,0);
@@ -342,6 +345,43 @@ test('nested facet counts preserve the latest nonnull label when the newest hist
     const variants=await externalFacets(tx,filters({make:'fixture_make',model:'fixture_model',projection:'variants'}));
     assert.deepEqual(variants.filter(row=>row.kind!=='total').sort((a,b)=>a.kind.localeCompare(b.kind)),
       rows.filter(row=>row.kind==='trim'||row.kind==='generation').sort((a,b)=>a.kind.localeCompare(b.kind)));
+
+    const latest=externalIds.at(-1)!;
+    const scope={make:'fixture_make',model:'fixture_model'};
+    const trimName=async(expected:string)=>{
+      const optimized=await externalFacets(tx,filters({...scope,projection:'variants'}));
+      const original=await externalFacets(tx,filters(scope));
+      assert.deepEqual(optimized.sort((a,b)=>a.kind.localeCompare(b.kind)),
+        original.filter(row=>row.kind==='trim'||row.kind==='generation').sort((a,b)=>a.kind.localeCompare(b.kind)));
+      assert.equal(optimized.find(row=>row.kind==='trim')?.name,expected);
+    };
+    const setTrimLabel=(provenance:string)=>tx.query(`UPDATE external_catalog SET
+      localized=jsonb_set(localized,'{en,display,trim}',$2::jsonb) WHERE listing_id=$1`,
+    [latest,JSON.stringify({text:'Current trim label',provenance})]);
+    await setTrimLabel('source');
+    await trimName('Current trim label');
+    await tx.query(`INSERT INTO external_vehicle_extras(listing_id,locale,data,export_status)
+      VALUES($1,'en',$2,'unknown')`,[latest,JSON.stringify({names:{trim:{text:'Current trim label'}}})]);
+    await trimName('Current trim label');
+    await tx.query(`UPDATE external_vehicle_extras SET data=jsonb_set(data,'{names,trim,text}',to_jsonb('Authority trim label'::text))
+      WHERE listing_id=$1 AND locale='en'`,[latest]);
+    await trimName('Authority trim label');
+    await setTrimLabel('human');
+    await trimName('Current trim label');
+    await setTrimLabel('source');
+    await tx.query("INSERT INTO external_listing_overrides(listing_id,data) VALUES($1,'{\"facts\":{\"trim\":{}}}')",[latest]);
+    await trimName('Current trim label');
+
+    await tx.query("UPDATE external_catalog SET facts=facts-'trim'-'generation' WHERE listing_id=$1",[externalIds[0]]);
+    await tx.query("UPDATE external_catalog SET facts=facts-'trim' WHERE listing_id=$1",[externalIds[1]]);
+    await tx.query("UPDATE external_catalog SET facts=facts-'generation' WHERE listing_id=$1",[externalIds[2]]);
+    const scopedVariants=filters({...scope,projection:'variants'});
+    const indexed=await externalFacets(tx,scopedVariants);
+    assert.deepEqual(indexed.map(row=>[row.kind,row.count]).sort(),[['generation',6],['trim',6]]);
+    await tx.query('DROP INDEX external_catalog_filter_variant_cover_idx');
+    assert.deepEqual((await externalFacets(tx,scopedVariants)).sort((a,b)=>a.kind.localeCompare(b.kind)),
+      indexed.sort((a,b)=>a.kind.localeCompare(b.kind)));
+
     const overview=await externalFacets(tx,filters({projection:'overview'}));
     assert.equal(overview.find(row=>row.kind==='hasTrims')?.count,1);
     assert.equal(overview.find(row=>row.kind==='hasGenerations')?.count,1);
