@@ -24,7 +24,7 @@ MARKET_PROJECTION_TABLES = ('external_market_quote_models', 'external_market_quo
 _SUPPLIER_TABLES = tuple('''
     external_canonical_bindings external_catalog external_catalog_filter external_catalog_search external_catalog_overview_groups
     external_catalog_keyword_match external_catalog_keyword_match_en external_catalog_keyword_match_ru
-    external_catalog_keyword_match_state
+    external_catalog_keyword_match_state external_catalog_keyword_match_zh external_catalog_keyword_match_zh_state
     external_catalog_global_facets external_catalog_state external_formal_admission_state external_formal_admissions
     external_formal_expansion_operations external_formal_expansion_admissions
     external_full_admission_replays external_full_admission_replay_items

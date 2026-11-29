@@ -24,7 +24,7 @@ import {emptyLocalization,syncLocalization,applyLocalizationInput,projectDisplay
 import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
-import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, listExternalPage, listingUuid, preferIndexedHanPair, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -921,11 +921,11 @@ export class InventoryService {
       const params:unknown[]=[];const where=` WHERE ${publicConditions(query,params,quote)}`;
       const count=await tx.query(`SELECT count(*)::int AS total ${publicFrom}${where}`,params);
       const staffTotal:number=count.rows[0].total;
-      const indexedHan=Boolean(includeExternal&&await preferIndexedHanPair(tx,query));
       const sort=query.sort??'newest',numeric=numericSort(sort);
-      const keywordMode=includeExternal&&(isScopedShortKeywordSearch(query)||query.projection==='card'&&query.page===1&&!cursorMode&&sort==='newest')
+      const indexedHan=includeExternal&&await preferIndexedHanPair(tx,query);
+      const keywordMode=includeExternal&&!indexedHan&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query))
         ? await externalKeywordMatchMode(tx,query) : 'legacy';
-      const countWithSearchPage=includeExternal&&canCountExternalSearchPage(query,indexedHan);
+      const countWithSearchPage=includeExternal&&canCountExternalSearchPage(query,indexedHan,keywordMode);
       let externalTotal:number|undefined;
       if(includeExternal&&!countWithSearchPage) {
         phase?.('supplier_count');

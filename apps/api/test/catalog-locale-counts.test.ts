@@ -236,6 +236,90 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       { status: 503, reason: 'deadline', sqlState: '57014' });
   });
 
+  await t.test('Chinese keyword projection preserves exact pages, facets and current visibility', async () => {
+    const ids = [fixtures[1]!, fixtures[3]!];
+    const facts = (await db.pool.query('SELECT facts FROM external_catalog WHERE listing_id=$1', [ids[1]])).rows[0]!.facts;
+    await db.pool.query(`UPDATE external_catalog SET facts=jsonb_set(facts,'{make}','{"id":"honda","name":"Honda"}') WHERE listing_id=$1`, [ids[1]]);
+    await db.pool.query(`UPDATE external_catalog_search SET stock_text='',make_text='',model_text='',title_text=$2
+      WHERE listing_id=ANY($1::uuid[]) AND locale='zh'`, [ids, '宝马 对比 海狮']);
+    const statements: string[] = [];
+    const observed = { ...db, transaction: async <T>(work: (tx: PoolClient) => Promise<T>) => db.transaction(tx => work({
+      query: (sql: string, params?: unknown[]) => { statements.push(sql); return tx.query(sql, params); },
+    } as PoolClient)) } as Database;
+    const service = new InventoryService(observed, true);
+    const input = listingQuery('zh', { q: '宝马', pageSize: 1, priceView: 'usd', sort: 'newest' });
+    const filters = PublicFilterQuerySchema.parse({ locale: 'zh', view: 'localized', q: input.q, projection: 'overview' });
+    const list = (page=1, q=input.q) => service.listPublic({ ...input, q, page }, 'chinese-keyword');
+    const finish = async (action: 'backfill' | 'verify') => {
+      for (let n = 0; n < 10; n++) if ((await advanceKeywordMatch(db, action, 2, 'zh')).status === 'complete') return;
+      assert.fail(`Chinese keyword match ${action} did not finish`);
+    };
+    await db.pool.query('ALTER INDEX external_catalog_search_zh_han_pairs_idx RENAME TO han_pair_test_index');
+    try {
+      const [before, second, beforeFacets] = [await list(), await list(2), await service.filters(filters)];
+      assert.equal(before.meta.total, 2);
+      assert.equal(beforeFacets.total, 2);
+      assert.ok([...before.data.items, ...second.data.items].some(item => item.facts.make?.id === 'honda'));
+      const legacyStatements = statements.filter(sql => sql.includes('FROM public.external_catalog_keyword_match_zh f'));
+      assert.equal(legacyStatements.length, 0);
+      await assert.rejects(advanceKeywordMatch(db, 'activate', 2, 'zh'), /Complete and verify/);
+      assert.deepEqual(await advanceKeywordMatch(db, 'start', 2, 'zh'), { status: 'maintaining' });
+      await finish('backfill');
+      await db.pool.query("UPDATE external_catalog_keyword_match_zh SET search_document='broken' WHERE listing_id=$1", [ids[0]]);
+      await assert.rejects(finish('verify'), /verification found a difference/);
+      await db.pool.query('SELECT public.refresh_external_catalog_keyword_match_zh($1::uuid[])', [ids]);
+      await finish('verify');
+      assert.deepEqual(await advanceKeywordMatch(db, 'activate', 2, 'zh'), { status: 'active' });
+      assert.equal((await db.pool.query('SELECT ready FROM external_catalog_keyword_match_state')).rows[0]!.ready, false);
+      await assert.rejects(db.pool.query('TRUNCATE public.external_catalog_keyword_match_zh'), { code: '55000' });
+
+      statements.length = 0;
+      const [after, next] = [await list(), await list(2)];
+      assert.deepEqual(after.data, before.data);
+      assert.deepEqual(next.data, second.data);
+      assert.equal(after.meta.total, before.meta.total);
+      assert.equal(next.meta.total, second.meta.total);
+      assert.deepEqual(await service.filters(filters), beforeFacets);
+      assert.equal(statements.filter(sql => sql.includes('FROM public.external_catalog_keyword_match_zh f')).length, 3);
+      assert.equal(statements.filter(sql => sql.startsWith('WITH matching AS MATERIALIZED')).length, 2);
+      assert.equal((await list(3)).meta.total, 2);
+      assert.equal((await list(3)).data.items.length, 0);
+      assert.equal((await list(1, '杂项')).meta.total, 0);
+      assert.equal((await list(1, '海狮')).meta.total, 2);
+      statements.length = 0;
+      assert.equal((await service.listPublic({ ...input, make: 'honda' }, 'chinese-keyword-scope')).meta.total, 1);
+      assert.ok(statements.every(sql => !sql.includes('FROM public.external_catalog_keyword_match_zh f')));
+      await db.pool.query('ALTER INDEX han_pair_test_index RENAME TO external_catalog_search_zh_han_pairs_idx');
+      await db.pool.query('ANALYZE external_catalog_search');
+      assert.equal(await preferIndexedHanPair(db.pool, input), true);
+      statements.length = 0;
+      assert.equal((await list()).meta.total, 2);
+      assert.ok(statements.every(sql => !sql.includes('FROM public.external_catalog_keyword_match_zh f')));
+      await db.pool.query('ALTER INDEX external_catalog_search_zh_han_pairs_idx RENAME TO han_pair_test_index');
+
+      const tuple = async () => (await db.pool.query('SELECT xmin::text AS version FROM external_catalog_keyword_match_zh WHERE listing_id=$1', [ids[0]])).rows[0]!.version;
+      const originalTuple = await tuple();
+      await db.pool.query('UPDATE external_catalog_filter SET price_cny=price_cny+1 WHERE listing_id=$1', [ids[0]]);
+      assert.equal(await tuple(), originalTuple);
+      await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1", [ids[0]]);
+      assert.equal((await list()).meta.total, 1);
+      assert.equal((await service.filters(filters)).total, 1);
+      await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1", [ids[0]]);
+      assert.equal((await list()).meta.total, 2);
+      await db.pool.query("UPDATE external_catalog_search SET title_text='覆盖描述' WHERE locale='zh' AND listing_id=$1", [ids[1]]);
+      assert.equal((await list()).meta.total, 1);
+      assert.equal((await list(1, '覆盖')).meta.total, 1);
+      await advanceKeywordMatch(db, 'disable', 2, 'zh');
+      assert.equal((await list()).meta.total, 1);
+    } finally {
+      await db.pool.query('ALTER INDEX IF EXISTS han_pair_test_index RENAME TO external_catalog_search_zh_han_pairs_idx');
+      await advanceKeywordMatch(db, 'pause', 2, 'zh');
+      await db.pool.query('TRUNCATE public.external_catalog_keyword_match_zh');
+      await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1", [ids[0]]);
+      await db.pool.query('UPDATE external_catalog SET facts=$2 WHERE listing_id=$1', [ids[1], JSON.stringify(facts)]);
+    }
+  });
+
   await t.test('unscoped brand words reuse exact English and Russian text matches without restricting makes', async () => {
     const brand = fixtures[6]!, other = fixtures[7]!;
     const originalFacts = (await db.pool.query('SELECT facts FROM external_catalog WHERE listing_id=$1', [other])).rows[0]!.facts;
@@ -298,7 +382,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     await db.pool.query(`UPDATE external_catalog SET facts=jsonb_set(facts,'{model}','{"id":"corolla","name":"Corolla"}')
       WHERE listing_id=$1`, [ids[1]]);
     await db.pool.query(`UPDATE external_catalog_search SET title_text=$2
-      WHERE listing_id=ANY($1::uuid[]) AND locale IN ('en','ru')`, [ids, 'Special keyword fixture 100% RA']);
+      WHERE listing_id=ANY($1::uuid[]) AND locale IN ('en','ru')`, [ids, 'Special keyword fixture 100% RA BMW']);
     await db.pool.query(`UPDATE external_catalog_search SET make_text='R',model_text='A'
       WHERE listing_id=$1 AND locale IN ('en','ru')`, [ids[0]]);
     await db.pool.query(`UPDATE external_catalog_search SET title_text=title_text||$2
@@ -330,8 +414,17 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     await finish('verify');
 
     const statements: string[] = [];
+    let simulateOversizedMatch = false;
     const observed = { ...db, transaction: async <T>(work: (tx: PoolClient) => Promise<T>) => db.transaction(tx => work({
-      query: (sql: string, params?: unknown[]) => { statements.push(sql); return tx.query(sql, params); },
+      query: async (sql: string, params?: unknown[]) => {
+        statements.push(sql);
+        const result = await tx.query(sql, params);
+        if (simulateOversizedMatch && sql.startsWith('WITH matching AS MATERIALIZED')) {
+          // Simulate only the capped probe response. Fallback page and count run against PostgreSQL.
+          return { ...result, rows: [{ listing_id: null, total: 49_153 }] };
+        }
+        return result;
+      },
     } as PoolClient)) } as Database;
     const service = new InventoryService(observed, true);
     const query = listingQuery('en', { q: 'keyword fixture 100%' });
@@ -351,6 +444,15 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     assert.equal(scopedBefore.total, 2);
     assert.deepEqual(new Set([...first.data.items, ...second.data.items].map(item => item.id)), new Set(ids.map(id => `ext-${id}`)));
     assert.ok(statements.some(sql => sql.includes('FROM external_catalog_search\n    WHERE locale=') && sql.includes('OFFSET 0')));
+    const broad = listingQuery('en', { q: 'BMW', pageSize: 1, sort: 'newest', priceView: 'usd' });
+    const newestIds = (await db.pool.query<{ listing_id: string }>(`SELECT listing_id FROM external_catalog_filter
+      WHERE listing_id=ANY($1::uuid[]) ORDER BY published_at DESC,listing_id`, [ids])).rows.map(row => `ext-${row.listing_id}`);
+    statements.length = 0;
+    const broadBefore = await service.listPublic({ ...broad, page: 2 }, 'keyword-before-page2');
+    assert.equal(broadBefore.meta.total, 2);
+    assert.deepEqual(broadBefore.data.items.map(item => item.id), newestIds.slice(1));
+    assert.equal(statements.filter(sql => sql.includes('JOIN external_catalog_search s')).length, 2);
+    assert.ok(statements.every(sql => !sql.includes('FROM external_catalog_keyword_match f')));
     assert.deepEqual(await advanceKeywordMatch(db, 'activate', 2), { status: 'active' });
     await assert.rejects(db.pool.query('TRUNCATE external_catalog_keyword_match_en'), { code: '55000' });
     for (const locale of ['en', 'ru'] as const) {
@@ -361,6 +463,20 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       assert.equal(facets.total, baselineFacets.total);
       assert.deepEqual(current.data.items.map(item => item.id), baseline.data.items.map(item => item.id));
       assert.ok(statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f')).length >= 2);
+      statements.length = 0;
+      const broadSecond = await service.listPublic({ ...broad, locale, page: 2 }, 'keyword-active-page2');
+      assert.deepEqual(broadSecond.data.items.map(item => item.id), newestIds.slice(1));
+      assert.equal(broadSecond.meta.total, 2);
+      assert.equal(broadSecond.data.hasMore, false);
+      assert.equal(broadSecond.data.items[0]?.facts.make?.id, 'toyota'); // Literal title match across brands.
+      const narrowReads = statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f'));
+      assert.equal(narrowReads.length, 1);
+      assert.match(narrowReads[0]!, /^WITH matching AS MATERIALIZED/);
+      assert.ok(statements.every(sql => !sql.includes('JOIN external_catalog_search s')));
+      const pastEnd = await service.listPublic({ ...broad, locale, page: 3 }, 'keyword-active-past-end');
+      assert.deepEqual(pastEnd.data.items, []);
+      assert.equal(pastEnd.meta.total, 2);
+      assert.equal(pastEnd.meta.totalKind, 'exact');
       statements.length = 0;
       const currentFirst = await service.listPublic({ ...scoped, locale }, 'scoped-active');
       const currentSecond = await service.listPublic({ ...scoped, locale, page: 2 }, 'scoped-next');
@@ -383,6 +499,18 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       const underscore = await service.listPublic({ ...scoped, locale, q: '_' }, 'short-literal-underscore');
       assert.equal(underscore.meta.total, 1);
       assert.equal(underscore.data.items[0]?.id, `ext-${ids[1]}`);
+    }
+    statements.length = 0;
+    simulateOversizedMatch = true;
+    try {
+      const fallback = await service.listPublic({ ...broad, page: 2 }, 'keyword-match-cap-fallback');
+      assert.deepEqual(fallback.data.items.map(item => item.id), newestIds.slice(1));
+      assert.equal(fallback.meta.total, 2);
+      assert.equal(fallback.meta.totalKind, 'exact');
+      assert.equal(statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f')).length, 3);
+      assert.ok(statements.every(sql => !sql.includes('JOIN external_catalog_search s')));
+    } finally {
+      simulateOversizedMatch = false;
     }
     const covered = (locale:'en'|'ru') => statements.some(sql =>
       new RegExp(`FROM (?:public\\.)?external_catalog_keyword_match_${locale}\\b`).test(sql));
