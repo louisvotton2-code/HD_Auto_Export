@@ -133,7 +133,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   const staffManagement=new StaffManagement(db,auth);
   const loginAccounts=new LoginAccountLimiter(config.authSecret);
   const mediaStore=new LocalMediaStore(config.mediaRoot);
-  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled);
+  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled,config.publicKeywordTermPostings);
   const marketPrices=new MarketPriceService(db,config.externalCatalog,inventory);
   const sales=new SalesVehicleService(db,config.externalCatalog,config.salesIntegration.siteOrigin);
   const salesGate=salesAccess(config.salesIntegration.tokens);
@@ -444,6 +444,8 @@ export async function buildApp(config:Config=readConfig(), options:{
         LEFT JOIN external_listings el ON false WHERE h.id=1`);
       if(ready.rowCount!==1) throw new Error('Required initial data is unavailable');
       if(config.publicBrowseCacheEnabled) await db.pool.query('SELECT browse_generation FROM public_catalog_state LIMIT 0');
+      if(config.publicKeywordTermPostings) await db.pool.query(`SELECT t.term_id,m.listing_id
+        FROM public.external_keyword_terms_ready t LEFT JOIN public.external_keyword_term_members m ON false LIMIT 0`);
       if(config.publicSeoEnabled) await db.pool.query('SELECT 1 FROM seo_external_selection LIMIT 0');
       if(config.externalCatalog) {
         const externalReady=await db.pool.query(`SELECT el.formal_primary,el.first_imported_at,j.received_seq,sb.hash,sb.compressed,ss.revision,state.revision,state.locale_counts,f.locale_mask,o.text_source_identities,fs.version,fs.detail_turn,fs.timing_started_at,obs.slot_at,ve.export_status,ev.source_revision,ev.overview,overview.row_count,overview.make_winner_labels,global_facets.row_count,keyword.ready,keyword_match.locale FROM external_catalog_state state
