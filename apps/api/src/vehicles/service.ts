@@ -5,7 +5,7 @@ export { recordAudit as audit } from '../activity/service.js';
 import { activityChanges, draftChanges, localizationActivity, sameValue } from '../activity/changes.js';
 import type { AdminActivitySummary } from '@hd/contracts/admin';
 import { createHash, randomUUID } from 'node:crypto';
-import type { PoolClient, QueryResult } from 'pg';
+import type { PoolClient } from 'pg';
 import { AdminVehicleSchema, HomeVehicleIdSchema, VehicleTranslationSuggestionsSchema, BulkVehicleMutationResponseSchema, staffLoginFromEmail, type AdminVehicle, type AdminVehicleQuery, type VehicleDraftInput, type AdminHomeSections, type AvailabilityRequest,
   type BulkVehicleMutationRequest, type BulkVehicleMutationResult, type AdminVehicleFiltersQuery, type ConfirmPublicationPreviewRequest,
   VehicleLocalizationSchema, DisplayTranslationSuggestionsSchema, BRAND_CATALOG, normalizeBrandAlias, type LocalizationData, type VehicleLocalization, type SaveVehicleLocalization, type GenerateDisplayTranslations } from '@hd/contracts/admin';
@@ -62,7 +62,8 @@ const adminFrom = `${adminDrafts} LEFT JOIN vehicle_publications p ON p.id=v.pub
 const adminSelect = `SELECT ${adminColumns} ${adminFrom}`;
 const adminUploaderJoin = `LEFT JOIN staff uploader ON uploader.id=(SELECT a.actor_id FROM audit_events a
   WHERE a.vehicle_id=v.id AND a.operation='vehicle.create' ORDER BY a.created_at,a.id LIMIT 1)`;
-const publicFrom='FROM vehicles v JOIN vehicle_publications p ON p.id=v.published_revision_id LEFT JOIN publication_localizations pl ON pl.publication_id=p.id';
+const publicLocalizationJoin='LEFT JOIN publication_localizations pl ON pl.publication_id=p.id';
+const publicFrom=`FROM vehicles v JOIN vehicle_publications p ON p.id=v.published_revision_id ${publicLocalizationJoin}`;
 const publicColumns = `v.*,p.data AS publication_data,${localizationDataSql('pl')} AS published_localization,pl.bindings AS published_bindings,pl.projections`;
 const publicSelect = `SELECT ${publicColumns} ${publicFrom}`;
 // A change to any of these visible rows invalidates the ordinary manual detail.
@@ -316,6 +317,34 @@ function publicConditions(query:Omit<PublicFilterQuery,'projection'>,params:unkn
   const search=publicSearch(query,params);if(search)where.push(search);
   return where.join(' AND ');
 }
+const staffPublishedAtSql=`to_char(v.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_published_at`;
+type StaffPageRow=Row & {cursor_published_at:string;cursor_sort_value?:string|null};
+async function readStaffKeywordPage(tx:PoolClient,locale:Locale,where:string,params:unknown[],limit:number,offset:number) {
+  const selection=staffCardSelect(locale,params).replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},`);
+  params.push(limit,offset);
+  const limitParameter=`$${params.length-1}`,offsetParameter=`$${params.length}`;
+  // Keep the publication lookup keyed by current revision. Flattening the join can
+  // scan historical snapshots and evaluate their large JSON fields before joining.
+  const result=await tx.query<(StaffPageRow|{id:null}) & {total:number}>(`
+    WITH matched_staff AS MATERIALIZED (
+      SELECT v.id,v.published_at FROM vehicles v
+      JOIN LATERAL (
+        SELECT current_publication.id,current_publication.data FROM vehicle_publications current_publication
+        WHERE current_publication.id=v.published_revision_id OFFSET 0
+      ) p ON true
+      ${publicLocalizationJoin}${where}
+    ), staff_total AS MATERIALIZED (
+      SELECT count(*)::int AS total FROM matched_staff
+    ), picked_staff AS MATERIALIZED (
+      SELECT id FROM matched_staff ORDER BY published_at DESC,id LIMIT ${limitParameter} OFFSET ${offsetParameter}
+    )
+    SELECT cards.*,staff_total.total FROM staff_total LEFT JOIN (
+      SELECT card.* FROM picked_staff CROSS JOIN LATERAL (
+        ${selection} WHERE v.id=picked_staff.id OFFSET 0
+      ) card
+    ) cards ON true ORDER BY cards.published_at DESC,cards.id`,params);
+  return {total:result.rows[0]!.total,rows:result.rows.filter(row=>row.id!==null)};
+}
 function staffFacetSelection(query:PublicFilterQuery,params:unknown[],quote:FxQuote|null=null,pairs?:readonly CatalogModelPair[]) {
   const conditions=publicConditions(query,params,quote),fact="p.data->'facts'";
   const where=pairs ? `${conditions} AND ${catalogModelScope(params,pairs,`${fact}->'make'->>'id'`,`${fact}->'model'->>'id'`)}` : conditions;
@@ -381,7 +410,7 @@ async function observeCatalogRevision(tx:PoolClient,priceView:'usd'|undefined,ca
 }
 export type HomeModelFilterPhase = 'database'|'revision'|'home_scope'|'staff_facets'|'supplier_facets'|SupplierFacetPhase|'result';
 type FilterReadBudget = {deadline:number; signal?:AbortSignal; onBackend?:(pid:number)=>void};
-export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'supplier_count'|'supplier_page'|'result';
+export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_count'|'supplier_page'|'result';
 // These short indexed catalog queries should spend their budget on data, not LLVM compilation.
 // The catalog's origin queue already limits concurrent reads. Keep each read
 // within one database worker so cold aggregate queries do not multiply that load.
@@ -917,10 +946,14 @@ export class InventoryService {
       const binding=queryBinding(query,includeExternal);
       const cursor=query.cursor?decodeCursor(query.cursor,binding,version!,fx,query.sort):null;
       if(cursor?.stream==='external'&&!includeExternal)throw new ApiError(400,'INVALID_REQUEST','External cursor is unavailable.');
-      phase?.('staff_count');
+      const offset=cursor?0:(query.page-1)*query.pageSize;
+      const limit=query.pageSize+(cursorMode?1:0);
+      const fuseStaffKeywordPage=localized&&!!query.q?.trim()&&isShallowNumberedCardPage(query);
+      phase?.(fuseStaffKeywordPage?'staff_keyword_page':'staff_count');
       const params:unknown[]=[];const where=` WHERE ${publicConditions(query,params,quote)}`;
-      const count=await tx.query(`SELECT count(*)::int AS total ${publicFrom}${where}`,params);
-      const staffTotal:number=count.rows[0].total;
+      const staffPage=fuseStaffKeywordPage
+        ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset) : null;
+      const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${publicFrom}${where}`,params)).rows[0]!.total;
       const sort=query.sort??'newest',numeric=numericSort(sort);
       const indexedHan=includeExternal&&await preferIndexedHanPair(tx,query);
       const keywordMode=includeExternal&&!indexedHan&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query))
@@ -931,18 +964,17 @@ export class InventoryService {
         phase?.('supplier_count');
         externalTotal=await countExternal(tx,query,quote,indexedHan,keywordMode);
       }
-      phase?.('staff_page');
-      const offset=cursor?0:(query.page-1)*query.pageSize,time=Date.now();
-      const limit=query.pageSize+(cursorMode?1:0);
+      if(!staffPage)phase?.('staff_page');
+      const time=Date.now();
       const usdPriceOrder=fx!==undefined&&sort.startsWith('price_');
-      let column=sort==='mileage_asc'?"(p.data->'facts'->>'mileageKm')::numeric":sort==='year_desc'?"(p.data->'facts'->>'modelYear')::numeric":staffPriceAmountSql;
-      if(usdPriceOrder)column=usdSortAmount(column,"p.data->'price'->'money'->>'currency'",quote,params);
-      const selection=query.projection==='card'?staffCardSelect(query.locale,params):publicSelect;
-      // SQL regexes contain dollar tokens such as $': callback replacement preserves them literally.
-      const selected=selection.replace('SELECT ',()=>`SELECT to_char(v.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_published_at,${numeric?`(${column})::text AS cursor_sort_value,`:''}`);
-      const order=numeric?`ORDER BY ${catalogOrder(column,'v.id',sort)}`:'ORDER BY v.published_at DESC,v.id';
-      let staff:QueryResult<Row & {cursor_published_at:string;cursor_sort_value?:string|null}>|null=null;
-      if(cursor?.stream!=='external'&&(cursor||offset<staffTotal)) {
+      let staff:StaffPageRow[]=staffPage?.rows??[];
+      if(!staffPage&&cursor?.stream!=='external'&&(cursor||offset<staffTotal)) {
+        let column=sort==='mileage_asc'?"(p.data->'facts'->>'mileageKm')::numeric":sort==='year_desc'?"(p.data->'facts'->>'modelYear')::numeric":staffPriceAmountSql;
+        if(usdPriceOrder)column=usdSortAmount(column,"p.data->'price'->'money'->>'currency'",quote,params);
+        const selection=query.projection==='card'?staffCardSelect(query.locale,params):publicSelect;
+        // SQL regexes contain dollar tokens such as $': callback replacement preserves them literally.
+        const selected=selection.replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},${numeric?`(${column})::text AS cursor_sort_value,`:''}`);
+        const order=numeric?`ORDER BY ${catalogOrder(column,'v.id',sort)}`:'ORDER BY v.published_at DESC,v.id';
         let sql:string;
         if(cursor?.stream==='staff'&&!numeric) {
           params.push(cursor.after.publishedAt,cursor.after.id);
@@ -956,10 +988,10 @@ export class InventoryService {
           const seek=cursor?.stream==='staff'?` AND ${catalogSeek(column,'v.id',cursor.after,sort,params)}`:'';
           sql=`${selected}${where}${seek} ${order} LIMIT $${params.length+1} OFFSET $${params.length+2}`;params.push(limit,cursor?0:offset);
         }
-        staff=await tx.query<Row & {cursor_published_at:string;cursor_sort_value?:string|null}>(sql,params);
+        staff=(await tx.query<StaffPageRow>(sql,params)).rows;
       }
-      const items:Array<PublicVehicle|PublicVehicleCard>=staff?.rows.map(row=>query.projection==='card'?toCard(row,query.locale,query.view,query.priceView,quote):toPublic(row,query.locale,query.view,query.priceView,quote))??[];
-      const anchors:Array<{stream:'staff'|'external';after:CatalogAnchor}>=(staff?.rows??[]).map(row=>({stream:'staff',after:{id:row.id,publishedAt:row.cursor_published_at,...(numeric?{sortValue:row.cursor_sort_value??null}:{})}}));
+      const items:Array<PublicVehicle|PublicVehicleCard>=staff.map(row=>query.projection==='card'?toCard(row,query.locale,query.view,query.priceView,quote):toPublic(row,query.locale,query.view,query.priceView,quote));
+      const anchors:Array<{stream:'staff'|'external';after:CatalogAnchor}>=staff.map(row=>({stream:'staff',after:{id:row.id,publishedAt:row.cursor_published_at,...(numeric?{sortValue:row.cursor_sort_value??null}:{})}}));
       if(includeExternal&&items.length<limit) {
         phase?.('supplier_page');
         const external=await listExternalPage(tx,query,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
