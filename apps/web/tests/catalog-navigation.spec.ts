@@ -145,6 +145,19 @@ test('catalog pagination shows immediate local busy feedback, retains its cards 
   await expect(results.locator('[aria-current="page"]')).toHaveText('2');
 });
 
+test('mobile catalogue pagination works without AbortSignal.any', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true });
+  });
+  await page.goto('/en/cars/?pageSize=2');
+  const results = page.locator('#catalog-results');
+  await expect(page.locator('html')).toHaveAttribute('data-public-history-ready', '');
+  await results.locator('a[rel="next"]').click();
+  await expect(results.locator('[aria-current="page"]')).toHaveText('2');
+  await expect(results.getByTestId('public-resource-status')).not.toBeVisible();
+});
+
 test('a vehicle card opens a live document with no background detail prefetch', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/en/cars/?pageSize=2');
@@ -229,6 +242,8 @@ test('a restored detail hides old facts during revalidation and keeps them hidde
     });
     await requested;
     await expect(detail).not.toBeVisible();
+    await expect(page.getByTestId('public-resource-status')).toHaveAttribute('data-phase', 'checking');
+    await expect(page.getByTestId('public-vehicle-unavailable')).toHaveCount(0);
   } finally {
     release();
   }

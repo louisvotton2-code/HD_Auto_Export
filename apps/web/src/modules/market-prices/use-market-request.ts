@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 type RequestState<T> = { status: 'idle' | 'loading' }
   | { status: 'ready'; value: T }
@@ -8,10 +8,10 @@ type RequestState<T> = { status: 'idle' | 'loading' }
 
 export function useMarketRequest<T>(url: string | null, parse: (data: unknown) => T, timeoutMs = 10_000) {
   const [attempt, setAttempt] = useState(0);
-  const [settled, setSettled] = useState<{ key: string; state: RequestState<T> } | null>(null);
-  const key = `${attempt}:${url ?? ''}`;
+  const request = useMemo(() => ({ url, parse, timeoutMs, attempt }), [url, parse, timeoutMs, attempt]);
+  const [settled, setSettled] = useState<{ request: typeof request; state: RequestState<T> } | null>(null);
   useEffect(() => {
-    const requestUrl = url;
+    const { url: requestUrl, parse, timeoutMs } = request;
     if (!requestUrl) return;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -22,9 +22,9 @@ export function useMarketRequest<T>(url: string | null, parse: (data: unknown) =
         const state: RequestState<T> = response.ok
           ? { status: 'ready', value: parse(await response.json()) }
           : { status: 'error', code: response.status };
-        if (current) setSettled({ key, state });
+        if (current) setSettled({ request, state });
       } catch {
-        if (current) setSettled({ key, state: { status: 'error', code: 503 } });
+        if (current) setSettled({ request, state: { status: 'error', code: 503 } });
       } finally {
         window.clearTimeout(timeout);
       }
@@ -35,8 +35,8 @@ export function useMarketRequest<T>(url: string | null, parse: (data: unknown) =
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [key, parse, timeoutMs, url]);
+  }, [request]);
   const state: RequestState<T> = !url ? { status: 'idle' }
-    : settled?.key === key ? settled.state : { status: 'loading' };
+    : settled?.request === request ? settled.state : { status: 'loading' };
   return { state, retry: () => setAttempt(value => value + 1) };
 }

@@ -173,11 +173,19 @@ test('slow first statistics can finish and returning cancels an obsolete query',
   await page.clock.install();
   let releaseFirst = () => {};
   let releaseObsolete = () => {};
+  let releaseRestored = () => {};
   const firstResponse = new Promise<void>(resolve => { releaseFirst = resolve; });
   const obsoleteResponse = new Promise<void>(resolve => { releaseObsolete = resolve; });
+  const restoredResponse = new Promise<void>(resolve => { releaseRestored = resolve; });
+  let unfilteredReads = 0;
   await page.route(url => marketPath.test(url.pathname), async (route) => {
     const obsolete = new URL(route.request().url()).searchParams.has('yearMin');
-    await (obsolete ? obsoleteResponse : firstResponse);
+    if (obsolete) {
+      await obsoleteResponse;
+    } else {
+      unfilteredReads++;
+      await (unfilteredReads === 1 ? firstResponse : restoredResponse);
+    }
     if (!route.request().failure()) await route.fulfill({ json: fixtureReport('en', obsolete ? 1 : 3) });
   });
 
@@ -204,11 +212,16 @@ test('slow first statistics can finish and returning cancels an obsolete query',
     await page.evaluate(() => history.back());
     expect((await aborted).failure()?.errorText).toContain('ERR_ABORTED');
     await expect(page).toHaveURL(new RegExp(`\\?${selected}$`));
-    await expect(result).toContainText('21,000');
+    await expect.poll(() => unfilteredReads).toBe(2);
+    await expect(result).toHaveAttribute('aria-busy', 'true');
     await expect(result.getByRole('alert')).toHaveCount(0);
+    releaseRestored();
+    await expect(result).toContainText('21,000');
+    await expect(result).toHaveAttribute('aria-busy', 'false');
   } finally {
     releaseFirst();
     releaseObsolete();
+    releaseRestored();
   }
 });
 

@@ -84,6 +84,7 @@ export function PublicDetailResource({
       meta.remove();
     };
   }, [resource.missing]);
+  const checking = resource.phase === 'checking';
   return (
     <PublicFreshnessBoundary url={url} phase={resource.phase}>
       <VehicleSegmentContext value={segmentContext}>
@@ -91,21 +92,25 @@ export function PublicDetailResource({
         <main
           id="main"
           className="public-resource-missing"
-          data-testid={resource.missing ? 'public-vehicle-missing' : 'public-vehicle-unavailable'}
+          data-testid={checking ? undefined : resource.missing ? 'public-vehicle-missing' : 'public-vehicle-unavailable'}
         >
-          <h1>
-            {resource.missing
-              ? liveVehicleCopy[locale].missing
-              : publicVehicleMessages(locale).unavailable}
-          </h1>
-          {!resource.missing && resource.retryAfter <= 0 && (
-            <noscript>
-              <a href={`/${locale}/cars/${id}/`}>{publicVehicleMessages(locale).retry}</a>
-            </noscript>
+          {!checking && (
+            <>
+              <h1>
+                {resource.missing
+                  ? liveVehicleCopy[locale].missing
+                  : publicVehicleMessages(locale).unavailable}
+              </h1>
+              {!resource.missing && resource.retryAfter <= 0 && (
+                <noscript>
+                  <a href={`/${locale}/cars/${id}/`}>{publicVehicleMessages(locale).retry}</a>
+                </noscript>
+              )}
+              <VehicleCatalogReturnLink locale={locale}>
+                {publicVehicleMessages(locale).back}
+              </VehicleCatalogReturnLink>
+            </>
           )}
-          <VehicleCatalogReturnLink locale={locale}>
-            {publicVehicleMessages(locale).back}
-          </VehicleCatalogReturnLink>
         </main>
       ) : (
         <PublicVehicleDetail

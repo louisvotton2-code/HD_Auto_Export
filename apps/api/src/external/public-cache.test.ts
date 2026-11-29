@@ -640,8 +640,17 @@ test('the revision reader rejects missing, malformed or unavailable state withou
   const reader = (result: unknown) => ({ pool: { query: async () => result } }) as unknown as Parameters<typeof readPublicCatalogRevision>[0];
   assert.deepEqual(await readPublicCatalogRevision(reader({ rowCount: 1, rows: [version()] })), version());
   for (const result of [{ rowCount: 0, rows: [] }, { rowCount: 1, rows: [{ epoch: 'invalid', revision: '1' }] }, { rowCount: 1, rows: [version('0')] }]) {
-    await assert.rejects(readPublicCatalogRevision(reader(result)), { status: 503 });
+    await assert.rejects(readPublicCatalogRevision(reader(result)), { status: 503, revisionFailure: { phase: 'result' } });
   }
+  const capacity = Object.assign(new Error('synthetic private database error'), {code:'57014'});
+  const db = {pool:{query:async()=>{throw capacity;}}};
+  const cache = new PublicCatalogCache({namespace:'hd:revision-diagnostics'},
+    {readRevision:(usd,scope)=>readPublicCatalogRevision(db,usd,scope)});
+  await assert.rejects(cache.currentVersion(), {
+    status:503, reason:'revision-read', sqlState:'57014',
+    revisionFailure:{phase:'query',database:{code:'SQL_STATEMENT_CANCELLED',stage:'statement'}},
+    message:'Public catalog is temporarily unavailable.',
+  });
 });
 
 test('response stamps preserve original expiry through L1 and Redis, never extending layered SSR reuse',async()=>{
