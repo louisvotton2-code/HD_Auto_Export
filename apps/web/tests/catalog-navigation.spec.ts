@@ -52,6 +52,16 @@ test('mobile catalog navigation shows cards before filters and keeps the paginat
   await expect(page).toHaveURL(/\/en\/cars\/$/);
   await expect(results.locator('[aria-current="page"]')).toHaveText('1');
   await expect(page.locator('select[name="make"] option[value="beta"]')).toHaveCount(1);
+  await expect.poll(() => reads).toBe(2);
+  await results.locator('a[rel="next"]').click();
+  await expect(results.locator('[aria-current="page"]')).toHaveText('2');
+  await results.locator('a[rel="prev"]').click();
+  await expect(page).toHaveURL(/\/en\/cars\/$/);
+  await expect(results.locator('[aria-current="page"]')).toHaveText('1');
+  await expect(results).toHaveAttribute('aria-busy', 'false');
+  // Give a replayed history signal time to issue a redundant fetch.
+  await page.waitForTimeout(150);
+  expect(reads).toBe(2);
 });
 
 test('mobile catalog keeps its scroll position when model variants arrive before the other filters', async ({ page, request }) => {

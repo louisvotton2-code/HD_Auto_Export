@@ -79,6 +79,7 @@ export function usePublicResource<T>(
     url?: string;
     navigation?: number;
   }>({ id: 0 });
+  const handledNavigation = useRef(0);
   const initialRef = useRef(initial);
   const initialRateRef = useRef(initialRetryAfter);
   const initialLoadRef = useRef(loadOnMount);
@@ -239,11 +240,15 @@ export function usePublicResource<T>(
   useEffect(
     () =>
       subscribePublicNavigation((signal) => {
-        if (!signal.ready || active.current.navigationPath !== signal.path) return;
+        if (!signal.ready || active.current.navigationPath !== signal.path || signal.id <= handledNavigation.current) return;
         // popstate can arrive before Next commits the new search params. The URL-change effect loads that entry.
         const search = active.current.navigationSearch;
-        if (search === undefined || (search === signal.search && search === new URLSearchParams(location.search).toString()))
-          void load();
+        if (search !== undefined && (search !== signal.search || search !== new URLSearchParams(location.search).toString())) return;
+        // A late subscriber can receive the same history event again after an ordinary query change.
+        handledNavigation.current = signal.id;
+        const previous = request.current;
+        if (previous.url === active.current.url && previous.navigation === signal.id && !previous.controller?.signal.aborted) return;
+        void load();
       }),
     [load, navigationSearch],
   );
