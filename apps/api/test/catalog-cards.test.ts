@@ -112,6 +112,76 @@ test('a late offset proof checks supplier card media and current visibility by s
   }
 });
 
+test('keyword card pages use current staff publications and preserve the staff-to-supplier boundary',async()=>{
+  const term='Mercedes-Benz',staffStamp='2026-03-01T00:00:00.000001Z',externalStamp='2026-03-02T00:00:00.000001Z';
+  const staffBefore=(await db.pool.query(`SELECT id,published_revision_id,published_at::text AS stamp,availability
+    FROM vehicles WHERE id=ANY($1::uuid[])`,[staff])).rows;
+  const vendorIds=external.slice(0,3);
+  const externalBefore=(await db.pool.query(`SELECT c.listing_id,c.published_at::text AS stamp,c.localized,l.upstream_state
+    FROM external_catalog c JOIN external_listings l ON l.id=c.listing_id WHERE c.listing_id=ANY($1::uuid[])`,[vendorIds])).rows;
+  try {
+    await db.transaction(async tx=>{
+      for(const [index,id] of staff.entries()) {
+        const snapshot=randomUUID();
+        await tx.query(`INSERT INTO vehicle_publications(id,vehicle_id,data)
+          SELECT $2,v.id,jsonb_set(p.data,'{content,title,translations,en,text}',to_jsonb($3::text))
+          FROM vehicles v JOIN vehicle_publications p ON p.id=v.published_revision_id WHERE v.id=$1`,
+        [id,snapshot,`Staff comparison ${term}`]);
+        // Keep the only matching revision historical for one active car.
+        if(index!==2)await tx.query(`UPDATE vehicles SET published_revision_id=$2,published_at=$3,availability=$4 WHERE id=$1`,
+          [id,snapshot,staffStamp,index===3?'sold':'available']);
+      }
+      await tx.query(`UPDATE external_catalog SET published_at=$2,localized=jsonb_set(localized,'{en,title,text}',to_jsonb($3::text))
+        WHERE listing_id=ANY($1::uuid[])`,[vendorIds,externalStamp,`Supplier comparison ${term}`]);
+      await tx.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[vendorIds[2]]);
+    });
+    const manual=staff.slice(0,2).sort(),supplier=vendorIds.slice(0,2).sort().map(id=>`ext-${id}`);
+    const input={q:term,sort:'newest',pageSize:3};
+    const statements:string[]=[];
+    const observed={...db,transaction:async<T>(work:(tx:PoolClient)=>Promise<T>)=>db.transaction(tx=>work({
+      query:(sql:string,values?:unknown[])=>{statements.push(sql);return tx.query(sql,values);},
+    } as PoolClient))} as Database;
+    let proof:CatalogRevisionProof|undefined;
+    const first=await new InventoryService(observed,true).listPublic(query(input),'keyword-staff',undefined,(_revision,verify)=>{proof=verify;});
+    assert.equal(statements.filter(sql=>sql.includes('WITH matched_staff AS MATERIALIZED')).length,1);
+    assert.equal(statements.filter(sql=>sql.includes('strpos(lower(coalesce(')).length,1,'one staff matching statement');
+    assert.deepEqual(ids(first),[...manual,supplier[0]]);
+    assert.equal(first.meta.total,4);
+    assert.equal(first.meta.totalKind,'exact');
+    assert.equal(first.data.hasMore,true);
+    const second=await service.listPublic(query({...input,page:2}),'keyword-supplier-offset');
+    assert.deepEqual(ids(second),[supplier[1]]);
+    assert.equal(second.meta.total,4);
+    assert.equal(second.data.hasMore,false);
+    for (const page of [3,30]) {
+      const pastEnd=await service.listPublic(query({...input,page}),'keyword-past-end');
+      assert.deepEqual(ids(pastEnd),[]);
+      assert.equal(pastEnd.meta.total,4);
+    }
+    const empty=await service.listPublic(query({...input,q:'Missing keyword for this fixture'}),'keyword-empty');
+    assert.deepEqual(ids(empty),[]);
+    assert.equal(empty.meta.total,0);
+    assert.ok(proof);
+    const recheck=()=>proof!(performance.now()+3000,new AbortController().signal);
+    assert.ok(await recheck());
+    await db.pool.query("UPDATE vehicles SET availability='sold' WHERE id=$1",[manual[0]]);
+    assert.equal(await recheck(),null);
+    const after=await service.listPublic(query(input),'keyword-staff-sold');
+    assert.deepEqual(ids(after),[manual[1],...supplier]);
+    assert.equal(after.meta.total,3);
+  } finally {
+    await db.transaction(async tx=>{
+      for(const row of staffBefore)await tx.query('UPDATE vehicles SET published_revision_id=$2,published_at=$3,availability=$4 WHERE id=$1',
+        [row.id,row.published_revision_id,row.stamp,row.availability]);
+      for(const row of externalBefore) {
+        await tx.query('UPDATE external_listings SET upstream_state=$2 WHERE id=$1',[row.listing_id,row.upstream_state]);
+        await tx.query('UPDATE external_catalog SET published_at=$2,localized=$3 WHERE listing_id=$1',
+          [row.listing_id,row.stamp,JSON.stringify(row.localized)]);
+      }
+    });
+  }
+});
+
 test('every sort preserves the global staff group, deterministic ties and null tail across offset and cursor pages',async()=>{
   const tied=(values:string[])=>[values[1]!,values[2]!].sort();
   const expected={
