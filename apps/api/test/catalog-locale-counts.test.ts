@@ -414,13 +414,13 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     await finish('verify');
 
     const statements: string[] = [];
-    let simulateOversizedMatch = false;
+    let simulateOversizedLegacyMatch = false;
     const observed = { ...db, transaction: async <T>(work: (tx: PoolClient) => Promise<T>) => db.transaction(tx => work({
       query: async (sql: string, params?: unknown[]) => {
         statements.push(sql);
         const result = await tx.query(sql, params);
-        if (simulateOversizedMatch && sql.startsWith('WITH matching AS MATERIALIZED')) {
-          // Simulate only the capped probe response. Fallback page and count run against PostgreSQL.
+        if (simulateOversizedLegacyMatch && sql.startsWith('WITH matching AS MATERIALIZED') && sql.includes('LIMIT 49153')) {
+          // Simulate only the legacy probe response. Fallback page and count run against PostgreSQL.
           return { ...result, rows: [{ listing_id: null, total: 49_153 }] };
         }
         return result;
@@ -453,6 +453,17 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     assert.deepEqual(broadBefore.data.items.map(item => item.id), newestIds.slice(1));
     assert.equal(statements.filter(sql => sql.includes('JOIN external_catalog_search s')).length, 2);
     assert.ok(statements.every(sql => !sql.includes('FROM external_catalog_keyword_match f')));
+    statements.length = 0;
+    simulateOversizedLegacyMatch = true;
+    try {
+      const fallback = await service.listPublic(broad, 'legacy-keyword-match-cap-fallback');
+      assert.deepEqual(fallback.data.items.map(item => item.id), newestIds.slice(0,1));
+      assert.equal(fallback.meta.total, 2);
+      assert.equal(fallback.meta.totalKind, 'exact');
+      assert.equal(statements.filter(sql => sql.includes('JOIN external_catalog_search s')).length, 3);
+    } finally {
+      simulateOversizedLegacyMatch = false;
+    }
     assert.deepEqual(await advanceKeywordMatch(db, 'activate', 2), { status: 'active' });
     await assert.rejects(db.pool.query('TRUNCATE external_catalog_keyword_match_en'), { code: '55000' });
     for (const locale of ['en', 'ru'] as const) {
@@ -472,6 +483,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       const narrowReads = statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f'));
       assert.equal(narrowReads.length, 1);
       assert.match(narrowReads[0]!, /^WITH matching AS MATERIALIZED/);
+      assert.doesNotMatch(narrowReads[0]!, /LIMIT (8193|49153)|SELECT total FROM totals/);
       assert.ok(statements.every(sql => !sql.includes('JOIN external_catalog_search s')));
       const pastEnd = await service.listPublic({ ...broad, locale, page: 3 }, 'keyword-active-past-end');
       assert.deepEqual(pastEnd.data.items, []);
@@ -499,18 +511,6 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       const underscore = await service.listPublic({ ...scoped, locale, q: '_' }, 'short-literal-underscore');
       assert.equal(underscore.meta.total, 1);
       assert.equal(underscore.data.items[0]?.id, `ext-${ids[1]}`);
-    }
-    statements.length = 0;
-    simulateOversizedMatch = true;
-    try {
-      const fallback = await service.listPublic({ ...broad, page: 2 }, 'keyword-match-cap-fallback');
-      assert.deepEqual(fallback.data.items.map(item => item.id), newestIds.slice(1));
-      assert.equal(fallback.meta.total, 2);
-      assert.equal(fallback.meta.totalKind, 'exact');
-      assert.equal(statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f')).length, 3);
-      assert.ok(statements.every(sql => !sql.includes('JOIN external_catalog_search s')));
-    } finally {
-      simulateOversizedMatch = false;
     }
     const covered = (locale:'en'|'ru') => statements.some(sql =>
       new RegExp(`FROM (?:public\\.)?external_catalog_keyword_match_${locale}\\b`).test(sql));
