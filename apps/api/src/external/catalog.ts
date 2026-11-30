@@ -581,14 +581,17 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
       needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
   const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
-  // A newest search can reuse exact matches for both the total and the page.
-  // Keep the wide public projection out of the match set.
-  // Known unscoped brand words often exceed the small probe. Use a larger
-  // bound for their narrow ID/time rows, but keep the same literal predicate.
-  const matchLimit=includeTotal&&(mode==='chinese-projection' ||
-    query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q}))
-    ? 49_152 : maxCombinedSearchMatches;
-  const selection=includeTotal?`SELECT f.* FROM matching f WHERE (SELECT total FROM totals)<=${matchLimit}`:matched;
+  // A verified compact match needs one scan even for broad terms. Reuse only
+  // listing IDs and publication times for the exact count and bounded top-N.
+  // Keep the capped probe for the legacy search/filter join.
+  const compact=mode==='projection'||mode==='chinese-projection';
+  const matchLimit=includeTotal&&!compact
+    ? query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q})
+      ? 49_152 : maxCombinedSearchMatches
+    : undefined;
+  const matchBound=matchLimit===undefined?'':` LIMIT ${matchLimit+1}`;
+  const withinBound=matchLimit===undefined?'':` WHERE (SELECT total FROM totals)<=${matchLimit}`;
+  const selection=includeTotal?`SELECT f.* FROM matching f${withinBound}`:matched;
   const order=numeric?`ORDER BY ${catalogOrder(column,'f.listing_id',sort)}`:filterOrdered;
   let picked:string;
   if(after && !numeric) {
@@ -614,16 +617,15 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     JOIN external_listings l ON l.id=c.listing_id${localeJoin}${extrasJoin}
     ${visible}`;
   const result=await tx.query<CatalogRow & {cursor_published_at:string;cursor_sort_value?:string|null;total?:number}>(includeTotal
-    ? `WITH matching AS MATERIALIZED (${matched} LIMIT ${matchLimit+1}),
+    ? `WITH matching AS MATERIALIZED (${matched}${matchBound}),
       totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching), picked AS MATERIALIZED (${picked})
       SELECT page.*, totals.total FROM totals
       LEFT JOIN (${page}) page ON true ORDER BY page.published_at DESC,page.listing_id`
     : `WITH ${selected}picked AS MATERIALIZED (${picked}) ${page}
       ${numeric?`ORDER BY ${catalogOrder('picked.sort_value','c.listing_id',sort)}`:ordered}`,values);
   const total=result.rows[0]?.total;
-  // Common terms may match most of the catalog. In that case keep the usual
-  // ordered page plan and let the caller compute the exact total separately.
-  if(total!==undefined&&total>matchLimit) return listExternalPage(tx,query,limit,offset,time,after,quote,false,undefined,indexedHan,mode);
+  // Over the legacy probe bound, use the ordered page and a separate exact count.
+  if(matchLimit!==undefined&&total!==undefined&&total>matchLimit) return listExternalPage(tx,query,limit,offset,time,after,quote,false,undefined,indexedHan,mode);
   // An out-of-range offset still returns the exact total, with no vehicle row.
   const rows=result.rows.filter(row=>row.listing_id!==null);
   return {items:await materialize(tx,rows,query.locale,time,query.priceView,quote,query.projection==='card'),
