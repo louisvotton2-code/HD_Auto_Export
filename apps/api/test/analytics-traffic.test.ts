@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { AnalyticsTrafficQuerySchema } from '@hd/contracts/analytics';
+import { AnalyticsTrafficQuerySchema, AnalyticsTrafficSchema } from '@hd/contracts/analytics';
 import { getAnalyticsTraffic } from '../src/analytics/traffic.js';
 import { createDatabase } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
@@ -63,7 +63,7 @@ test('reports independent missing web documents even when consent analytics have
   assert.deepEqual(optIn.quality.visits,{...visitQuality,coverage:'not_collected',expectedHours:10,importedHours:0,latestHour:null});
 });
 
-test('covers whole Shanghai hours, counts zero snapshots, compares matched elapsed hours and ranks all contact vehicles',async()=>{
+test('covers whole Shanghai hours, counts zero snapshots, compares matched elapsed hours and ranks all contact vehicles',async t=>{
   await db.pool.query(`INSERT INTO analytics_document_snapshots(hour,status,digest,imported_at) VALUES
       ('2026-11-19 16:00+00','complete',repeat('a',64),now()),
       ('2026-11-20 02:00+00','complete',repeat('b',64),now()),
@@ -130,6 +130,39 @@ test('covers whole Shanghai hours, counts zero snapshots, compares matched elaps
   const telegram=await read({period:'today',rankBy:'telegram'});
   assert.equal(telegram.ranking.items[0]!.vehicleId,b);
   assert.equal(telegram.ranking.items[0]!.title,null);
+
+  await t.test('only links ranked vehicles with a current public Chinese detail', async()=>{
+    const query=AnalyticsTrafficQuerySchema.parse({period:'today',locale:'ru',rankingLinks:'zh'});
+    const readLinks=(supplierCatalog:boolean, visits=false)=>getAnalyticsTraffic(db,
+      visits?{...query,include:'unique-ip-visits'}:query,quality,clock,visits?visitQuality:undefined,supplierCatalog);
+    const paths=(report:Awaited<ReturnType<typeof readLinks>>)=>report.ranking.items.map(item=>item.detailPath);
+    assert.deepEqual(paths(await readLinks(true)),[undefined,undefined,`/zh/cars/${a}/`]);
+
+    await db.pool.query(`UPDATE external_catalog SET localized=localized||$2::jsonb WHERE listing_id=$1`,[c,
+      JSON.stringify({zh:{title:{text:'三方车源'}}})]);
+    const linked=await readLinks(true,true);
+    assert.equal(linked.ranking.total,3);
+    assert.deepEqual(paths(linked),[`/zh/cars/ext-${c}/`,undefined,`/zh/cars/${a}/`]);
+    assert.deepEqual(paths(await readLinks(false)),[undefined,undefined,`/zh/cars/${a}/`]);
+    assert.ok((await read({period:'today'})).ranking.items.every(item=>!Object.hasOwn(item,'detailPath')));
+    const first=linked.ranking.items[0]!;
+    assert.equal(AnalyticsTrafficSchema.shape.ranking.shape.items.element.safeParse({...first,detailPath:`/zh/cars/${a}/`}).success,false);
+    assert.equal(AnalyticsTrafficQuerySchema.safeParse({rankingLinks:'en'}).success,false);
+
+    await db.pool.query("UPDATE vehicles SET availability='sold',availability_checked_at=now() WHERE id=$1",[a]);
+    assert.deepEqual(paths(await readLinks(true)),[`/zh/cars/ext-${c}/`,undefined,`/zh/cars/${a}/`]);
+    // The override guards the link even if a supplier projection is still present.
+    await db.pool.query('INSERT INTO external_listing_overrides(listing_id,data) VALUES ($1,$2)',[c,{hidden:true}]);
+    assert.deepEqual(paths(await readLinks(true)),[undefined,undefined,`/zh/cars/${a}/`]);
+    await db.pool.query('DELETE FROM external_listing_overrides WHERE listing_id=$1',[c]);
+    assert.equal((await readLinks(true)).ranking.items[0]!.detailPath,`/zh/cars/ext-${c}/`);
+    await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[c]);
+    await db.pool.query("UPDATE vehicles SET publication_state='archived' WHERE id=$1",[a]);
+    const unavailable=await readLinks(true);
+    assert.deepEqual(paths(unavailable),[undefined,undefined,undefined]);
+    assert.deepEqual(unavailable.ranking.items.map(item=>[item.vehicleId,item.totalContactClicks]),
+      linked.ranking.items.map(item=>[item.vehicleId,item.totalContactClicks]));
+  });
 });
 
 test('retention limits selected documents and contact aggregates independently of delayed pruning', async()=>{

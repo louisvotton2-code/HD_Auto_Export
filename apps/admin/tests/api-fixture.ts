@@ -2,7 +2,7 @@
 import type { Page, Route } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { adminVehicleFixture, makeVehicleLocalizationFixture, makePublicationPreviewFixture, makePublishReadinessFixture } from '@hd/contracts/fixtures';
-import { VehicleLocalizationSchema, type AdminVehicle, type DisplayField, type StaffMe, type TranslatableField, type VehicleDraftInput, type VehicleLocalization } from '@hd/contracts/admin';
+import { MAX_INTERNAL_NOTE_UPLOADS, VehicleLocalizationSchema, type AdminVehicle, type DisplayField, type StaffMe, type TranslatableField, type VehicleDraftInput, type VehicleLocalization } from '@hd/contracts/admin';
 
 import { PublicationPreviewFrameMessageSchema, ConfirmPublicationPreviewRequestSchema, LocaleSchema, PublicationPreviewSchema, PublicationPreviewResponseSchema, PublishReadinessSchema, PublishReadinessResponseSchema, type ConfirmPublicationPreviewRequest, type Locale, type PublicationPreview, type PublishReadiness } from '@hd/contracts/admin';
 import { CreateTranslationPlanRequestSchema, GenerateTranslationPlanRequestSchema, RecoverableTranslationPlanResponseSchema, SaveVehicleTranslationBundleSchema, VehicleTranslationBundleResponseSchema, TranslationPlanResponseSchema, TranslationPlanResultResponseSchema, TranslationPlanStatusSchema, TranslationPlanStatusResponseSchema, parseVehicleDraftWrite, type CreateTranslationPlanRequest, type SaveVehicleTranslationBundle, type TranslationPlan, type TranslationPlanStatus } from '@hd/contracts/admin';
@@ -155,6 +155,9 @@ export async function installApi(page: Page, options: {
         items: filtered.slice((pageNumber - 1) * pageSize, pageNumber * pageSize),
         page: pageNumber, pageSize, total: filtered.length, hasMore: pageNumber * pageSize < filtered.length,
       }));
+    }
+    if (/^\/api\/v1\/admin\/vehicles\/[^/]+\/internal-note-media$/.test(url.pathname) && request.method() === 'GET') {
+      return reply(route, envelope({ items: [], uploads: [], used: 0, limit: MAX_INTERNAL_NOTE_UPLOADS }));
     }
     const publicationPath = url.pathname.match(/^\/api\/v1\/admin\/vehicles\/([^/]+)\/(publish-readiness|publication-preview)(\/confirm)?$/);
     if (publicationPath) {

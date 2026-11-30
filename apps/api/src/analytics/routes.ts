@@ -189,7 +189,7 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
     if(query.endDate && query.endDate>localDate.format())
       throw new ApiError(400,'INVALID_REQUEST','Report dates cannot extend beyond today in Asia/Shanghai.');
     return envelope(await trafficReader.run(()=>getAnalyticsTraffic(db,query,{...contactQuality},undefined,
-      query.include==='unique-ip-visits'?ipVisitQuality():undefined)),request);
+      query.include==='unique-ip-visits'?ipVisitQuality():undefined,config.externalCatalog)),request);
   });
   return analytics;
 }

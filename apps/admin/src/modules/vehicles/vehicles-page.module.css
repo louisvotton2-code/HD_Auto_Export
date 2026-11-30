@@ -3,3 +3,5 @@
 .timeMeta time { display: block; }
 .statusTag { max-width: 100%; white-space: normal; }
 .uploaderFilters { margin-top: 14px; }
+.noteText { max-height: 5.75em; margin: 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+.noteDetails { padding-inline: 0; }

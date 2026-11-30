@@ -47,9 +47,18 @@ const visitRangesSql = `, visit_state AS (
 const visitValue = (alias:string) => `jsonb_build_object('uniqueIpVisits',CASE
   WHEN ${alias}.visits>0 OR ${alias}.visit_coverage='complete' THEN coalesce(${alias}.visits,0) END)`;
 
+// Match the full trim used by the public detail eligibility check.
+const titleWhitespace = String.raw`U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF'`;
+function rankingLinksSql(externalEnabledParameter: '$13'|'$14') {
+  return ` || CASE WHEN CASE WHEN r.supplier THEN ${externalEnabledParameter}::boolean AND c.listing_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM external_catalog_search s WHERE s.listing_id=c.listing_id AND s.locale='zh')
+    ELSE p.id IS NOT NULL AND nullif(btrim(p.data#>>'{content,title,translations,zh,text}',${titleWhitespace}),'') IS NOT NULL
+    END THEN jsonb_build_object('detailPath','/zh/cars/'||r."vehicleId"||'/') ELSE '{}'::jsonb END`;
+}
+
 // Contact aggregates intentionally have no language or page type. Filters apply
 // only to gateway documents and to the display language of ranking titles.
-const trafficSql = (includeVisits:boolean) => `
+const trafficSql = (includeVisits:boolean, includeRankingLinks:boolean) => `
   WITH clock AS (
     SELECT coalesce($6::timestamptz,statement_timestamp()) AS now
   ), calendar AS (
@@ -148,7 +157,7 @@ const trafficSql = (includeVisits:boolean) => `
         ELSE 'HD-'||lpad(v.stock_number::text,greatest(6,length(v.stock_number::text)),'0') END,
       'title',CASE WHEN r.supplier THEN ${title('c.localized',"->'title'->>'text'")}
         ELSE ${title("(p.data->'content'->'title'->'translations')","->>'text'")} END
-    ) AS item
+    )${includeRankingLinks?rankingLinksSql(includeVisits?'$14':'$13'):''} AS item
     FROM ranked r
     LEFT JOIN vehicles v ON NOT r.supplier AND v.id=r.vehicle_id
     LEFT JOIN vehicle_publications p ON v.publication_state='published' AND v.deleted_at IS NULL AND p.id=v.published_revision_id
@@ -187,20 +196,20 @@ const trafficSql = (includeVisits:boolean) => `
   CROSS JOIN observed_ranges cu CROSS JOIN observed_ranges pr
   WHERE r.kind='report' AND cu.kind='current' AND pr.kind='previous'`;
 
-const legacyTrafficSql=trafficSql(false);
-const trafficWithVisitsSql=trafficSql(true);
 const disabledVisitQuality:AnalyticsIpVisitQuality={configured:false,accepted:0,duplicates:0,rejected:0,rateLimited:0,unavailable:0,since:new Date().toISOString()};
 
 export async function getAnalyticsTraffic(db:Database,query:AnalyticsTrafficQuery,contactQuality:AnalyticsTrafficContactQuality,
-  now?:Date,visitQuality:AnalyticsIpVisitQuality=disabledVisitQuality):Promise<AnalyticsTraffic> {
+  now?:Date,visitQuality:AnalyticsIpVisitQuality=disabledVisitQuality,externalCatalog=false):Promise<AnalyticsTraffic> {
   return db.transaction(async tx=>{
     await tx.query("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout='2500ms'; SET LOCAL lock_timeout='250ms'");
     const {days,period,granularity,page,pageSize,startDate,endDate,locale,pageType,rankBy}=query;
     const includeVisits=query.include==='unique-ip-visits';
-    const values=[days??(period?1:30),period??null,granularity,page,pageSize,
+    const includeRankingLinks=query.rankingLinks==='zh';
+    const values:unknown[]=[days??(period?1:30),period??null,granularity,page,pageSize,
       now??null,startDate??null,endDate??null,locale??null,pageType??null,rankBy,JSON.stringify(contactQuality)];
     if(includeVisits)values.push(JSON.stringify(visitQuality));
-    const result=await tx.query<{traffic:AnalyticsTraffic}>(includeVisits?trafficWithVisitsSql:legacyTrafficSql,values);
+    if(includeRankingLinks)values.push(externalCatalog);
+    const result=await tx.query<{traffic:AnalyticsTraffic}>(trafficSql(includeVisits,includeRankingLinks),values);
     return AnalyticsTrafficSchema.parse(result.rows[0]?.traffic);
   });
 }

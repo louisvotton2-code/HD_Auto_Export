@@ -2,6 +2,7 @@ import { vehicleSeo } from '../seo/service.js';
 import {inlineDetail} from './inline-detail.js';
 import { recordAudit as audit, staffActivitySql } from '../activity/service.js';
 export { recordAudit as audit } from '../activity/service.js';
+import { replaceInternalNoteMedia } from '../media/internal-notes.js';
 import { activityChanges, draftChanges, localizationActivity, sameValue } from '../activity/changes.js';
 import type { AdminActivitySummary } from '@hd/contracts/admin';
 import { createHash, randomUUID } from 'node:crypto';
@@ -56,10 +57,10 @@ function localizationDataSql(alias: 'l' | 'pl') {
   return `CASE WHEN ${alias}.verified_technical IS NULL THEN ${alias}.data
     ELSE jsonb_set(${alias}.data,'{facts,verifiedTechnical}',${alias}.verified_technical) END`;
 }
-const adminColumns = `${staffActivitySql()} AS activity,v.*,d.data,p.data AS publication_data,l.revision AS localization_revision,${localizationDataSql('l')} AS localization_data,l.bindings AS localization_bindings,l.retired_fields,${localizationDataSql('pl')} AS published_localization`;
+const adminColumns = (draftData='d.data') => `${staffActivitySql()} AS activity,v.*,${draftData} AS data,p.data AS publication_data,l.revision AS localization_revision,${localizationDataSql('l')} AS localization_data,l.bindings AS localization_bindings,l.retired_fields,${localizationDataSql('pl')} AS published_localization`;
 const adminDrafts = 'FROM vehicles v JOIN vehicle_drafts d ON d.vehicle_id=v.id';
 const adminFrom = `${adminDrafts} LEFT JOIN vehicle_publications p ON p.id=v.published_revision_id LEFT JOIN vehicle_localizations l ON l.vehicle_id=v.id LEFT JOIN publication_localizations pl ON pl.publication_id=p.id`;
-const adminSelect = `SELECT ${adminColumns} ${adminFrom}`;
+const adminSelect = `SELECT ${adminColumns()} ${adminFrom}`;
 const adminUploaderJoin = `LEFT JOIN staff uploader ON uploader.id=(SELECT a.actor_id FROM audit_events a
   WHERE a.vehicle_id=v.id AND a.operation='vehicle.create' ORDER BY a.created_at,a.id LIMIT 1)`;
 const publicLocalizationJoin='LEFT JOIN publication_localizations pl ON pl.publication_id=p.id';
@@ -676,6 +677,7 @@ export class InventoryService {
     if (mine && !currentStaffId) throw new ApiError(403, 'FORBIDDEN', 'An authenticated staff actor is required.');
     const uploader = mine ? currentStaffId : query.uploader;
     const includeUploader = uploader !== undefined || query.includeUploader === 'true';
+    const includeNoteSummary = query.includeNoteSummary === 'true';
     return this.db.transaction(async tx => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       const params: unknown[] = []; const where: string[] = [query.deleted==='only' ? 'v.deleted_at IS NOT NULL' : 'v.deleted_at IS NULL'];
@@ -699,13 +701,18 @@ export class InventoryService {
       const condition = where.length ? ` WHERE ${where.join(' AND ')}` : '';
       const count = await tx.query(`SELECT count(*)::int AS total ${adminDrafts}${uploader === undefined ? '' : ` ${adminUploaderJoin}`}${condition}`, params);
       const total:number = count.rows[0].total;
-      const rows = await tx.query<Row & { uploader_email: string | null }>(
-        `SELECT ${adminColumns},${includeUploader ? 'uploader.email' : 'NULL'} AS uploader_email
+      const draftData=includeNoteSummary?`jsonb_set(d.data,'{internal,notes}','null'::jsonb,false)`:'d.data';
+      const notes=includeNoteSummary?`,
+        left(nullif(btrim(d.data #>> '{internal,notes}'),''),120) AS note_text,
+        (SELECT count(*)::int FROM vehicle_internal_note_media n WHERE n.vehicle_id=v.id AND n.position IS NOT NULL) AS note_images`:'';
+      const rows = await tx.query<Row & { uploader_email: string | null; note_text?: string|null; note_images?: number }>(
+        `SELECT ${adminColumns(draftData)},${includeUploader ? 'uploader.email' : 'NULL'} AS uploader_email${notes}
          ${adminFrom}${includeUploader ? ` ${adminUploaderJoin}` : ''}${condition}
          ORDER BY v.created_at DESC,v.id LIMIT $${params.length+1} OFFSET $${params.length+2}`,
         [...params,query.pageSize,(query.page-1)*query.pageSize]);
       const items = rows.rows.map(row => ({
         ...toAdmin(row),
+        ...(includeNoteSummary ? {noteSummary:{text:row.note_text??null,imageCount:row.note_images!}} : {}),
         ...(includeUploader ? {uploaderLogin: row.uploader_email === null ? null : staffLoginFromEmail(row.uploader_email)} : {}),
       }));
       return {items,page:query.page,pageSize:query.pageSize,total,hasMore:query.page*query.pageSize<total};
@@ -744,7 +751,7 @@ export class InventoryService {
       return toAdmin(await lockVehicle(tx,id));
     }));
   }
-  async save(id:string,version:number,draft:VehicleDraftInput,actor:Actor) {
+  async save(id:string,version:number,draft:VehicleDraftInput,actor:Actor,noteMediaIds?:readonly string[]) {
     return this.db.transaction(async tx=>{
       const row=await lockVehicle(tx,id,version); await mediaOwnership(tx,id,draft);
       if(row.data.source.kind!==draft.source.kind) throw new ApiError(422,
@@ -754,12 +761,18 @@ export class InventoryService {
         (row.data.source.platform.id!==draft.source.platform.id || row.data.source.externalId!==draft.source.externalId))
         throw new ApiError(422,'EXTERNAL_RESTRICTION','Platform identity cannot be changed after creation; update the existing listing metadata.');
       const normalized=normalizeContent(draft,row.data);
-      const previousLocalization=syncLocalization(id,row.data,storedLocalization(row));
-      if(sameValue(normalized,row.data))return toAdmin(row);
-      await tx.query('UPDATE vehicle_drafts SET data=$2 WHERE vehicle_id=$1',[id,JSON.stringify(normalized)]);
-      await persistLocalization(tx,id,syncLocalization(id,normalized,previousLocalization,'zh'),(row.localization_revision??0)+1);
+      const draftChanged=!sameValue(normalized,row.data);
+      const noteChanged=noteMediaIds!==undefined&&await replaceInternalNoteMedia(tx,id,noteMediaIds);
+      if(!draftChanged&&!noteChanged)return toAdmin(row);
+      if(draftChanged) {
+        const previousLocalization=syncLocalization(id,row.data,storedLocalization(row));
+        await tx.query('UPDATE vehicle_drafts SET data=$2 WHERE vehicle_id=$1',[id,JSON.stringify(normalized)]);
+        await persistLocalization(tx,id,syncLocalization(id,normalized,previousLocalization,'zh'),(row.localization_revision??0)+1);
+      }
       await tx.query('UPDATE vehicles SET version=version+1,updated_at=now() WHERE id=$1',[id]);
-      await audit(tx,actor,'vehicle.save',id,version,version+1,draftChanges(row.data,normalized));
+      const changes=draftChanges(row.data,normalized);
+      if(noteChanged)changes.push({path:'draft.internal.noteMedia',beforePresent:true,afterPresent:true,before:'[redacted]',after:'[redacted]'});
+      await audit(tx,actor,'vehicle.save',id,version,version+1,changes);
       return toAdmin(await lockVehicle(tx,id));
     });
   }

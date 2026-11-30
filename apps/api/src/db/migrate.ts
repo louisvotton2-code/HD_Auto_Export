@@ -17,7 +17,8 @@ const marketQuoteMigrationAt = 1794182400058; // 0058
 const variantCoverMigrationAt = 1794182400059; // 0059
 const zhKeywordMatchMigrationAt = 1794182400060; // 0060
 const keywordTermPostingsMigrationAt = 1794182400061; // 0061
-const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings'] as const;
+const internalNoteMediaMigrationAt = 1794182400062; // 0062
+const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media'] as const;
 type MigrationMode = typeof migrationModes[number];
 
 async function applyExplicitMigration(db: Database, mode: MigrationMode) {
@@ -34,9 +35,10 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const variantCover = files.find(entry => entry.folderMillis === variantCoverMigrationAt);
   const zhKeywordMatch = files.find(entry => entry.folderMillis === zhKeywordMatchMigrationAt);
   const keywordTermPostings = files.find(entry => entry.folderMillis === keywordTermPostingsMigrationAt);
+  const internalNoteMedia = files.find(entry => entry.folderMillis === internalNoteMediaMigrationAt);
   if (!hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
-    !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover || !zhKeywordMatch || !keywordTermPostings) {
-    throw new Error('Expected the known migration sequence through 0061.');
+    !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover || !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia) {
+    throw new Error('Expected the known migration sequence through 0062.');
   }
   const pending = [...before, ...later];
   const pendingWithKeywordMatch = [...pending, keywordMatch];
@@ -55,6 +57,8 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const completedWithZhKeywordMatch = [...completedWithVariantCover, zhKeywordMatch];
   const pendingWithKeywordTermPostings = [...pendingWithZhKeywordMatch, keywordTermPostings];
   const completedWithKeywordTermPostings = [...completedWithZhKeywordMatch, keywordTermPostings];
+  const pendingWithInternalNoteMedia = [...pendingWithKeywordTermPostings, internalNoteMedia];
+  const completedWithInternalNoteMedia = [...completedWithKeywordTermPostings, internalNoteMedia];
   await db.transaction(async tx => {
     await tx.query('SELECT pg_advisory_xact_lock(78291331)');
     const ledger = await tx.query<{ created_at: string; hash: string }>(
@@ -65,7 +69,14 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     const expansionApplied = matches(pendingWithFormalExpansion) || matches(completedWithFormalExpansion);
     const marketIndexesApplied = matches(pendingWithMarketIndexes) || matches(completedWithMarketIndexes);
-    const keywordTermPostingsApplied = matches(pendingWithKeywordTermPostings) || matches(completedWithKeywordTermPostings);
+    const internalNoteMediaApplied = matches(pendingWithInternalNoteMedia) || matches(completedWithInternalNoteMedia);
+    const keywordTermPostingsApplied = matches(pendingWithKeywordTermPostings) || matches(completedWithKeywordTermPostings) || internalNoteMediaApplied;
+    if (mode === '--apply-internal-note-media') {
+      if (internalNoteMediaApplied) return;
+      if (!keywordTermPostingsApplied) throw new Error('Expected the exact 0061 ledger with 0050 pending or complete.');
+      await applyLedgerEntry(tx, internalNoteMedia);
+      return;
+    }
     const zhKeywordMatchApplied = matches(pendingWithZhKeywordMatch) || matches(completedWithZhKeywordMatch) || keywordTermPostingsApplied;
     if (mode === '--apply-keyword-term-postings') {
       if (keywordTermPostingsApplied) return;
@@ -129,7 +140,7 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     if (mode === '--defer-han-pair-index') {
       const at0049 = matches(before);
-      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings)) {
+      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings) && !matches(pendingWithInternalNoteMedia)) {
         throw new Error('Expected the exact 0049 ledger or the single pending 0050 entry.');
       }
       const index = await tx.query<{ exists: boolean }>(
@@ -146,8 +157,8 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
       return;
     }
 
-    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings);
-    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings)) {
+    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings) || matches(pendingWithInternalNoteMedia);
+    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings) && !matches(completedWithInternalNoteMedia)) {
       throw new Error('Expected the exact pending or completed 0050 ledger.');
     }
     await tx.query("SET LOCAL hd.require_prebuilt_search_zh_han_pairs_index='on'");

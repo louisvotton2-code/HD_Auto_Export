@@ -9,12 +9,12 @@ const rankBy = { total: 'contactClicks', whatsapp: 'whatsappClicks', telegram: '
 const coverageLabels = { not_collected: '未采集', gap: '采集中断', partial: '采集未完整', complete: undefined };
 
 export const trafficPageSize = 20;
-type TrafficQueryParams = Pick<AnalyticsTrafficQuery, 'startDate' | 'endDate' | 'granularity' | 'rankBy' | 'include'> & { page: string; pageSize: string };
+type TrafficQueryParams = Pick<AnalyticsTrafficQuery, 'startDate' | 'endDate' | 'granularity' | 'rankBy' | 'include' | 'rankingLinks'> & { page: string; pageSize: string };
 
 export function trafficQuery(days: DateRange, metric: ContactMetric, page: number) {
   return { startDate: days.from, endDate: days.to, granularity: days.from === days.to ? 'hour' : 'day',
     rankBy: rankingMetrics[metric], page: String(page), pageSize: String(trafficPageSize),
-    include: 'unique-ip-visits' } satisfies TrafficQueryParams;
+    include: 'unique-ip-visits', rankingLinks: 'zh' } satisfies TrafficQueryParams;
 }
 
 const observed = (value: number, covered: boolean) => covered || value > 0 ? value : null;
@@ -71,7 +71,7 @@ export function trafficViewData(data: AnalyticsTraffic): ViewData {
     }),
     ranking: {
       metric: rankBy[data.ranking.rankBy], page: data.ranking.page, pageSize: data.ranking.pageSize, total: data.ranking.total,
-      rows: data.ranking.items.map(row => ({ vehicleId: row.vehicleId, title: row.title, stockCode: row.stockCode,
+      rows: data.ranking.items.map(row => ({ vehicleId: row.vehicleId, title: row.title, stockCode: row.stockCode, detailPath: row.detailPath,
         contactClicks: observed(row.totalContactClicks, contacts.coverage === 'complete'),
         whatsappClicks: observed(row.whatsappClicks, contacts.coverage === 'complete'),
         telegramClicks: observed(row.telegramClicks, contacts.coverage === 'complete') })),
