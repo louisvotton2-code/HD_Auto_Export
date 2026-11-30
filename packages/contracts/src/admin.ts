@@ -137,8 +137,11 @@ export const AdminVehicleSchema = z.strictObject({
 export type AdminVehicle = z.infer<typeof AdminVehicleSchema>;
 export const AdminVehicleResponseSchema = responseSchema(AdminVehicleSchema);
 export type AdminVehicleResponse = z.infer<typeof AdminVehicleResponseSchema>;
+export const MAX_INTERNAL_NOTE_MEDIA = 10;
+export const MAX_INTERNAL_NOTE_UPLOADS = 20;
 export const AdminVehicleListItemSchema = AdminVehicleSchema.extend({
   uploaderLogin: StaffLoginSchema.nullable().optional(),
+  noteSummary: z.strictObject({text:z.string().max(120).nullable(),imageCount:z.number().int().nonnegative().max(MAX_INTERNAL_NOTE_MEDIA)}).optional(),
 });
 export const AdminVehicleListSchema = responseSchema(z.strictObject({
   items: z.array(AdminVehicleListItemSchema).max(48), page: z.number().int().positive(),
@@ -155,6 +158,7 @@ export const AdminVehicleQuerySchema = z.strictObject({
   mine: z.enum(['true','false']).optional(),
   uploader: IdSchema.optional(),
   includeUploader: z.enum(['true','false']).optional(),
+  includeNoteSummary: z.enum(['true','false']).optional(),
 }).superRefine((value,ctx)=>{
   if(value.mine==='true'&&value.uploader) ctx.addIssue({code:'custom',path:['uploader'],message:'Select either your own uploads or an employee'});
 });
@@ -179,7 +183,12 @@ export function parseVehicleDraftWrite(input: unknown): VehicleDraftInput {
   return VehicleDraftInputSchema.parse({ ...draft, configuration: draft.configuration.trim() ? parseVehicleConfigurationJson(draft.configuration) : null });
 }
 export const CreateVehicleRequestSchema = z.strictObject({ draft: VehicleDraftWriteSchema });
-export const SaveVehicleRequestSchema = z.strictObject({ version: VersionSchema, draft: VehicleDraftWriteSchema });
+const NoteMediaIdsSchema = z.array(z.uuid()).max(MAX_INTERNAL_NOTE_MEDIA).refine(
+  ids => new Set(ids.map(id => id.toLowerCase())).size === ids.length, 'Duplicate note image IDs',
+);
+export const SaveVehicleRequestSchema = z.strictObject({
+  version: VersionSchema, draft: VehicleDraftWriteSchema, noteMediaIds: NoteMediaIdsSchema.optional(),
+});
 export type CreateVehicleRequestInput = z.input<typeof CreateVehicleRequestSchema>;
 export type SaveVehicleRequestInput = z.input<typeof SaveVehicleRequestSchema>;
 /** One versioned workspace: content and display translations save in one transaction. */
@@ -384,6 +393,26 @@ export const MediaUploadResponseSchema = responseSchema(z.strictObject({
   uploadUrl: z.string().regex(/^\/api\/v1\/admin\/media\/[A-Za-z0-9_-]+\/content$/),
   expiresAt: TimestampSchema,
 }));
+export const InternalNoteMediaUploadRequestSchema = MediaUploadRequestSchema.omit({rights:true}).extend({vehicleId:z.uuid()});
+export const InternalNoteMediaAssetSchema = MediaAssetSchema.omit({rights:true}).extend({
+  previewPath:z.string().regex(/^\/api\/v1\/admin\/internal-note-media\/[A-Za-z0-9_-]+\/preview$/).nullable(),
+});
+export const InternalNoteMediaAssetResponseSchema = responseSchema(InternalNoteMediaAssetSchema);
+export const InternalNoteMediaUploadResponseSchema = responseSchema(z.strictObject({
+  media:InternalNoteMediaAssetSchema,
+  method:z.literal('PUT'),
+  uploadUrl:z.string().regex(/^\/api\/v1\/admin\/internal-note-media\/[A-Za-z0-9_-]+\/content$/),
+  expiresAt:TimestampSchema,
+}));
+export const InternalNoteMediaListResponseSchema = responseSchema(z.strictObject({
+  items:z.array(InternalNoteMediaAssetSchema).max(MAX_INTERNAL_NOTE_MEDIA),
+  uploads:z.array(InternalNoteMediaAssetSchema).max(MAX_INTERNAL_NOTE_UPLOADS),
+  used:z.number().int().nonnegative().max(MAX_INTERNAL_NOTE_UPLOADS),
+  limit:z.literal(MAX_INTERNAL_NOTE_UPLOADS),
+}));
+export type InternalNoteMediaUploadRequest = z.infer<typeof InternalNoteMediaUploadRequestSchema>;
+export type InternalNoteMediaAsset = z.infer<typeof InternalNoteMediaAssetSchema>;
+export type InternalNoteMediaList = z.infer<typeof InternalNoteMediaListResponseSchema>['data'];
 export const MediaCompleteRequestSchema = VersionRequestSchema;
 export const MediaDeleteRequestSchema = VersionRequestSchema;
 export type MediaUploadRequest = z.infer<typeof MediaUploadRequestSchema>;

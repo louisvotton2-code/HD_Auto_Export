@@ -29,6 +29,7 @@ import { ActivityService } from './activity/service.js';
 import { analyticsContactPath, analyticsEventsPath, registerAnalyticsRoutes } from './analytics/routes.js';
 import { analyticsIpVisitPath } from '@hd/contracts/analytics';
 import { registerIpVisitRoutes } from './analytics/ip-visits.js';
+import { InternalNoteMedia, internalNoteMediaPath } from './media/internal-notes.js';
 import { MAX_VEHICLE_MEDIA, MediaService } from './media/service.js';
 import { LocalMediaStore, MediaStorageError } from './media/storage.js';
 import { mediaRecipeRevision } from './media/versions.js';
@@ -60,6 +61,7 @@ const idemHeader=z.object({'idempotency-key':adm.IdempotencyKeySchema});
 const vehicleDraftBodyLimit=1024*1024;
 const configurationImportPath='/api/v1/admin/vehicles/:id/configuration-import';
 const configurationImportPreviewPath=`${configurationImportPath}/preview`;
+const vehicleNoteMediaPath='/api/v1/admin/vehicles/:id/internal-note-media';
 const vehicleMediaUploadsPath='/api/v1/admin/vehicles/:id/media-uploads';
 const vehicleMediaUploadsResponse=pub.responseSchema(z.strictObject({
   items:z.array(adm.MediaAssetSchema),used:z.number().int().nonnegative(),limit:z.literal(MAX_VEHICLE_MEDIA),
@@ -71,8 +73,9 @@ const schema=(tag:string,operationId:string,options:Record<string,unknown>)=>({t
 
 function rateLimitKey(request:FastifyRequest) {
   const route=request.routeOptions.url??'';
-  const upload=request.method==='PUT'&&route==='/api/v1/admin/media/:id/content' ||
-    request.method==='POST'&&['/api/v1/admin/media/uploads','/api/v1/admin/media/:id/complete'].includes(route);
+  const upload=request.method==='PUT'&&['/api/v1/admin/media/:id/content',`${internalNoteMediaPath}/:id/content`].includes(route) ||
+    request.method==='POST'&&['/api/v1/admin/media/uploads','/api/v1/admin/media/:id/complete',
+      `${internalNoteMediaPath}/uploads`,`${internalNoteMediaPath}/:id/complete`].includes(route);
   const translate=request.method==='POST'&&['/api/v1/admin/vehicles/:id/translation-suggestions',
     '/api/v1/admin/vehicles/:id/localization/translation-suggestions','/api/v1/admin/vehicles/:id/translation-plans',
     '/api/v1/admin/vehicles/:id/translation-plans/:planId/generate'].includes(route);
@@ -140,6 +143,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   const translator=options.translator??createVehicleTranslator(config.translation,new PgTranslationBudget(db));
   const translationPlans=new TranslationPlanService(db,translator,(id,who,scope)=>inventory.translationPlanInput(id,who,scope));
   const media=new MediaService(db,mediaStore);
+  const noteMedia=new InternalNoteMedia(db,mediaStore);
   const activity=new ActivityService(db);
   const segments=new VehicleSegments(db,inventory);
   const isSsrService=createSsrServiceIdentity(config.ssrService);
@@ -232,8 +236,13 @@ export async function buildApp(config:Config=readConfig(), options:{
       if ((route===staffPath || route.startsWith(`${staffPath}/`)) && !member.permissions.includes('staff:manage')) {
         throw new ApiError(403,'FORBIDDEN','Staff management permission is required.');
       }
-      if((external || route.endsWith('/activity') || route===vehicleMediaUploadsPath) && !member.permissions.includes('vehicles:read')) {
+      const internalNoteRoute=route===vehicleNoteMediaPath||route.startsWith(`${internalNoteMediaPath}/`);
+      if((external || route.endsWith('/activity') || route===vehicleMediaUploadsPath || internalNoteRoute) && !member.permissions.includes('vehicles:read')) {
         throw new ApiError(403,'FORBIDDEN','Vehicle read permission is required.');
+      }
+      if(internalNoteRoute&&!['GET','HEAD'].includes(request.method)&&
+        (!member.permissions.includes('vehicles:write')||!member.permissions.includes('media:write'))) {
+        throw new ApiError(403,'FORBIDDEN','Vehicle and media write permissions are required.');
       }
       const changesExternalListing = request.method==='PUT' && route===externalOverridesPath ||
         request.method==='POST' && route===externalBulkVisibilityPath;
@@ -430,7 +439,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   app.get('/health/serving',{schema:{hide:true}},async()=>serving.status());
   app.get('/health/ready',{schema:schema('health','readiness',{response:{200:z.object({status:z.literal('ready')}),503:z.object({status:z.literal('unavailable')})}})},async(_request,reply)=>{
     try {
-      const ready=await db.pool.query(`SELECT bg.reference,ae.actor_name,ae.changes,h.id,cs.revision,cs.filter_revision,bs.last_reserved_at,v.deleted_at,v.public_content_revision,l.revision,pl.projections,im.receipt_hash,fx.version,pc.fingerprint,el.inquiry_number,mcv.original_sha256 FROM home_config h
+      const ready=await db.pool.query(`SELECT bg.reference,ae.actor_name,ae.changes,h.id,cs.revision,cs.filter_revision,bs.last_reserved_at,v.deleted_at,v.public_content_revision,l.revision,pl.projections,im.receipt_hash,fx.version,pc.fingerprint,el.inquiry_number,mcv.original_sha256,nm.position FROM home_config h
         JOIN public_catalog_state cs ON cs.id=1 JOIN translation_budget_state bs ON bs.id=1
         LEFT JOIN vehicles v ON false LEFT JOIN vehicle_localizations l ON false LEFT JOIN publication_localizations pl ON false
         LEFT JOIN idempotency_vehicle_metadata im ON false LEFT JOIN public_fx_quote fx ON false
@@ -439,7 +448,7 @@ export async function buildApp(config:Config=readConfig(), options:{
         LEFT JOIN backup_gc_leases bg ON false LEFT JOIN translation_budget_reservations br ON false LEFT JOIN audit_events ae ON false
         LEFT JOIN analytics_collection_state ac ON false
         LEFT JOIN vehicle_pixel_settings vp ON false
-        LEFT JOIN media_content_versions mcv ON false
+        LEFT JOIN media_content_versions mcv ON false LEFT JOIN vehicle_internal_note_media nm ON false
         LEFT JOIN external_report_evidence re ON false LEFT JOIN external_inspection_enrichment ie ON false
         LEFT JOIN external_listings el ON false WHERE h.id=1`);
       if(ready.rowCount!==1) throw new Error('Required initial data is unavailable');
@@ -766,6 +775,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   app.get('/api/v1/admin/vehicles',{schema:adminSchema('adminListVehicles',{querystring:adm.AdminVehicleQuerySchema,response:{200:adm.AdminVehicleListSchema,...errorResponses}})},async request=>{
     const query=request.query as adm.AdminVehicleQuery;
     const member=staff.get(request)!;
+    if(query.includeNoteSummary==='true'&&!member.permissions.includes('vehicles:read')) throw new ApiError(403,'FORBIDDEN','Vehicle read permission is required.');
     if(query.uploader&&!member.permissions.includes('staff:manage')) throw new ApiError(403,'FORBIDDEN','Staff management permission is required.');
     return response(await inventory.listAdmin(query,member.id),request);
   });
@@ -776,7 +786,11 @@ export async function buildApp(config:Config=readConfig(), options:{
   });
   app.get('/api/v1/admin/vehicles/:id',{schema:adminSchema('adminGetVehicle',{params:IdParams,querystring:adm.AdminVehicleDetailQuerySchema,response:{200:adm.AdminVehicleResponseSchema,...errorResponses}})},async request=>response(await inventory.getAdmin((request.params as {id:string}).id,(request.query as adm.AdminVehicleDetailQuery).includeDeleted==='true'),request));
   app.patch('/api/v1/admin/vehicles/:id',{bodyLimit:vehicleDraftBodyLimit,schema:adminSchema('saveVehicle',{params:IdParams,body:adm.SaveVehicleRequestSchema,response:{200:adm.AdminVehicleResponseSchema,...errorResponses}})},async request=>{
-    const body=request.body as adm.SaveVehicleRequest;return response(await inventory.save((request.params as {id:string}).id,body.version,adm.parseVehicleDraftWrite(body.draft),actor(request)),request);
+    const body=request.body as adm.SaveVehicleRequest;
+    const member=staff.get(request)!;
+    if(body.noteMediaIds!==undefined&&(!member.permissions.includes('vehicles:write')||!member.permissions.includes('media:write')))
+      throw new ApiError(403,'FORBIDDEN','Vehicle and media write permissions are required.');
+    return response(await inventory.save((request.params as {id:string}).id,body.version,adm.parseVehicleDraftWrite(body.draft),actor(request),body.noteMediaIds),request);
   });
   app.get('/api/v1/admin/vehicles/:id/publish-readiness',{schema:adminSchema('vehiclePublishReadiness',{params:IdParams,querystring:adm.PublicationPreviewQuerySchema,response:{200:adm.PublishReadinessResponseSchema,...errorResponses}})},async request=>response(await inventory.publishReadiness((request.params as {id:string}).id,(request.query as adm.PublicationPreviewQuery).locale,actor(request)),request));
   app.get('/api/v1/admin/vehicles/:id/publication-preview',{schema:adminSchema('vehiclePublicationPreview',{params:IdParams,querystring:adm.PublicationPreviewQuerySchema,response:{200:adm.PublicationPreviewResponseSchema,...errorResponses}})},async request=>response(await inventory.publicationPreview((request.params as {id:string}).id,(request.query as adm.PublicationPreviewQuery).locale,actor(request)),request));
@@ -814,6 +828,34 @@ export async function buildApp(config:Config=readConfig(), options:{
     if(config.mediaDelivery==='nginx'&&!conditional) return sendInternalMedia(reply,await media.previewFile(id));
     return reply.type('image/webp').send(await media.preview(id));
   });
+  const noteAssetResponses={200:adm.InternalNoteMediaAssetResponseSchema,...errorResponses};
+  app.get(vehicleNoteMediaPath,{schema:adminSchema('listVehicleInternalNoteMedia',{
+    params:IdParams,response:{200:adm.InternalNoteMediaListResponseSchema,...errorResponses},
+  })},async request=>response(await noteMedia.list((request.params as {id:string}).id),request));
+  app.post(`${internalNoteMediaPath}/uploads`,{schema:adminSchema('createInternalNoteMediaUpload',{
+    body:adm.InternalNoteMediaUploadRequestSchema,response:{201:adm.InternalNoteMediaUploadResponseSchema,...errorResponses},
+  })},async(request,reply)=>reply.code(201).send(response(await noteMedia.create(request.body as adm.InternalNoteMediaUploadRequest,actor(request)),request)));
+  app.get(`${internalNoteMediaPath}/:id`,{schema:adminSchema('internalNoteMediaStatus',{params:IdParams,response:noteAssetResponses})},
+    async request=>response(await noteMedia.get((request.params as {id:string}).id),request));
+  app.put(`${internalNoteMediaPath}/:id/content`,{
+    bodyLimit:10*1024*1024,schema:adminSchema('uploadInternalNoteMediaContent',{params:IdParams,headers:versionHeader,response:noteAssetResponses}),
+  },async request=>{
+    if(!Buffer.isBuffer(request.body)) throw new ApiError(400,'UNSUPPORTED_MEDIA_TYPE','Upload a binary image body.');
+    return response(await noteMedia.upload((request.params as {id:string}).id,Number(request.headers['if-match']),
+      request.body,request.headers['content-type']??'',actor(request)),request);
+  });
+  app.post(`${internalNoteMediaPath}/:id/complete`,{schema:adminSchema('completeInternalNoteMediaUpload',{
+    params:IdParams,body:adm.MediaCompleteRequestSchema,response:noteAssetResponses,
+  })},async request=>response(await noteMedia.complete((request.params as {id:string}).id,(request.body as adm.VersionRequest).version,actor(request)),request));
+  app.delete(`${internalNoteMediaPath}/:id`,{schema:adminSchema('deleteInternalNoteMedia',{
+    params:IdParams,body:adm.MediaDeleteRequestSchema,response:{204:z.undefined(),...errorResponses},
+  })},async(request,reply)=>{
+    await noteMedia.remove((request.params as {id:string}).id,(request.body as adm.VersionRequest).version,actor(request));
+    return reply.code(204).send();
+  });
+  app.get(`${internalNoteMediaPath}/:id/preview`,{exposeHeadRoute:false,schema:adminSchema('previewInternalNoteMedia',{params:IdParams})},
+    async(request,reply)=>reply.header('Cross-Origin-Resource-Policy','same-origin').type('image/webp')
+      .send(await noteMedia.preview((request.params as {id:string}).id)));
   await app.ready();
   return {app,db,auth,inventory,media,analytics};
 }

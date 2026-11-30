@@ -12,6 +12,7 @@ import {PublicVehicleResponseSchema,PublicVehicleListSchema,PublicVehicleCardLis
 import {BulkVehicleMutationResponseSchema,AdminVehicleFiltersResponseSchema,VehicleTranslationSuggestionsResponseSchema,SaveVehicleRequestSchema,VehicleLocalizationSchema,PublicationPreviewResponseSchema,PublishReadinessResponseSchema,TranslationPlanResponseSchema,TranslationPlanResultResponseSchema,VehicleTranslationBundleResponseSchema,MediaAssetResponseSchema,MediaUploadResponseSchema,type TranslationPlan,type TranslationPlanResult,type VehicleTranslationBundle,type VehicleLocalization,type AdminVehicle,type VehicleDraftInput} from '@hd/contracts/admin';
 import {
   CONFIGURATION_IMPORT_JSON_BYTES, ConfigurationImportPreviewResponseSchema, MediaAssetSchema, configurationImportExample,
+  AdminVehicleListSchema, InternalNoteMediaAssetResponseSchema, InternalNoteMediaListResponseSchema, InternalNoteMediaUploadResponseSchema,
   vehicleConfigurationItemId, type ConfigurationImportDocument,
 } from '@hd/contracts/admin';
 import {buildApp} from '../src/app.js';
@@ -23,6 +24,8 @@ import {VehicleTranslator} from '../src/vehicles/translation.js';
 import {canonicalJson} from '../src/external/normalize.js';
 import {findPublicMediaContentDigests,mediaVersionToken} from '../src/media/versions.js';
 import {LocalMediaStore} from '../src/media/storage.js';
+import {changeBackupLease} from '../src/backup-lease.js';
+import {InternalNoteMedia} from '../src/media/internal-notes.js';
 import {backfillMediaContentVersions} from '../src/media-version-cli.js';
 
 const baseUrl=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
@@ -196,6 +199,199 @@ test('real authentication, closed registration, role permissions and encoded pat
     const r=await call({method:'POST',url:'/api/v1/%61dmin/vehicles',headers:{cookie,...originHeader,'idempotency-key':randomUUID()},payload:{draft:draft()}});assert.equal(r.statusCode,403,r.body);
   }
 });
+test('private vehicle note images save atomically, recover separately and stay outside published media',async()=>{
+  const prefix='/api/v1/admin/internal-note-media';
+  const galleryPrefix='/api/v1/admin/media';
+  const value=draft();value.internal.notes=null;
+  let vehicle=await ready(value);
+  const textOnly={...value,internal:{...value.internal,notes:'旧车内部备注'}};
+  const other=await create(textOnly);
+  assert.equal((await freshVehicle(other.id)).draft.internal.notes,textOnly.internal.notes);
+  const base='/api/v1/admin/vehicles/'+vehicle.id;
+  const notePath=base+'/internal-note-media';
+  const notes=async()=>{
+    const result=await call({url:notePath,headers:headers()});
+    assert.equal(result.statusCode,200,result.body);
+    return InternalNoteMediaListResponseSchema.parse(result.json()).data;
+  };
+  const saveNotes=(id:string,version:number,draft:VehicleDraftInput,noteMediaIds?:string[])=>call({
+    method:'PATCH',url:'/api/v1/admin/vehicles/'+id,headers:headers(),payload:{version,draft,noteMediaIds},
+  });
+  const demoNote='SYNTHETIC_PRIVATE_ACCIDENT_NOTE '.repeat(6).trimEnd();
+  const bytes=await sharp({create:{width:20,height:16,channels:3,background:'#ff1100'}}).png().toBuffer();
+  const newPermit=async()=>{
+    const result=await call({method:'POST',url:prefix+'/uploads',headers:headers(),payload:{
+      vehicleId:vehicle.id,contentType:'image/png',sizeBytes:bytes.length,filename:'synthetic.png',
+    }});
+    assert.equal(result.statusCode,201,result.body);
+    return InternalNoteMediaUploadResponseSchema.parse(result.json()).data;
+  };
+  const send=async(permit:Awaited<ReturnType<typeof newPermit>>,payload=bytes)=>call({
+    method:'PUT',url:permit.uploadUrl,headers:{...headers(),'content-type':'image/png','if-match':String(permit.media.version)},payload,
+  });
+  const finish=async(permit:Awaited<ReturnType<typeof newPermit>>)=>{
+    const uploaded=await send(permit);
+    assert.equal(uploaded.statusCode,200,uploaded.body);
+    const version=InternalNoteMediaAssetResponseSchema.parse(uploaded.json()).data.version;
+    const completed=await call({method:'POST',url:prefix+'/'+permit.media.id+'/complete',headers:headers(),payload:{version}});
+    assert.equal(completed.statusCode,200,completed.body);
+    return InternalNoteMediaAssetResponseSchema.parse(completed.json()).data;
+  };
+  const publicRevision=async()=>Number((await runtime.db.pool.query(
+    'SELECT public_content_revision FROM vehicles WHERE id=$1',[vehicle.id])).rows[0].public_content_revision);
+
+  let response=await call({url:notePath});
+  assert.equal(response.statusCode,401,response.body);
+  const baselineRevision=await publicRevision();
+  assert.deepEqual(await notes(),{items:[],uploads:[],used:0,limit:20});
+  const permit=await newPermit();
+  assert.equal(permit.media.previewPath,null);
+  assert.equal((await notes()).uploads[0]!.status,'pending');
+  assert.equal((await send(permit,Buffer.alloc(bytes.length))).statusCode,400);
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft,[permit.media.id]);
+  assert.equal(response.statusCode,422,response.body);
+  const image=await finish(permit);
+  assert.ok(image.previewPath);
+  const second=await finish(await newPermit());
+  assert.equal((await notes()).uploads.length,2);
+
+  response=await call({url:image.previewPath});
+  assert.equal(response.statusCode,401);
+  response=await call({method:'POST',url:prefix+'/uploads',headers:{...headers(),origin:'https://outside.invalid'},
+    payload:{vehicleId:vehicle.id,contentType:'image/png',sizeBytes:bytes.length}});
+  assert.equal(response.statusCode,403);
+  response=await call({url:image.previewPath,headers:headers()});
+  assert.equal(response.statusCode,200,response.body);
+  assert.equal(response.headers['content-type'],'image/webp');
+  assert.equal(response.headers['cache-control'],'no-store');
+  assert.equal(response.headers['x-accel-redirect'],undefined);
+  assert.equal(response.headers['cross-origin-resource-policy'],'same-origin');
+  assert.equal((await sharp(response.rawPayload).metadata()).width,20);
+  for(const url of [galleryPrefix+'/'+image.id,galleryPrefix+'/'+image.id+'/preview']) {
+    assert.equal((await call({url,headers:headers()})).statusCode,404,url);
+  }
+  assert.equal((await call({method:'PUT',url:galleryPrefix+'/'+image.id+'/content',
+    headers:{...headers(),'content-type':'image/png','if-match':String(image.version)},payload:bytes})).statusCode,404);
+  assert.equal((await call({method:'POST',url:galleryPrefix+'/'+image.id+'/complete',
+    headers:headers(),payload:{version:image.version}})).statusCode,404);
+  assert.equal((await call({method:'DELETE',url:galleryPrefix+'/'+image.id,
+    headers:headers(),payload:{version:image.version}})).statusCode,404);
+  assert.deepEqual((await call({url:base+'/media-uploads',headers:headers()})).json().data.items,[]);
+  assert.equal((await runtime.db.pool.query('SELECT 1 FROM media_content_versions WHERE media_id=$1',[image.id])).rowCount,0);
+
+  const forbiddenDraft={...other.draft,internal:{...other.draft.internal,notes:'Should roll back'}};
+  response=await saveNotes(other.id,other.version,forbiddenDraft,[image.id]);
+  assert.equal(response.statusCode,422,response.body);
+  assert.equal((await freshVehicle(other.id)).draft.internal.notes,textOnly.internal.notes);
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft,[vehicle.draft.media[0]!.id]);
+  assert.equal(response.statusCode,422,response.body);
+  response=await saveNotes(vehicle.id,vehicle.version,{...vehicle.draft,media:[{
+    id:image.id,alt:'Rejected gallery injection',sortOrder:0,isCover:true,
+  }]});
+  assert.equal(response.statusCode,422,response.body);
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft,[image.id,image.id.toUpperCase()]);
+  assert.equal(response.statusCode,400,response.body);
+
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft,[image.id]);
+  assert.equal(response.statusCode,200,response.body);
+  assert.equal(response.json().data.version,vehicle.version+1);
+  vehicle=response.json().data;
+  assert.deepEqual((await notes()).items.map(note=>note.id),[image.id]);
+  const imageOnly=await call({url:'/api/v1/admin/vehicles?q='+vehicle.stockCode+'&includeNoteSummary=true',headers:headers()});
+  assert.deepEqual(imageOnly.json().data.items[0].noteSummary,{text:null,imageCount:1});
+
+  const privateDraft={...vehicle.draft,internal:{...vehicle.draft.internal,notes:demoNote}};
+  response=await saveNotes(vehicle.id,vehicle.version,privateDraft,[second.id,image.id]);
+  assert.equal(response.statusCode,200,response.body);
+  const stale=vehicle.version;
+  vehicle=response.json().data;
+  assert.equal(vehicle.version,stale+1);
+  assert.equal(await publicRevision(),baselineRevision);
+  assert.equal((await freshVehicle(vehicle.id)).draft.internal.notes,demoNote);
+  assert.deepEqual((await notes()).items.map(note=>note.id),[second.id,image.id]);
+  response=await saveNotes(vehicle.id,stale,vehicle.draft,[]);
+  assert.equal(response.statusCode,409,response.body);
+  assert.equal((await notes()).items.length,2);
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft);
+  assert.equal(response.json().data.version,vehicle.version);
+  assert.equal((await notes()).items.length,2);
+  assert.equal((await call({method:'DELETE',url:prefix+'/'+image.id,headers:headers(),payload:{version:image.version}})).statusCode,409);
+
+  const query='/api/v1/admin/vehicles?q='+vehicle.stockCode;
+  response=await call({url:query+'&includeNoteSummary=true',headers:headers()});
+  const item=AdminVehicleListSchema.parse(response.json()).data.items[0]!;
+  assert.deepEqual(item.noteSummary,{text:demoNote.slice(0,120),imageCount:2});
+  assert.equal(item.draft.internal.notes,null);
+  assert.ok(!response.body.includes(image.id) && !response.body.includes(second.id));
+  const legacy=AdminVehicleListSchema.parse((await call({url:query,headers:headers()})).json()).data.items[0]!;
+  assert.equal(legacy.noteSummary,undefined);
+  assert.equal(legacy.draft.internal.notes,demoNote);
+
+  response=await call({url:base+'/publication-preview?locale=zh',headers:headers()});
+  assert.equal(response.statusCode,200,response.body);
+  for(const token of [demoNote,image.id,second.id]) assert.ok(!response.body.includes(token));
+  vehicle=await publish(vehicle);
+  for(const url of [
+    '/api/v1/vehicles/'+vehicle.id+'?locale=zh&view=localized&projection=detail-inline-v1',
+    '/api/v1/vehicles/'+vehicle.id+'/gallery?locale=zh',
+    '/api/v1/vehicles?locale=zh&catalog=curated&view=localized',
+  ]) {
+    response=await call({url});
+    assert.equal(response.statusCode,200,response.body);
+    for(const token of [demoNote,image.id,second.id]) assert.ok(!response.body.includes(token),url);
+  }
+  const token=randomBytes(32).toString('hex');
+  const tokenFile=path.join(root,'synthetic-sales-note-token');
+  await writeFile(tokenFile,token,{mode:0o600});
+  const sales=await buildApp(readConfig({
+    NODE_ENV:'test',DATABASE_URL:dbUrl,AUTH_SECRET:randomBytes(32).toString('hex'),
+    MEDIA_ROOT:path.join(root,'media'),SALES_API_TOKEN_FILE:tokenFile,SALES_API_SITE_ORIGIN:'https://example.invalid',
+  }));
+  try{
+    response=await sales.app.inject({url:'/api/v1/integrations/sales/vehicles/lookup?locale=zh&stockCode='+vehicle.stockCode,
+      headers:{authorization:'Bearer '+token}});
+    assert.equal(response.statusCode,200,response.body);
+    for(const token of [demoNote,image.id,second.id]) assert.ok(!response.body.includes(token));
+    assert.equal(response.headers['cache-control'],'no-store');
+  }finally{await sales.app.close();}
+  for(const method of ['GET','HEAD'] as const){
+    for(const suffix of ['', '?variant=thumb','_'+'a'.repeat(43)+'?variant=card']){
+      response=await call({method,url:'/api/v1/media/'+image.id+suffix});
+      assert.equal(response.statusCode,404,response.body);
+      assert.equal(response.headers['cache-control'],'no-store');
+    }
+  }
+
+  const orphan=await finish(await newPermit());
+  const mediaRoot=path.join(root,'media');
+  const manager=new InternalNoteMedia(runtime.db,new LocalMediaStore(mediaRoot));
+  await runtime.db.pool.query("UPDATE vehicle_internal_note_media SET expires_at=now()-interval '1 minute' WHERE id=ANY($1::uuid[])",
+    [[orphan.id,image.id]]);
+  const lease='backup:internal-note-fixture';
+  await changeBackupLease(runtime.db,'acquire',lease);
+  try{
+    assert.equal(await manager.cleanupExpired(),0);
+    assert.ok((await stat(path.join(mediaRoot,orphan.id+'.webp'))).isFile());
+  }finally{await changeBackupLease(runtime.db,'release',lease);}
+  assert.equal(await manager.cleanupExpired(),1);
+  await assert.rejects(stat(path.join(mediaRoot,orphan.id+'.webp')),{code:'ENOENT'});
+  assert.equal((await call({url:image.previewPath,headers:headers()})).statusCode,200);
+
+  response=await call({method:'DELETE',url:base,headers:{...headers(),'idempotency-key':randomUUID()},payload:{version:vehicle.version}});
+  assert.equal(response.statusCode,200,response.body);vehicle=response.json().data;
+  assert.equal((await call({url:notePath,headers:headers()})).statusCode,404);
+  assert.equal((await call({url:image.previewPath,headers:headers()})).statusCode,404);
+  assert.equal(await manager.cleanupExpired(),0);
+  response=await call({method:'POST',url:base+'/restore',headers:{...headers(),'idempotency-key':randomUUID()},payload:{version:vehicle.version}});
+  assert.equal(response.statusCode,200,response.body);vehicle=response.json().data;
+  assert.equal((await notes()).items.length,2);
+  response=await saveNotes(vehicle.id,vehicle.version,vehicle.draft,[]);
+  assert.equal(response.statusCode,200,response.body);
+  assert.deepEqual((await notes()).items,[]);
+  assert.equal((await call({url:image.previewPath,headers:headers()})).statusCode,404);
+  assert.equal(await manager.cleanupExpired(),2);
+});
+
 test('manual media defaults use the authenticated actor and database clock without replacing explicit rights',async()=>{
   const vehicle=await create();
   const url='/api/v1/admin/media/uploads';

@@ -15,14 +15,21 @@ import subprocess
 import tarfile
 
 from first_party_data import (
-    BACKUP_SCHEMA_SQL, MARKET_PROJECTION_TABLES, SCOPE, analytics_restore_retention_sql, backup_schema, fingerprint_sql,
+    BACKUP_SCHEMA_SQL, MARKET_PROJECTION_TABLES, NOTE_MEDIA_TABLE, SCOPE, analytics_restore_retention_sql, backup_schema,
+    fingerprint_sql,
 )
 
 HERE = Path(__file__).resolve().parent
 COMPONENTS = {'database.dump', 'media.tar.gz', 'first-party.sql', 'controls.tar.gz'}
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 MARKET_PROJECTION_MIGRATION = 1794182400058
-SAFETY_SQL = """
+
+
+def safety_sql(note_media):
+    stored_files = "SELECT id FROM public.media_assets WHERE state IN ('uploaded','ready')"
+    if note_media:
+        stored_files += f" UNION SELECT id FROM public.{NOTE_MEDIA_TABLE} WHERE state IN ('uploaded','ready')"
+    return f"""
 SELECT jsonb_build_object(
   'workerDisabled', (SELECT NOT enabled AND receive_cursor IS NULL AND since_at IS NULL
     FROM external_full_sync WHERE id=1),
@@ -33,8 +40,7 @@ SELECT jsonb_build_object(
     AND NOT EXISTS (SELECT FROM external_full_snapshots)
     AND NOT EXISTS (SELECT FROM external_source_blobs)
     AND NOT EXISTS (SELECT FROM backup_gc_leases),
-  'media', (SELECT coalesce(jsonb_agg(id ORDER BY id),'[]') FROM media_assets
-    WHERE state IN ('uploaded','ready')),
+  'media', (SELECT coalesce(jsonb_agg(id ORDER BY id),'[]') FROM ({stored_files}) AS stored_files),
   'migrationLedger', (SELECT count(*) FROM drizzle.__drizzle_migrations)
 );
 """
@@ -152,7 +158,7 @@ def verify_database(point, container, user, manifest):
         features = backup_schema(read(BACKUP_SCHEMA_SQL))
         retained = json.loads(read(fingerprint_sql(restored=True, **features)))
         need(retained == manifest['retainedData'], 'Restored data differs from the protected snapshot')
-        safety = json.loads(read(SAFETY_SQL))
+        safety = json.loads(read(safety_sql(features['note_media'])))
         need(safety['workerDisabled'] is True and safety['supplierDataEmpty'] is True
              and safety['migrationLedger'] > 0, 'The restored database cannot start safely')
         if read("SELECT to_regclass('public.external_catalog_overview_groups') IS NOT NULL").strip() == b't':

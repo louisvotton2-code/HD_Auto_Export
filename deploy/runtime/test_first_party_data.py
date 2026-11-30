@@ -1,9 +1,11 @@
 """Check first-party backup scope and restore retention across schema versions."""
 
+import hashlib
 import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -147,20 +149,26 @@ class FirstPartyPixelSettings(unittest.TestCase):
         self.assertIn(f'UNION SELECT listing_id FROM {table}', data.fingerprint_sql(seo_selection=True))
         self.assertEqual(data.fingerprint_sql(restored=True, seo_selection=True), data.fingerprint_sql(restored=True))
 
-    def test_a_single_pixel_table_is_not_a_supported_schema(self):
-        self.assertEqual(data.backup_schema(b'0|0\n'), {'seo_selection': False, 'pixel_settings': False})
-        self.assertEqual(data.backup_schema(b'1|0\n'), {'seo_selection': True, 'pixel_settings': False})
-        self.assertEqual(data.backup_schema(b'1|2\n'), {'seo_selection': True, 'pixel_settings': True})
-        for result in (b'1|1\n', b'0|0\n1|2\n', b'2|2\n', b''):
+    def test_partial_pixel_or_internal_note_migrations_are_rejected(self):
+        self.assertEqual(data.backup_schema(b'0|0|0\n'),
+                         {'seo_selection': False, 'pixel_settings': False, 'note_media': False})
+        self.assertEqual(data.backup_schema(b'1|0|0\n'),
+                         {'seo_selection': True, 'pixel_settings': False, 'note_media': False})
+        self.assertEqual(data.backup_schema(b'1|2|2\n'),
+                         {'seo_selection': True, 'pixel_settings': True, 'note_media': True})
+        for result in (b'1|1|0\n', b'1|2|1\n', b'0|0|0\n1|2|2\n', b'2|2|2\n', b'0|0\n', b''):
             with self.subTest(result=result), self.assertRaises(ValueError):
                 data.backup_schema(result)
 
     def test_supplement_and_fingerprints_follow_the_schema_in_the_exported_snapshot(self):
-        for probe, migrated, seo in ((b'0|0\n', False, False), (b'1|0\n', False, True), (b'1|2\n', True, True)):
+        for probe, migrated, seo, note_media in (
+            (b'0|0|0\n', False, False, False), (b'1|0|0\n', False, True, False),
+            (b'1|2|0\n', True, True, False), (b'1|2|2\n', True, True, True),
+        ):
             with self.subTest(probe=probe), tempfile.TemporaryDirectory() as root:
                 path = Path(root) / 'first-party.sql'
                 copy_tables = data._copy_tables(migrated)
-                names = set(data._owned_tables(migrated)) | {name for name, _, _ in copy_tables}
+                names = set(data._owned_tables(migrated, note_media)) | {name for name, _, _ in copy_tables}
                 expected = {name: {'rows': 0, 'sha256': 'a' * 64} for name in names}
                 calls = []
 
@@ -182,9 +190,55 @@ class FirstPartyPixelSettings(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
                 self.assertEqual('COPY public.external_listing_pixel_settings' in calls[1], migrated)
                 self.assertEqual("'vehicle_pixel_settings' AS name" in calls[2], migrated)
+                self.assertNotIn(f'COPY public.{data.NOTE_MEDIA_TABLE}', calls[1])
+                self.assertEqual(f"'{data.NOTE_MEDIA_TABLE}' AS name" in calls[2], note_media)
                 for sql in calls[1:]:
                     self.assertEqual('UNION SELECT listing_id FROM public.seo_external_selection' in sql, seo)
                 self.assertNotIn('pixel_settings', data.fingerprint_sql(restored=True))
+
+
+class FirstPartyInternalNoteMedia(unittest.TestCase):
+    def test_note_images_join_the_verified_fingerprint_only_after_migration(self):
+        table = data.NOTE_MEDIA_TABLE
+        self.assertIn(f"to_regclass('public.{table}')", data.BACKUP_SCHEMA_SQL)
+        self.assertIn('created_at=1794182400062', data.BACKUP_SCHEMA_SQL)
+        self.assertNotIn(f'--exclude-table-data=public.{table}', data.dump_options())
+        self.assertNotIn(f"'{table}'", data.measurement_sql())
+        for restored in (False, True):
+            with self.subTest(restored=restored):
+                self.assertNotIn(table, data.fingerprint_sql(restored=restored))
+                self.assertIn(f'SELECT * FROM public.{table}',
+                              data.fingerprint_sql(restored=restored, note_media=True))
+        self.assertNotIn(table, restore.safety_sql(False))
+        self.assertIn(f"FROM public.{table} WHERE state IN ('uploaded','ready')", restore.safety_sql(True))
+
+    def test_restore_rejects_missing_note_original_even_when_archive_matches_manifest(self):
+        media_id = '00000000-0000-4000-8000-000000000001'
+        note_id = '00000000-0000-7000-8000-000000000002'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original = root / f'{media_id}.webp'
+            original.write_bytes(b'ordinary image')
+            note = root / f'{note_id}.webp'
+            note.write_bytes(b'internal note image')
+            archive_path = root / 'media.tar.gz'
+
+            def pack_images(paths):
+                manifest = {}
+                with tarfile.open(archive_path, 'w:gz') as archive:
+                    for path in paths:
+                        archive.add(path, arcname=path.name)
+                        content = path.read_bytes()
+                        manifest[path.name] = {'type': 'file', 'bytes': len(content),
+                                               'sha256': hashlib.sha256(content).hexdigest()}
+                return manifest
+
+            self.assertEqual(restore.verify_media(archive_path, pack_images((original, note)),
+                                                   (media_id, note_id)), 2)
+            incomplete = pack_images((original,))
+            self.assertEqual(restore.verify_media(archive_path, incomplete, (media_id,)), 1)
+            with self.assertRaisesRegex(ValueError, 'missing its original file'):
+                restore.verify_media(archive_path, incomplete, (media_id, note_id))
 
 
 if __name__ == '__main__':

@@ -20,6 +20,8 @@ def scope(value):
 
 
 MARKET_PROJECTION_TABLES = ('external_market_quote_models', 'external_market_quote_pending', 'external_market_quote_rows')
+NOTE_MEDIA_TABLE = 'vehicle_internal_note_media'
+NOTE_MEDIA_MIGRATION = 1794182400062
 
 _SUPPLIER_TABLES = tuple('''
     external_canonical_bindings external_catalog external_catalog_filter external_catalog_search external_catalog_overview_groups
@@ -151,16 +153,21 @@ _EXTERNAL_PIXEL_COPY = (
     'external_listing_pixel_settings', 'listing_id,pixel_enabled,version',
     'SELECT listing_id,pixel_enabled,version FROM public.external_listing_pixel_settings',
 )
-BACKUP_SCHEMA_SQL = """SELECT (to_regclass('public.seo_external_selection') IS NOT NULL)::int,
+BACKUP_SCHEMA_SQL = f"""SELECT (to_regclass('public.seo_external_selection') IS NOT NULL)::int,
     (to_regclass('public.vehicle_pixel_settings') IS NOT NULL)::int
-    + (to_regclass('public.external_listing_pixel_settings') IS NOT NULL)::int;"""
+    + (to_regclass('public.external_listing_pixel_settings') IS NOT NULL)::int,
+    (to_regclass('public.{NOTE_MEDIA_TABLE}') IS NOT NULL)::int
+    + (EXISTS (SELECT FROM drizzle.__drizzle_migrations WHERE created_at={NOTE_MEDIA_MIGRATION}))::int;"""
 
 
 def backup_schema(output):
-    selection, _, pixel_tables = output.strip().partition(b'|')
-    if selection not in (b'0', b'1') or pixel_tables not in (b'0', b'2'):
+    fields = output.strip().split(b'|')
+    if len(fields) != 3:
         raise ValueError('Unexpected optional tables in the first-party backup schema')
-    return {'seo_selection': selection == b'1', 'pixel_settings': pixel_tables == b'2'}
+    selection, pixel_tables, note_media = fields
+    if selection not in (b'0', b'1') or pixel_tables not in (b'0', b'2') or note_media not in (b'0', b'2'):
+        raise ValueError('Unexpected optional tables in the first-party backup schema')
+    return {'seo_selection': selection == b'1', 'pixel_settings': pixel_tables == b'2', 'note_media': note_media == b'2'}
 
 
 def _copy_tables(pixel_settings):
@@ -240,12 +247,13 @@ _OWN_RECORDS = (
 _SETTINGS = "SET TIME ZONE 'UTC'; SET DateStyle='ISO, MDY'; SET IntervalStyle='postgres';"
 
 
-def _owned_tables(pixel_settings):
-    return (*_OWN_RECORDS, 'vehicle_pixel_settings') if pixel_settings else _OWN_RECORDS
+def _owned_tables(pixel_settings, note_media=False):
+    return (*_OWN_RECORDS, *(['vehicle_pixel_settings'] if pixel_settings else []),
+            *([NOTE_MEDIA_TABLE] if note_media else []))
 
 
-def fingerprint_sql(*, restored=False, pixel_settings=False, seo_selection=False):
-    selections = [(name, f'SELECT * FROM public.{name}') for name in _owned_tables(pixel_settings)]
+def fingerprint_sql(*, restored=False, pixel_settings=False, seo_selection=False, note_media=False):
+    selections = [(name, f'SELECT * FROM public.{name}') for name in _owned_tables(pixel_settings, note_media)]
     selections.extend((name, f'SELECT {columns} FROM public.{name}' if restored else query)
                       for name, columns, query in _copy_tables(pixel_settings))
     fingerprints = '\nUNION ALL\n'.join(f"""SELECT '{name}' AS name, count(*) AS rows,
@@ -315,7 +323,8 @@ def write_supplement(psql, snapshot, path, log, *, max_bytes=None):
     features = backup_schema(schema.stdout)
     pixel_settings = features['pixel_settings']
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as stream:
-        script = '\n'.join((begin, _SETTINGS, _validate_supplier_tables_sql(), _supplement_sql(**features), 'COMMIT;'))
+        script = '\n'.join((begin, _SETTINGS, _validate_supplier_tables_sql(),
+                           _supplement_sql(pixel_settings, features['seo_selection']), 'COMMIT;'))
         subprocess.run(args, input=script.encode(),
                        stdout=stream, stderr=log, check=True, timeout=300,
                        preexec_fn=constrain_size if max_bytes is not None else None)
@@ -325,6 +334,7 @@ def write_supplement(psql, snapshot, path, log, *, max_bytes=None):
     result = subprocess.run(args, input=(begin+fingerprint_sql(**features)+'\nCOMMIT;\n').encode(),
                             stdout=subprocess.PIPE, stderr=log, check=True, timeout=300)
     fingerprints = json.loads(result.stdout)
-    if set(fingerprints) != set(_owned_tables(pixel_settings)) | {name for name, _, _ in _copy_tables(pixel_settings)}:
+    owned_tables = _owned_tables(pixel_settings, features['note_media'])
+    if set(fingerprints) != set(owned_tables) | {name for name, _, _ in _copy_tables(pixel_settings)}:
         raise ValueError('Incomplete first-party data fingerprints')
     return fingerprints

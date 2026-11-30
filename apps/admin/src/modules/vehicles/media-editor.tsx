@@ -7,7 +7,7 @@ import {
   MediaAssetResponseSchema, MediaUploadResponseSchema,
   type DraftMedia, type MediaAsset, type MediaRights, type MediaContentType, type VehicleDraftSource, type StaffMe,
 } from '@hd/contracts/admin';
-import { ApiClientError, request } from '../../shared/api/client';
+import { ApiClientError, emptyApiResponse, request } from '../../shared/api/client';
 import { usePrivateResource } from '../../shared/api/use-private-resource';
 import { appendReadyMedia, finishMediaUpload, MAX_MEDIA_COUNT, mediaIdKey, mediaQuotaMessage, normalizeMedia, recycleMediaAsset, validateMediaFile, type MediaTransport } from './media-upload';
 import { confirmUploadFailureOwner, describeUploadFailure, readUploadFailure, saveUploadFailure, uploadFailureKey, uploadFailureReasons, type UploadFailureNotice, type UploadStep } from './media-upload-feedback';
@@ -264,7 +264,7 @@ export function VehicleMediaEditor({ vehicleId, draftVersion, activeTab, value, 
         },
         remove: async asset => {
           try {
-            await request(mediaPath(asset.id), { parse(value: unknown) { if (value !== null) throw new Error('Expected empty response'); return undefined; } }, {
+            await request(mediaPath(asset.id), emptyApiResponse, {
               method: 'DELETE', signal: aborter.signal, body: JSON.stringify({ version: asset.version }),
             });
           } catch (failure) { if (!(failure instanceof ApiClientError && failure.status === 404)) throw failure; }

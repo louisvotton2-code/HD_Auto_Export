@@ -9,7 +9,7 @@ type ContactMetric = 'contactClicks' | 'whatsappClicks' | 'telegramClicks';
 export type TrafficMetric = 'uniqueIpVisits' | ContactMetric;
 type TrafficCounts = Record<TrafficMetric, number | null>;
 type TrafficBucket = TrafficCounts & { bucket: string; visitCoverageLabel?: string; contactCoverageLabel?: string };
-type TrafficVehicle = Pick<TrafficCounts, ContactMetric> & { vehicleId: string; title: string | null; stockCode: string | null };
+type TrafficVehicle = Pick<TrafficCounts, ContactMetric> & { vehicleId: string; title: string | null; stockCode: string | null; detailPath?: string };
 
 export type TrafficViewProps = {
   totals: TrafficCounts;
@@ -58,9 +58,14 @@ function VehicleIdentity({ vehicleId, title, stockCode }: TrafficVehicle) {
 
 function TrafficRanking({ ranking, uncollected }: { ranking: TrafficViewProps['ranking']; uncollected: boolean }) {
   const { rows, metric, page, pageSize, total, onMetricChange, onPageChange } = ranking;
+  const websiteOrigin = ['127.0.0.1', 'localhost'].includes(window.location.hostname)
+    ? 'http://127.0.0.1:3363' : 'https://hongdingauto.com';
   const columns: TableColumnsType<TrafficVehicle> = [
     { title: '名次', key: 'rank', width: 60, align: 'right', render: (_, __, index) => countFormat.format((page - 1) * pageSize + index + 1) },
     { title: '车源 / 车号', key: 'vehicle', width: 190, render: (_, vehicle) => <VehicleIdentity {...vehicle} /> },
+    { title: '直达网址', key: 'detailPath', width: 115, render: (_, vehicle) => vehicle.detailPath
+      ? <a href={new URL(vehicle.detailPath, websiteOrigin).href} target="_blank" rel="noopener noreferrer">打开官网</a>
+      : <Typography.Text type="secondary">无公开详情</Typography.Text> },
     ...contactMetrics.map((value): TableColumnsType<TrafficVehicle>[number] => ({
       title: value === 'contactClicks' ? '联系点击' : metricLabels[value],
       dataIndex: value,
@@ -76,7 +81,7 @@ function TrafficRanking({ ranking, uncollected }: { ranking: TrafficViewProps['r
       options={contactOptions} onChange={onMetricChange} />
   }>
     <Table<TrafficVehicle> columns={columns} dataSource={rows} rowKey="vehicleId" size="small"
-      scroll={{ x: 625 }} locale={{ emptyText: uncollected ? '所选期间未采集此项车辆联系数据' : '所选期间暂无车辆联系点击' }}
+      scroll={{ x: 740 }} locale={{ emptyText: uncollected ? '所选期间未采集此项车辆联系数据' : '所选期间暂无车辆联系点击' }}
       pagination={{ current: page, pageSize, total, onChange: onPageChange, showSizeChanger: false,
         showTotal: count => `共 ${countFormat.format(count)} 辆` }} />
   </Card>;
