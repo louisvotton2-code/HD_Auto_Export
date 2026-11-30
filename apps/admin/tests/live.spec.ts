@@ -1,8 +1,8 @@
 import { traceCase, traceCaseTitle, traceMode } from './trace-live-guard.mjs';
 import { expect, test, type Page } from '@playwright/test';
-import { ActivityResponseSchema, StaffMeResponseSchema, AdminVehicleResponseSchema, AdminVehicleListSchema, BulkVehicleMutationResponseSchema, AdminHomeSectionsResponseSchema, AdminVehicleFiltersResponseSchema, MediaAssetResponseSchema, MediaUploadRequestSchema, type AdminVehicle, type VehicleDraftInput } from '@hd/contracts/admin';
+import { ActivityResponseSchema, StaffMeResponseSchema, AdminVehicleResponseSchema, AdminVehicleListSchema, BulkVehicleMutationResponseSchema, AdminHomeSectionsResponseSchema, AdminVehicleFiltersResponseSchema, InternalNoteMediaListResponseSchema, MediaAssetResponseSchema, MediaUploadRequestSchema, type AdminVehicle, type VehicleDraftInput } from '@hd/contracts/admin';
 import { PublicVehicleResponseSchema, PublicVehicleListSchema, PublicHomeSectionsSchema } from '@hd/contracts/public';
-import { newName, notes, select, tab } from './ui-helpers';
+import { fillRequiredVehicleBasics, newName, notes, select, tab } from './ui-helpers';
 import { openOptionalPublicationPreview, waitForPublishReady, chooseYear, chooseUtcDateTime } from './publication-test-helpers';
 import { mkdir, copyFile, writeFile } from 'node:fs/promises';
 import { ExternalBatchRecordsResponseSchema, ExternalTrialResponseSchema } from '@hd/contracts/admin';
@@ -128,6 +128,63 @@ async function selectPetrolFromUnknown(page: Page) {
   await expect(input).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('.ant-select').filter({ has: input }).getByTitle('汽油', { exact: true })).toBeVisible();
 }
+
+test('real staff saves private internal note images on a new isolated draft', async ({ page, browser }) => {
+  await login(page);
+  await page.goto('/admin/vehicles/new');
+  await fillRequiredVehicleBasics(page);
+  const privateNote = '仅隔离员工可见的合成备注';
+  await (await notes(page)).fill(privateNote);
+  const createdResponse = page.waitForResponse(response => response.url().endsWith('/api/v1/admin/vehicles') && response.request().method() === 'POST');
+  await page.getByRole('button', { name: '保存并继续添加', exact: true }).click();
+  const created = await createdResponse;
+  expect(created.status()).toBe(201);
+  const { id, stockCode } = AdminVehicleResponseSchema.parse(await created.json()).data;
+  await expect(page).toHaveURL(`/admin/vehicles/${id}`);
+  const pngs = await page.evaluate(() => ['#b53a33', '#3976b3'].map(color => {
+    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 120;
+    const context = canvas.getContext('2d')!; context.fillStyle = color; context.fillRect(0, 0, 160, 120);
+    return canvas.toDataURL('image/png').split(',')[1]!;
+  }));
+  const picker = page.locator('#note-image-upload');
+  await expect(picker).toBeEnabled();
+  await picker.setInputFiles(pngs.map((png, index) => ({
+    name: `synthetic-note-${index + 1}.png`, mimeType: 'image/png', buffer: Buffer.from(png, 'base64'),
+  })));
+  await expect(page.getByText('2 张图片已上传，请保存草稿以保存备注图片。', { exact: true })).toBeVisible();
+  const saved = await save(page, id);
+  expect(saved.draft.internal.notes).toBe(privateNote);
+  expect(saved.draft.media).toEqual([]);
+  expect(saved.publicationState).toBe('draft');
+  const attachments = InternalNoteMediaListResponseSchema.parse(await (await readRespectingRateLimit(page,
+    `/api/v1/admin/vehicles/${id}/internal-note-media`)).json()).data.items;
+  expect(attachments).toHaveLength(2);
+
+  const previewReads: string[] = [];
+  page.on('request', request => {
+    if (request.url().includes('/internal-note-media/') && request.url().endsWith('/preview')) previewReads.push(request.url());
+  });
+  await page.goto('/admin/vehicles');
+  const row = page.getByRole('row').filter({ hasText: stockCode });
+  await expect(row).toContainText(privateNote);
+  expect(previewReads).toEqual([]);
+  await row.getByRole('button', { name: `查看 ${stockCode} 的备注详情`, exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: `备注详情 · ${stockCode}`, exact: true });
+  await expect(dialog).toContainText(privateNote);
+  await expect.poll(async () => dialog.getByRole('img', { name: /^备注图片/ }).evaluateAll(images =>
+    images.filter(image => (image as HTMLImageElement).naturalWidth > 0).length)).toBe(2);
+  await dialog.getByRole('button', { name: '关闭', exact: true }).last().click();
+
+  const anonymous = await browser.newContext({ baseURL: 'http://127.0.0.1:3319' });
+  try {
+    const path = attachments[0].previewPath!;
+    const staffImage = await readRespectingRateLimit(page, path);
+    expect(staffImage.status()).toBe(200);
+    expect(staffImage.headers()['cache-control']).toContain('no-store');
+    expect((await anonymous.request.get(path)).status()).toBe(401);
+    expect((await anonymous.request.get(`/api/v1/media/${attachments[0].id}`)).status()).toBe(404);
+  } finally { await anonymous.close(); }
+});
 async function contentAndImage(page: Page, vehicle: AdminVehicle) {
   if (vehicle.draft.source.kind === 'manual') {
     await tab(page, '价格与内部信息');

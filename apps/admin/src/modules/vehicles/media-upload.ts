@@ -32,10 +32,12 @@ export function appendReadyMedia(current: readonly DraftMedia[], asset: MediaAss
   return normalizeMedia([...current, { id: asset.id, alt, sortOrder: current.length, isCover: current.length === 0 }]);
 }
 
-export type MediaTransport = {
-  get: (id: string) => Promise<MediaAsset>;
-  upload: (asset: MediaAsset, file: Blob, contentType: MediaContentType) => Promise<MediaAsset>;
-  complete: (asset: MediaAsset) => Promise<MediaAsset>;
+type UploadAsset = Pick<MediaAsset, 'id' | 'vehicleId' | 'contentType' | 'status'>;
+
+export type MediaTransport<Asset extends UploadAsset = MediaAsset> = {
+  get: (id: string) => Promise<Asset>;
+  upload: (asset: Asset, file: Blob, contentType: MediaContentType) => Promise<Asset>;
+  complete: (asset: Asset) => Promise<Asset>;
 };
 
 export type MediaRecycleTransport = {
@@ -61,15 +63,15 @@ export async function recycleMediaAsset(
 }
 
 /** A lost response is recovered from the actual server version before any further write. */
-export async function finishMediaUpload(
-  initial: MediaAsset,
+export async function finishMediaUpload<Asset extends UploadAsset>(
+  initial: Asset,
   file: Blob | null,
   recover: boolean,
-  transport: MediaTransport,
-  onAsset: (asset: MediaAsset) => void = () => undefined,
-): Promise<MediaAsset> {
+  transport: MediaTransport<Asset>,
+  onAsset: (asset: Asset) => void = () => undefined,
+): Promise<Asset> {
   let asset = recover ? await transport.get(initial.id) : initial;
-  const check = (next: MediaAsset) => {
+  const check = (next: Asset) => {
     if (mediaIdKey(next.id) !== mediaIdKey(initial.id) || next.vehicleId !== initial.vehicleId) throw new Error('图片记录与当前上传任务不一致，请重新核对。');
     asset = next; onAsset(next);
   };

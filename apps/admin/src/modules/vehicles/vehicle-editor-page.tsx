@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { Link, useBlocker, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Link, useBlocker, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { Alert, App, Badge, Breadcrumb, Button, Card, Col, DatePicker, Descriptions, Empty, Form, Input, Modal, Row, Select, Space, Spin, Table, Tabs, Tag, Typography } from 'antd';
 import { ArrowLeftOutlined, CheckCircleOutlined, CloudUploadOutlined, FileTextOutlined, PlusOutlined, SaveOutlined, UnorderedListOutlined } from '@ant-design/icons';
-import { AdminVehicleResponseSchema, VehicleDraftWriteSchema, type AdminVehicle, type PublicationIssue, type VehicleDraftInput } from '@hd/contracts/admin';
+import { AdminVehicleResponseSchema, VehicleDraftWriteSchema, type AdminVehicle, type PublicationIssue, type StaffMe, type VehicleDraftInput } from '@hd/contracts/admin';
 import type { Locale } from '@hd/contracts/public';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
@@ -14,6 +14,7 @@ import { request, ApiClientError } from '../../shared/api/client';
 import { useVehicleDictionary } from '../../shared/api/vehicle-dictionary';
 import { availabilityLabels, changedFields, draftToForm, emptyDraft, fieldForPath, fieldLabels, formatTime, formToDraft, powertrainLabels, publicationLabels, type DraftForm } from './draft-form';
 import { VehicleMediaEditor } from './media-editor';
+import { NoteMediaEditor } from './note-media-editor';
 import { VehicleActions } from './vehicle-actions';
 import { PublicationPreviewPanel } from './publication-preview-panel';
 import { VehicleDeletionActions } from './vehicle-deletion-actions';
@@ -55,6 +56,7 @@ function tabForField(key?: keyof DraftForm, path = ''): TabKey {
 }
 function issueForPath(path: string): FieldIssue {
   if (path.replace(/^draft\./, '').startsWith('localization')) return { key: 'configuration', label: '三语资料', tab: 'configuration' };
+  if (path.startsWith('noteMediaIds')) return { label: '备注图片', tab: 'commercial' };
   const key = fieldForPath(path);
   const visibleKey = key === 'makeId' ? 'makeName' : key === 'modelId' ? 'modelName' : key === 'trimId' ? 'trimName'
     : key === 'titleLanguage' ? 'title' : key === 'descriptionLanguage' ? 'description' : key;
@@ -66,6 +68,8 @@ export function VehicleEditorPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const route = useLocation();
+  const staff = useOutletContext<StaffMe>();
+  const canWriteMedia = staff.permissions.includes('media:write');
   const { modal, message } = App.useApp();
   const dictionary = useVehicleDictionary();
   const [record, setRecord] = useState<AdminVehicle | null>(null);
@@ -80,7 +84,10 @@ export function VehicleEditorPage() {
   const [form, setForm] = useState<DraftForm>(() => draftToForm(blank));
   const [sourceKind, setSourceKind] = useState<SourceKind>('manual');
   const [extras, setExtras] = useState(() => ({ media: blank.media, content: blank.content }));
-  const [mediaBusy, setMediaBusy] = useState(false);
+  const [galleryBusy, setGalleryBusy] = useState(false);
+  const [noteBusy, setNoteBusy] = useState(false);
+  const [noteMediaIds, setNoteMediaIds] = useState<string[] | null>(null);
+  const mediaBusy = galleryBusy || noteBusy;
   const [actionsBusy, setActionsBusy] = useState(false);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [importGuard, setImportGuard] = useState<ConfigurationImportGuard>({ dirty: false, busy: false, uncertain: false });
@@ -107,7 +114,7 @@ export function VehicleEditorPage() {
   const inFlight = useRef(false);
   const mounted = useRef(true);
   const baseForm = draftToForm(base);
-  const coreDirty = JSON.stringify(form) !== JSON.stringify(baseForm) || JSON.stringify(extras) !== JSON.stringify({ media: base.media, content: base.content }) || sourceKind !== base.source.kind || uncertain;
+  const coreDirty = noteMediaIds !== null || JSON.stringify(form) !== JSON.stringify(baseForm) || JSON.stringify(extras) !== JSON.stringify({ media: base.media, content: base.content }) || sourceKind !== base.source.kind || uncertain;
   const dirty = coreDirty || importGuard.dirty || importGuard.uncertain;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty || mediaBusy || actionsBusy || lifecycleBusy || importGuard.busy;
@@ -159,6 +166,7 @@ export function VehicleEditorPage() {
     setRecord(vehicle); setBase(vehicle.draft); setForm(draftToForm(vehicle.draft));
     setSourceKind(vehicle.draft.source.kind);
     setExtras({ media: vehicle.draft.media, content: vehicle.draft.content });
+    setNoteMediaIds(null);
     setRemote(null); setConflict(false); setIssues([]); setUncertain(false); attempt.current = null;
     dirtyRef.current = false;
   }
@@ -287,7 +295,7 @@ export function VehicleEditorPage() {
         const sourceForm = isDemo ? formForDemo(form) : isExternal ? formForExternal(form) : form;
         const draft = formToDraft({ ...base, ...extras, source: sourceForKind(sourceKind, sourceForm, base.source) }, sourceForm);
         const writeDraft = VehicleDraftWriteSchema.parse(draft);
-        body = JSON.stringify(id ? { version: record!.version, draft: writeDraft } : { draft: writeDraft });
+        body = JSON.stringify(id ? { version: record!.version, draft: writeDraft, noteMediaIds: noteMediaIds ?? undefined } : { draft: writeDraft });
         if (!id) attempt.current = { key: crypto.randomUUID(), body, startedAt: Date.now() };
       }
     } catch (failure) {
@@ -308,8 +316,9 @@ export function VehicleEditorPage() {
         || response.data.draft.facts.model?.id !== base.facts.model?.id;
       if (id) acceptMutation(response.data); else accept(response.data);
       if (identityChanged) dictionary.reload();
-      setSuccess(publicContentCurrent ? '草稿已保存，对外内容已是最新，无需重复发布。' : '草稿已保存，尚未发布这些修改。');
-      void message.success(publicContentCurrent ? '资料已保存，公开内容无需重复发布。' : '草稿已保存。可继续导入三语资料和补充图片。');
+      const draftSaved = publicContentCurrent ? '草稿已保存，对外内容已是最新，无需重复发布。' : '草稿已保存，尚未发布这些修改。';
+      setSuccess(noteMediaIds !== null ? '草稿和内部备注图片已保存。' : draftSaved);
+      void message.success(noteMediaIds !== null ? '内部备注图片已保存。' : publicContentCurrent ? '资料已保存，公开内容无需重复发布。' : '草稿已保存。可继续导入三语资料和补充图片。');
       if (!id) {
         window.dispatchEvent(new Event('admin:vehicle-created'));
         inFlight.current = false;
@@ -479,6 +488,12 @@ export function VehicleEditorPage() {
       <Row gutter={[24, 0]}>
         <Col span={24}>{textField('notes', { multiline: true, hint: '仅员工可见。' })}</Col>
       </Row>
+      {record && record.id === id ? !isDeleted && <NoteMediaEditor key={record.id} vehicleId={record.id} draftVersion={record.version}
+        ids={noteMediaIds} active={activeTab === 'commercial'} canWrite={canWriteMedia}
+        disabled={saving || galleryBusy || uncertain || actionsBusy || lifecycleBusy || importLocked || conflict}
+        onChange={value => { setNoteMediaIds(value); setSuccess(''); }} onBusyChange={setNoteBusy} />
+        : canWriteMedia && <Alert type="info" showIcon title="保存草稿后可上传备注图片"
+          action={<Button disabled={locked || entryIssues.length > 0 || invalidPriceFields.length > 0} onClick={() => void save('commercial')}>保存并继续添加</Button>} />}
     </Card>
   </div>;
   const images = <div data-editor-section="images" tabIndex={-1}>
@@ -486,7 +501,7 @@ export function VehicleEditorPage() {
     {record ? <VehicleMediaEditor source={record.draft.source} vehicleId={record.id} draftVersion={record.version} activeTab={activeTab === 'images'}
       value={extras.media} savedMediaIds={base.media.map(media => media.id)}
       onChange={media => { setExtras(previous => ({ ...previous, media })); setSuccess(''); }}
-      onBusyChange={setMediaBusy} disabled={saving || uncertain || actionsBusy || lifecycleBusy || importLocked || conflict || externalSourceChanged} />
+      onBusyChange={setGalleryBusy} disabled={saving || noteBusy || uncertain || actionsBusy || lifecycleBusy || importLocked || conflict || externalSourceChanged} />
       : <Card className={styles.card}><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="先保存车辆草稿，再添加图片" /><Typography.Paragraph type="secondary" className={styles.center}>图片需要归属到已保存的车辆。你可以先保存已有信息，再继续录入。</Typography.Paragraph></Card>}
   </div>;
   const review = <div className={styles.sectionStack} data-editor-section="review" tabIndex={-1}>

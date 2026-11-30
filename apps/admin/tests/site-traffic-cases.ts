@@ -23,10 +23,10 @@ const counts = (whatsappClicks: number, telegramClicks: number) => ({
 
 type TrafficRow = AnalyticsTraffic['ranking']['items'][number];
 const employeeVehicle: TrafficRow = {
-  vehicleId, stockCode: 'SYNTH-STAFF', title: '合成自录车', source: 'staff', ...counts(7, 3),
+  vehicleId, stockCode: 'SYNTH-STAFF', title: '合成自录车', source: 'staff', detailPath: `/zh/cars/${vehicleId}/`, ...counts(7, 3),
 };
 const supplierVehicle: TrafficRow = {
-  vehicleId: supplierId, stockCode: 'SYNTH-SUPPLIER', title: '合成供应商车', source: 'supplier', ...counts(1, 8),
+  vehicleId: supplierId, stockCode: 'SYNTH-SUPPLIER', title: '合成供应商车', source: 'supplier', detailPath: `/zh/cars/${supplierId}/`, ...counts(1, 8),
 };
 const documentRecords: AnalyticsTraffic['documents'] = [
   { locale: 'zh', pageType: 'catalog', requests: 4 },
@@ -164,7 +164,7 @@ test('website traffic puts visits first with ECharts and hides document requests
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   expect(reads).toEqual(['traffic']);
   expect(queries[0]).toMatchObject({ startDate: '2026-11-15', endDate: trafficDate, granularity: 'day',
-    include: 'unique-ip-visits', rankBy: 'total', page: 1, pageSize: 20 });
+    include: 'unique-ip-visits', rankingLinks: 'zh', rankBy: 'total', page: 1, pageSize: 20 });
 });
 
 test('website traffic distinguishes missing observations from measured zeros', async ({ page }) => {
@@ -210,7 +210,7 @@ test('website traffic keeps the selected dates across reports and marks incomple
   });
   await page.goto(analyticsPage);
   const row = page.getByRole('row').filter({ hasText: 'SYNTH-STAFF' });
-  await expect(row.getByRole('cell').nth(3)).toHaveText('3');
+  await expect(row.getByRole('cell').nth(4)).toHaveText('3');
   await expect(row.getByRole('cell').last()).toHaveText('未采集');
   await page.getByText('今日', { exact: true }).click();
   await expect(row.getByRole('cell').last()).toHaveText('0');
@@ -220,6 +220,28 @@ test('website traffic keeps the selected dates across reports and marks incomple
   await page.getByText('官网流量', { exact: true }).click();
   await expect(row.getByRole('cell').last()).toHaveText('0');
   expect(queries.at(-1)).toMatchObject({ startDate: trafficDate, endDate: trafficDate, granularity: 'hour' });
+});
+
+test('website traffic links only to eligible Chinese public vehicle detail in a new tab', async ({ page }) => {
+  const hiddenVehicle: TrafficRow = {
+    ...supplierVehicle, vehicleId: 'ext-10000000-0000-4000-8000-000000000603', stockCode: 'SYNTH-HIDDEN', detailPath: undefined,
+  };
+  const { reads } = await installTraffic(page, (route, query) => reply(route, trafficFixture(query, {
+    vehicles: [employeeVehicle, supplierVehicle, hiddenVehicle],
+  })));
+  await page.goto(analyticsPage);
+  await expect(page.getByRole('columnheader')).toHaveText(['名次', '车源 / 车号', '直达网址', '联系点击', 'WhatsApp 点击', 'Telegram 点击']);
+  for (const record of [employeeVehicle, supplierVehicle]) {
+    const row = page.getByRole('row').filter({ hasText: record.stockCode! });
+    const link = row.getByRole('link', { name: '打开官网', exact: true });
+    await expect(link).toHaveAttribute('href', `http://127.0.0.1:3363/zh/cars/${record.vehicleId}/`);
+    await expect(link).toHaveAttribute('target', '_blank');
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  }
+  const hidden = page.getByRole('row').filter({ hasText: hiddenVehicle.stockCode! });
+  await expect(hidden.getByText('无公开详情', { exact: true })).toBeVisible();
+  await expect(hidden.getByRole('link', { name: '打开官网', exact: true })).toHaveCount(0);
+  expect(reads).toEqual(['traffic']);
 });
 
 test('website traffic loads its chunk on entry and recovers a failed load within the workspace', async ({ page }) => {

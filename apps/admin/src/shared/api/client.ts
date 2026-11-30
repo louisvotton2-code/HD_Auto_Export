@@ -75,6 +75,12 @@ export async function request<T>(path: string, schema: { parse(data: unknown): T
   try { return schema.parse(value); } catch { throw new ApiClientError(0, 'INVALID_RESPONSE'); }
 }
 
+export const emptyApiResponse = {
+  parse(value: unknown) {
+    if (value !== null) throw new Error('Expected empty response');
+  },
+};
+
 export async function requestWithTimeout<T>(path: string, schema: { parse(data: unknown): T }, timeoutMs: number, options: RequestInit = {}): Promise<T> {
   const controller = new AbortController();
   const parent = options.signal;
