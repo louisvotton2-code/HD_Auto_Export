@@ -9,9 +9,11 @@ const {app}=await buildApp(config);
 try {
   const document=app.swagger();
   // Binary bodies bypass JSON validators; describe their actual transport explicitly.
-  const upload=document.paths?.['/api/v1/admin/media/{id}/content']?.put;
-  if(upload) Object.assign(upload,{requestBody:{required:true,content:Object.fromEntries(['image/jpeg','image/png','image/webp'].map(type=>[type,{schema:{type:'string',format:'binary'}}]))}});
-  for(const mediaPath of ['/api/v1/media/{id}','/api/v1/admin/media/{id}/preview']) {
+  for(const path of ['/api/v1/admin/media/{id}/content','/api/v1/admin/internal-note-media/{id}/content']) {
+    const upload=document.paths?.[path]?.put;
+    if(upload) Object.assign(upload,{requestBody:{required:true,content:Object.fromEntries(['image/jpeg','image/png','image/webp'].map(type=>[type,{schema:{type:'string',format:'binary'}}]))}});
+  }
+  for(const mediaPath of ['/api/v1/media/{id}','/api/v1/admin/media/{id}/preview','/api/v1/admin/internal-note-media/{id}/preview']) {
     const get=document.paths?.[mediaPath]?.get;
     if(get) get.responses={'200':{description:'Processed image; access is checked on every request.',content:{'image/webp':{schema:{type:'string',format:'binary'}}}}};
   }

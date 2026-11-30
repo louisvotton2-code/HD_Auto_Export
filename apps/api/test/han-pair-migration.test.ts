@@ -67,7 +67,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     (make_id, model_id, locale_mask) INCLUDE (trim_id, generation_id, label_order)
     WHERE active AND locale_mask<>0 AND make_id IS NOT NULL AND model_id IS NOT NULL
       AND (trim_id IS NOT NULL OR generation_id IS NOT NULL)`);
-  const runMigrationCli = (mode: '--defer-han-pair-index' | '--complete-han-pair-index' | '--apply-variant-cover-index' | '--apply-zh-keyword-match') =>
+  const runMigrationCli = (mode: '--defer-han-pair-index' | '--complete-han-pair-index' | '--apply-variant-cover-index' | '--apply-zh-keyword-match' | '--apply-internal-note-media') =>
     promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/db/migrate.ts', mode], {
       cwd: fileURLToPath(new URL('../', import.meta.url)), env: { DATABASE_URL: address.href },
     });
@@ -232,24 +232,32 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings]);
   await defer();
   assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings]);
+  const noteMediaEntry = { created_at: String(files[62]!.folderMillis), hash: files[62]!.hash };
+  const applyNoteMedia = (target = db) => migrateDatabase(target, '--apply-internal-note-media');
+  const [, noteMediaCli] = await Promise.all([applyNoteMedia(), runMigrationCli('--apply-internal-note-media')]);
+  assert.match(noteMediaCli.stdout, /Database migrations applied/);
+  assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings, noteMediaEntry]);
+  assert.equal((await db.pool.query('SELECT 1 FROM vehicle_internal_note_media')).rowCount, 0);
+  await defer();
+  await applyTermPostings();
   await db.transaction(tx => tx.query(files[50]!.sql[0]!));
   await db.pool.query(`CREATE INDEX CONCURRENTLY external_catalog_search_zh_han_pairs_idx ON public.external_catalog_search
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughZh, keywordTermPostings, history[50]];
+  const completedById = [...pendingThroughZh, keywordTermPostings, noteMediaEntry, history[50]];
 
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyDeltaPolicy();
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry]);
   await applyTermPostings();
 
   await t.test('0056 also applies after completing 0050 on the exact 0055 ledger', async subtest => {
@@ -293,6 +301,10 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     await applyTermPostings(completedDb);
     await applyTermPostings(completedDb);
     assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings]);
+    await applyNoteMedia(completedDb);
+    await applyNoteMedia(completedDb);
+    assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings, noteMediaEntry]);
+    assert.equal((await completedDb.pool.query('SELECT 1 FROM vehicle_internal_note_media')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_keyword_terms')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_full_delta_policy')).rowCount, 0);
     assert.deepEqual(await cursors(completedDb), completedBefore);

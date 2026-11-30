@@ -120,7 +120,7 @@ export const AnalyticsReportResponseSchema = responseSchema(AnalyticsReportSchem
 export const AnalyticsTrafficRankSchema = z.enum(['total','whatsapp','telegram']);
 export const AnalyticsTrafficQuerySchema = z.strictObject({
   ...dateFilters,rankBy:AnalyticsTrafficRankSchema.default('total'),locale:LocaleSchema.optional(),pageType:AnalyticsPageTypeSchema.optional(),
-  include:z.literal('unique-ip-visits').optional(),
+  include:z.literal('unique-ip-visits').optional(),rankingLinks:z.literal('zh').optional(),
 }).superRefine(validateDateFilters);
 export type AnalyticsTrafficQuery = z.infer<typeof AnalyticsTrafficQuerySchema>;
 
@@ -141,7 +141,11 @@ export const AnalyticsTrafficSchema = z.strictObject({
   documents:z.array(z.strictObject({locale:LocaleSchema,pageType:AnalyticsPageTypeSchema,requests:count})).max(24),
   ranking:z.strictObject({rankBy:AnalyticsTrafficRankSchema,total:count,page:count,pageSize:count,
     items:z.array(trafficCount.extend({vehicleId:AnalyticsVehicleIdSchema,stockCode:z.string().nullable(),title:z.string().nullable(),
-      source:z.enum(['staff','supplier'])})).max(100)}),
+      source:z.enum(['staff','supplier']),
+      detailPath:z.string().regex(/^\/zh\/cars\/(?:ext-)?[0-9a-f-]{36}\/$/).optional(),
+    }).refine(({vehicleId,detailPath})=>detailPath===undefined||detailPath===`/zh/cars/${vehicleId}/`,{
+      path:['detailPath'], message:'Ranked vehicle links must point to the same vehicle.',
+    })).max(100)}),
   quality:z.strictObject({documents:trafficHours,contacts:AnalyticsTrafficContactQualitySchema.extend({collectionStartedAt:TimestampSchema.nullable(),coverage}),
     visits:z.strictObject({...trafficHours.shape,...AnalyticsIpVisitQualitySchema.shape}).optional()}),
 });
