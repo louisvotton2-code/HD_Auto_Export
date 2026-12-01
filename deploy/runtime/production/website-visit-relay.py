@@ -34,7 +34,7 @@ PRIVATE_ENDPOINT = '/internal/analytics/ip-visits'
 AD_ACCEPTED_HEADER = 'X-HD-Analytics-Ad-Source'
 RFC3164 = re.compile(rb'<190>[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} hd_visit: '
                      rb'v1 (visit|coverage) ([0-9]{10})\.([0-9]{3})(?: ([0-9A-Fa-f:.]{2,45}))?(?: (ads))?'
-                     rb'(?: (S[0-9]{2}))?')
+                     rb'(?: (S(?:[0-9]{2}|(?:[1-9]?[0-9])_video)))?')
 
 
 def decode(payload, now_ms):
@@ -287,7 +287,7 @@ def send_with_health(send, payload, health):
     return ad_accepted
 
 
-def deliver(inbox, send, health, coverage, stop, audit_directory=None, ad_sources=False):
+def deliver(inbox, send, health, coverage, stop, audit_directory=None, ad_sources=False, ad_video_sources=False):
     next_send = next_seal = 0
     latest_delivery = -1
     pending, order = [], count()
@@ -343,8 +343,14 @@ def deliver(inbox, send, health, coverage, stop, audit_directory=None, ad_source
         next_send = monotonic()+DELIVERY_INTERVAL
         try:
             payload = {'version': 1, 'kind': 'document', 'address': event['address'], 'observedAt': utc_iso(timestamp)}
-            if ad_sources and 'adCode' in event:
-                payload['adCode'] = event['adCode']
+            if ad_sources and (code := event.get('adCode')):
+                if ad_video_sources or not code.endswith('_video'):
+                    payload['adCode'] = code
+                else:
+                    # Preserve the plain site visit if the receiver is still
+                    # bound to an API slot without video attribution support.
+                    coverage.observe(timestamp, ad_enabled=False)
+                    health.record('adDocumentUnconfirmed')
             ad_accepted = send_with_health(send, payload, health)
             if 'adCode' in payload and not ad_accepted:
                 coverage.observe(timestamp, ad_enabled=False)
@@ -372,14 +378,14 @@ def clear_stale_socket(path):
             raise ValueError('Gateway socket already has a receiver')
 
 
-def run_listener(path, send, preview_probe=False, audit_directory=None, ad_sources=False):
+def run_listener(path, send, preview_probe=False, audit_directory=None, ad_sources=False, ad_video_sources=False):
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     lock_fd = os.open(path.with_suffix('.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, 'wb') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         clear_stale_socket(path)
-        receive(path, send, preview_probe, audit_directory, ad_sources)
+        receive(path, send, preview_probe, audit_directory, ad_sources, ad_video_sources)
 
 
 def probe_preview(stop):
@@ -396,7 +402,7 @@ def probe_preview(stop):
         stop.wait(15)
 
 
-def receive(path, send, preview_probe, audit_directory, ad_sources=False):
+def receive(path, send, preview_probe, audit_directory, ad_sources=False, ad_video_sources=False):
     stop = Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
@@ -406,7 +412,9 @@ def receive(path, send, preview_probe, audit_directory, ad_sources=False):
         receiver.settimeout(0.5)
         receiver.bind(str(path))
         identity = path.stat().st_ino
-        writer = Thread(target=deliver, args=(inbox, send, health, coverage, stop, audit_directory, ad_sources), daemon=True)
+        writer = Thread(target=deliver,
+                        args=(inbox, send, health, coverage, stop, audit_directory, ad_sources, ad_video_sources),
+                        daemon=True)
         writer.start()
         if preview_probe:
             Thread(target=probe_preview, args=(stop,), daemon=True).start()
@@ -432,16 +440,18 @@ def main():
             return
         if (config['enabled'] is not True or
                 set(config)-{'enabled', 'socket', 'apiAddress', 'keyFile', 'previewProbe', 'documentAuditDirectory',
-                             'adSourcesEnabled', 'localApiPort'}):
+                             'adSourcesEnabled', 'adVideoSourcesEnabled', 'localApiPort'}):
             raise ValueError('Unexpected relay settings')
         path = private_socket_path(config['socket'])
         host = ip_address(config['apiAddress'])
         preview_probe = config.get('previewProbe', False)
         ad_sources = config.get('adSourcesEnabled', False)
+        ad_video_sources = config.get('adVideoSourcesEnabled', False)
         port = config.get('localApiPort', 3320)
         if (not (host.is_private or host.is_loopback) or host.is_unspecified or host.is_multicast
                 or host.is_link_local or type(preview_probe) is not bool or (preview_probe and not host.is_loopback)
-                or type(ad_sources) is not bool or type(port) is not int or not 1 <= port <= 65535
+                or type(ad_sources) is not bool or type(ad_video_sources) is not bool
+                or (ad_video_sources and not ad_sources) or type(port) is not int or not 1 <= port <= 65535
                 or ('localApiPort' in config and not host.is_loopback)):
             raise ValueError('Expected a private API address')
         key_file = Path(config['keyFile'])
@@ -458,7 +468,7 @@ def main():
             audit_info = audit_directory.stat()
             if not stat.S_ISDIR(audit_info.st_mode) or audit_info.st_mode & 0o027:
                 raise ValueError('Expected a protected audit directory')
-        run_listener(path, PrivateApi(host, key, port), preview_probe, audit_directory, ad_sources)
+        run_listener(path, PrivateApi(host, key, port), preview_probe, audit_directory, ad_sources, ad_video_sources)
     except (OSError, ValueError, TypeError, KeyError):
         parser.exit(1, 'Website visit relay could not start or stopped unexpectedly.\n')
 
