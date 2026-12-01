@@ -3,7 +3,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {analyticsIpVisitPath,analyticsIpVisitKeyHeader,analyticsAdSourceAckHeader,
-  AnalyticsAdSourcesResponseSchema,AnalyticsTrafficResponseSchema} from '@hd/contracts/analytics';
+  AnalyticsAdSourcesCreativeResponseSchema,AnalyticsAdSourcesResponseSchema,AnalyticsTrafficResponseSchema} from '@hd/contracts/analytics';
 import {buildApp} from '../src/app.js';
 import {normalizeVisitAddress} from '../src/analytics/ip-visits.js';
 import {readConfig} from '../src/config.js';
@@ -92,15 +92,30 @@ test('private visit writes fail closed, separate counters, and preserve old admi
 
   const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format();
   const adReport=`/api/v1/admin/analytics/ad-sources?startDate=${today}&endDate=${today}`;
+  const creativeReport=`${adReport}&view=creative`;
   const adRead=()=>app.inject({url:adReport,headers:{host,cookie}});
   assert.equal((await app.inject({url:adReport,headers:{host}})).statusCode,401);
+  assert.equal((await app.inject({url:creativeReport,headers:{host}})).statusCode,401);
   const editorEmail='visit-editor@example.invalid';
   await createStaff(auth,{email:editorEmail,password,name:'Isolated visitor report editor',role:'editor'});
   const editor=await app.inject({method:'POST',url:'/api/auth/sign-in/email',headers:{host,origin},payload:{email:editorEmail,password}});
   assert.equal(editor.statusCode,200,editor.body);
-  assert.equal((await app.inject({url:adReport,headers:{host,cookie:editor.cookies.map(c=>`${c.name}=${c.value}`).join('; ')}})).statusCode,403);
+  const editorCookie=editor.cookies.map(c=>`${c.name}=${c.value}`).join('; ');
+  for(const path of [adReport,creativeReport])
+    assert.equal((await app.inject({url:path,headers:{host,cookie:editorCookie}})).statusCode,403);
   assert.equal((await app.inject({url:'/api/v1/admin/analytics/ad-sources?startDate=1900-01-01&endDate=1901-01-01',
     headers:{host,cookie}})).statusCode,400);
+  for(const path of [`${adReport}&view=other`,`${creativeReport}&view=creative`])
+    assert.equal((await app.inject({url:path,headers:{host,cookie}})).statusCode,400);
+  for(const [dates,field] of [
+    ['startDate=2026-01-01&endDate=not-a-date','endDate'],
+    ['startDate=2026-01-02&endDate=2026-01-01','endDate'],
+    ['startDate=2026-01-01&endDate=2026-04-01','endDate'],
+  ]) {
+    const invalid=await app.inject({url:`/api/v1/admin/analytics/ad-sources?${dates}&view=creative`,headers:{host,cookie}});
+    assert.equal(invalid.statusCode,400,invalid.body);
+    assert.ok(invalid.json().error.fields.some((item:{path:string})=>item.path===field),invalid.body);
+  }
   const initialAds=await adRead();
   assert.equal(initialAds.statusCode,200,initialAds.body);
   assert.equal(AnalyticsAdSourcesResponseSchema.parse(initialAds.json()).data.coverage,'not_collected');
@@ -181,6 +196,37 @@ test('private visit writes fail closed, separate counters, and preserve old admi
   const adOff=await disabled.app.inject({url:adReport,headers:{host,cookie}});
   assert.equal(adOff.statusCode,200,adOff.body);
   assert.deepEqual(AnalyticsAdSourcesResponseSchema.parse(adOff.json()).data.items,[]);
+
+  for(const adCode of ['S9_video','S09_video','s9_VIDEO']) {
+    const delivered=await send({...document,adCode});
+    assert.equal(delivered.statusCode,204,delivered.body);
+    assert.equal(delivered.headers[analyticsAdSourceAckHeader],'accepted');
+  }
+  for(const adCode of ['S9_other','S9_video\n','S009_video'])
+    assert.equal((await send({...document,adCode})).statusCode,400);
+  assert.equal((await db.pool.query('SELECT count(*)::int AS n FROM analytics_ad_visit_keys')).rows[0]?.n,3);
+  assert.deepEqual((await db.pool.query('SELECT sum(visits)::int AS visits FROM analytics_ip_visit_hourly')).rows,[{visits:1}]);
+  const creativeView={...view,eventId:randomUUID(),adCode:'s9_VIDEO'};
+  assert.equal((await collect('events',{events:[creativeView]})).statusCode,202);
+  assert.equal((await collect('events',{events:[{...creativeView,adCode:'S9_video'}]})).statusCode,202);
+  assert.equal((await collect('contact-count',{...contact,adCode:'S09_video'})).statusCode,204);
+  assert.equal((await collect('contact-count',{vehicleId,channel:'telegram',adCode:'s9_VIDEO'})).statusCode,204);
+  const creative=await app.inject({url:creativeReport,headers:{host,cookie}});
+  assert.equal(creative.statusCode,200,creative.body);
+  const creativeData=AnalyticsAdSourcesCreativeResponseSchema.parse(creative.json()).data;
+  assert.equal(creativeData.coverage,'partial');
+  assert.equal(creativeData.collectionStartedAt,null);
+  assert.deepEqual(creativeData.items,[
+    {adCode:'S09',landingVisits:1,detailViews:1,whatsappClicks:1,telegramClicks:null},
+    {adCode:'S10',landingVisits:1,detailViews:null,whatsappClicks:null,telegramClicks:1},
+    {adCode:'S9_video',landingVisits:1,detailViews:1,whatsappClicks:1,telegramClicks:1},
+  ]);
+  const oldView=await adRead();
+  assert.equal(oldView.statusCode,200,oldView.body);
+  assert.deepEqual(AnalyticsAdSourcesResponseSchema.parse(oldView.json()).data.items.map(item=>item.adCode),['S09','S10']);
+  const creativeOff=await disabled.app.inject({url:creativeReport,headers:{host,cookie}});
+  assert.equal(creativeOff.statusCode,200,creativeOff.body);
+  assert.deepEqual(AnalyticsAdSourcesCreativeResponseSchema.parse(creativeOff.json()).data.items,[]);
   const seal={version:1,kind:'coverage',status:'partial',adStatus:'complete',
     hour:new Date(Math.floor((Date.now()-3*3_600_000)/3_600_000)*3_600_000).toISOString()};
   const offSeal=await send(seal,{},'127.0.0.1',withoutAds.app);

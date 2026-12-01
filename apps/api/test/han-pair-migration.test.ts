@@ -67,7 +67,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     (make_id, model_id, locale_mask) INCLUDE (trim_id, generation_id, label_order)
     WHERE active AND locale_mask<>0 AND make_id IS NOT NULL AND model_id IS NOT NULL
       AND (trim_id IS NOT NULL OR generation_id IS NOT NULL)`);
-  const runMigrationCli = (mode: '--defer-han-pair-index' | '--complete-han-pair-index' | '--apply-variant-cover-index' | '--apply-zh-keyword-match' | '--apply-internal-note-media' | '--apply-ad-sources') =>
+  const runMigrationCli = (mode: NonNullable<Parameters<typeof migrateDatabase>[1]>) =>
     promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/db/migrate.ts', mode], {
       cwd: fileURLToPath(new URL('../', import.meta.url)), env: { DATABASE_URL: address.href },
     });
@@ -236,18 +236,40 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   const applyNoteMedia = (target = db) => migrateDatabase(target, '--apply-internal-note-media');
   const adSourcesEntry = { created_at: String(files[63]!.folderMillis), hash: files[63]!.hash };
   const applyAdSources = (target = db) => migrateDatabase(target, '--apply-ad-sources');
+  const adCreativeEntry = { created_at: String(files[64]!.folderMillis), hash: files[64]!.hash };
+  const applyAdCreative = (target = db) => migrateDatabase(target, '--apply-ad-creative');
   await assert.rejects(applyAdSources(), /Expected the exact 0062 ledger/);
   assert.equal((await db.pool.query("SELECT to_regclass('public.analytics_ad_daily') AS relation")).rows[0].relation, null);
   const [, noteMediaCli] = await Promise.all([applyNoteMedia(), runMigrationCli('--apply-internal-note-media')]);
   assert.match(noteMediaCli.stdout, /Database migrations applied/);
   assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings, noteMediaEntry]);
   assert.equal((await db.pool.query('SELECT 1 FROM vehicle_internal_note_media')).rowCount, 0);
+  await assert.rejects(applyAdCreative(), /Expected the exact 0063 ledger/);
+  assert.equal((await db.pool.query("SELECT to_regclass('public.analytics_ad_creative_daily') AS relation")).rows[0].relation, null);
   const [, adSourcesCli] = await Promise.all([applyAdSources(), runMigrationCli('--apply-ad-sources')]);
   assert.match(adSourcesCli.stdout, /Database migrations applied/);
   assert.deepEqual(await ledger('id'), [...pendingThroughZh, keywordTermPostings, noteMediaEntry, adSourcesEntry]);
   for (const relation of ['analytics_ad_daily', 'analytics_ad_visit_keys', 'analytics_ad_landing_coverage', 'analytics_ad_collection']) {
     assert.equal((await db.pool.query(`SELECT 1 FROM public.${relation}`)).rowCount, 0);
   }
+  await db.pool.query(`INSERT INTO analytics_ad_daily(day,ad_code,landing_visits,detail_views,whatsapp_clicks,telegram_clicks)
+    VALUES ('2026-12-01','S09',7,6,5,4)`);
+  const legacy = () => db.pool.query(`SELECT ad_code,landing_visits::int,detail_views::int,whatsapp_clicks::int,telegram_clicks::int
+    FROM analytics_ad_daily WHERE day='2026-12-01'`);
+  const beforeCreative = (await legacy()).rows;
+  const [, creativeCli] = await Promise.all([applyAdCreative(), runMigrationCli('--apply-ad-creative')]);
+  assert.match(creativeCli.stdout, /Database migrations applied/);
+  const pendingThroughCreative = [...pendingThroughZh, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry];
+  assert.deepEqual(await ledger('id'), pendingThroughCreative);
+  assert.equal((await db.pool.query('SELECT 1 FROM analytics_ad_creative_daily')).rowCount, 0);
+  for (const invalid of ['S09_video', 's9_VIDEO', 'S09', 'S100_video', 'S9_video\n']) {
+    await assert.rejects(db.pool.query("INSERT INTO analytics_ad_creative_daily(day,ad_code) VALUES ('2026-12-01',$1)", [invalid]),
+      { code: '23514' });
+  }
+  await db.pool.query(`INSERT INTO analytics_ad_creative_daily(day,ad_code,landing_visits)
+    VALUES ('2026-12-01','S0_video',1),('2026-12-01','S9_video',5),('2026-12-01','S99_video',1)`);
+  assert.deepEqual((await legacy()).rows, beforeCreative);
+  await applyAdSources();
   await applyNoteMedia();
   await defer();
   await applyTermPostings();
@@ -256,21 +278,22 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughZh, keywordTermPostings, noteMediaEntry, adSourcesEntry, history[50]];
+  const completedById = [...pendingThroughCreative, history[50]];
 
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyDeltaPolicy();
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry]);
   await applyTermPostings();
   await applyAdSources();
+  await applyAdCreative();
   await complete();
 
   await t.test('0056 also applies after completing 0050 on the exact 0055 ledger', async subtest => {
@@ -321,6 +344,10 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     await applyAdSources(completedDb);
     assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry]);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM analytics_ad_collection')).rowCount, 0);
+    await applyAdCreative(completedDb);
+    await applyAdCreative(completedDb);
+    assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry]);
+    assert.equal((await completedDb.pool.query('SELECT 1 FROM analytics_ad_creative_daily')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM vehicle_internal_note_media')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_keyword_terms')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_full_delta_policy')).rowCount, 0);

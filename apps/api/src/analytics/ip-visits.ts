@@ -59,9 +59,10 @@ export function registerIpVisitRoutes(app:FastifyInstance,config:Config,
       await tx.query("SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='100ms'");
       if(await pruneIpVisits(tx))app.log.warn('IP visit retention has an expired backlog.');
       // Purge ad digests even when collection has been disabled after migration.
-      const {rows:[schema]}=await tx.query<{present:boolean}>(
-        "SELECT to_regclass('public.analytics_ad_visit_keys') IS NOT NULL AS present");
-      if(schema?.present&&await pruneAdSources(tx))app.log.warn('Ad attribution retention has an expired backlog.');
+      const {rows:[schema]}=await tx.query<{present:boolean;creative:boolean}>(`SELECT
+        to_regclass('public.analytics_ad_visit_keys') IS NOT NULL AS present,
+        to_regclass('public.analytics_ad_creative_daily') IS NOT NULL AS creative`);
+      if(schema?.present&&await pruneAdSources(tx,undefined,schema.creative))app.log.warn('Ad attribution retention has an expired backlog.');
     })).catch((error: unknown)=>{
       const beforeMigration=!service&&typeof error==='object'&&error!==null&&'code' in error&&error.code==='42P01';
       if(!beforeMigration)app.log.warn('IP visit retention cleanup could not run.');

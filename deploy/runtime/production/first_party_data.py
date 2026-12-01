@@ -216,6 +216,7 @@ def analytics_restore_retention_sql():
         ('analytics_ip_visit_hourly', 'hour < ' + hour_cutoff),
         ('analytics_ip_visit_coverage', 'hour < ' + hour_cutoff),
         ('analytics_ad_daily', 'day < ' + day_cutoff),
+        ('analytics_ad_creative_daily', 'day < ' + day_cutoff),
         ('analytics_ad_landing_coverage', 'hour < ' + hour_cutoff),
         # The digest is a short-lived deduplication key, including on restore.
         (_AD_VISIT_KEYS, 'true'),
