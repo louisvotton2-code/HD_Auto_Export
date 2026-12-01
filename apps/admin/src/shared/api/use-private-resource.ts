@@ -3,7 +3,7 @@ import { ApiClientError, request, requestWithTimeout } from './client';
 
 export function usePrivateResource<T>(path: string | null, schema: { parse(value: unknown): T }, revision: number | string = 0, timeoutMs?: number) {
   const key = JSON.stringify([path, revision]);
-  const [state, setState] = useState<{ key: string; data?: T; error?: string; errorStatus?: number; errorRequestId?: string }>({ key: '' });
+  const [state, setState] = useState<{ key: string; data?: T; error?: string; failure?: ApiClientError }>({ key: '' });
   const [expired, setExpired] = useState(false);
   const resume = useCallback(() => setExpired(false), []);
   useEffect(() => {
@@ -24,8 +24,7 @@ export function usePrivateResource<T>(path: string | null, schema: { parse(value
       .catch(error => {
         if (active && !controller.signal.aborted) setState({ key,
           error: error instanceof Error ? error.message : '私有资料读取失败',
-          errorStatus: error instanceof ApiClientError ? error.status : undefined,
-          errorRequestId: error instanceof ApiClientError ? error.requestId : undefined,
+          failure: error instanceof ApiClientError ? error : undefined,
         });
       });
     return () => { active = false; controller.abort(); window.removeEventListener('admin:unauthorized', unauthorized); };
@@ -33,8 +32,9 @@ export function usePrivateResource<T>(path: string | null, schema: { parse(value
   return {
     data: !expired && state.key === key ? state.data : undefined,
     error: expired ? '登录已失效，重新登录后请重新读取。' : state.key === key ? state.error : undefined,
-    errorStatus: expired ? 401 : state.key === key ? state.errorStatus : undefined,
-    errorRequestId: !expired && state.key === key ? state.errorRequestId : undefined,
+    errorStatus: expired ? 401 : state.key === key ? state.failure?.status : undefined,
+    errorRequestId: !expired && state.key === key ? state.failure?.requestId : undefined,
+    failure: !expired && state.key === key ? state.failure : undefined,
     loading: !!path && !expired && (state.key !== key || (!state.data && !state.error)),
     resume,
   };
