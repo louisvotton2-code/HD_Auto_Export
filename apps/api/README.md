@@ -392,3 +392,7 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 - `POST /api/v1/analytics/events` 的车辆详情浏览和 `POST /api/v1/analytics/contact-count` 的实际联系可携带同一可选 `adCode`，沿用原有资格、去重和权限。不接受完整地址或外部广告追踪标识。
 - 管理员 `GET /api/v1/admin/analytics/ad-sources?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD` 返回北京时间日期范围内的广告计数。两端日期包含在内，最多 90 天。只有所选范围的网关到站覆盖完整时，缺项才可显示为到站 0。详情和联系的缺项为 `null`，表示未观察到计数。
 - 广告汇总保留最近 90 个北京时间日期。去重只保留密钥摘要和必要时间，摘要经过两分钟允许迟到窗口后清理，逻辑备份只保留汇总和表结构。
+
+素材版新增 `S0_video` 至 `S99_video`。例如 `S09_video` 和 `s9_VIDEO` 规范化为 `S9_video`，与原 `S09` 分别去重和统计。同一管理员接口加 `view=creative` 读取全部原编号和素材，最多 200 项。无 `view` 的旧请求保持原编号、字段和 100 项上限。原小时封存无法证明视频素材已采集，素材视图仅返回部分覆盖或未采集。未知到站数和素材采集起始时间均为 `null`。
+
+已有准确 0063 的数据库运行 `pnpm --filter @hd/api db:migrate --apply-ad-creative`。0064 只创建视频素材日聚合表，兼容 0050 已完成与延期，无历史回填。先迁移、启用新版备份和 API，再启用网关及官网的视频码。回退时先停止发送新视频码，保留 0064，旧 API 仍可读原报表。持续使用旧 API 时，由新版保留清理负责新聚合表。

@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import {
-  AnalyticsAdSourcesQuerySchema, AnalyticsAdSourcesResponseSchema, AnalyticsOverviewResponseSchema,
+  AnalyticsAdSourcesCreativeQuerySchema, AnalyticsAdSourcesCreativeResponseSchema, AnalyticsAdSourcesQuerySchema,
+  AnalyticsAdSourcesResponseSchema, AnalyticsOverviewResponseSchema,
   AnalyticsTrafficQuerySchema, AnalyticsTrafficResponseSchema,
   type AnalyticsAdSources, type AnalyticsAdSourcesQuery, type AnalyticsTraffic, type AnalyticsTrafficQuery,
 } from '@hd/contracts/analytics';
@@ -109,11 +110,16 @@ type RouteTraffic = (route: Route, query: AnalyticsTrafficQuery) => void | Promi
 function adDates(route: Route) {
   const request = route.request();
   expect(request.method()).toBe('GET');
-  return AnalyticsAdSourcesQuerySchema.parse(Object.fromEntries(new URL(request.url()).searchParams));
+  const params = Object.fromEntries(new URL(request.url()).searchParams);
+  const { startDate, endDate } = params.view === undefined ? AnalyticsAdSourcesQuerySchema.parse(params)
+    : AnalyticsAdSourcesCreativeQuerySchema.parse(params);
+  return { startDate, endDate };
 }
 
 function replyAds(route: Route, dates: AnalyticsAdSourcesQuery, report: Partial<AnalyticsAdSources> = {}) {
-  return reply(route, AnalyticsAdSourcesResponseSchema.parse(envelope({
+  const view = new URL(route.request().url()).searchParams.get('view');
+  const schema = view === 'creative' ? AnalyticsAdSourcesCreativeResponseSchema : AnalyticsAdSourcesResponseSchema;
+  return reply(route, schema.parse(envelope({
     timeZone: 'Asia/Shanghai', ...dates, coverage: 'not_collected', collectionStartedAt: null, items: [], ...report,
   })));
 }
@@ -327,6 +333,91 @@ test('website traffic keeps overview available when ad sources are unavailable a
   await page.getByRole('button', { name: /刷新$/ }).click();
   await expect.poll(() => adReads).toBe(5);
   await expect(panel.getByText('所选期间暂无广告来源记录', { exact: true })).toBeVisible();
+});
+
+test('website traffic shows separate S09 and S9_video and paginates all 200 creative rows on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installTraffic(page);
+  const codes = Array.from({ length: 100 }, (_, index) => [`S${String(index).padStart(2, '0')}`, `S${index}_video`]).flat();
+  const ranked = ['S09', 'S9_video', ...codes.filter(code => code !== 'S09' && code !== 'S9_video')];
+  const items = ranked.map((adCode, index) => ({
+    adCode, landingVisits: 200 - index, detailViews: index === 1 ? 2 : null, whatsappClicks: 0, telegramClicks: null,
+  }));
+  const views: (string | null)[] = [];
+  await page.route(`**${adEndpoint}?*`, route => {
+    views.push(new URL(route.request().url()).searchParams.get('view'));
+    return replyAds(route, adDates(route), { items, coverage: 'complete', collectionStartedAt: iso(shanghaiStart(firstVisitDay)) });
+  });
+  await page.goto(analyticsPage);
+  const panel = ads(page);
+  const cellsFor = (code: string) => panel.getByRole('row').filter({ has: page.getByRole('cell', { name: code, exact: true }) }).getByRole('cell');
+  await expect(cellsFor('S09')).toHaveText(['S09', '200', '未采集', '0', '未采集']);
+  await expect(cellsFor('S9_video')).toHaveText(['S9_video', '199', '2', '0', '未采集']);
+  await panel.getByTitle('17', { exact: true }).click();
+  await expect(cellsFor('S99_video')).toHaveText(['S99_video', '1', '未采集', '0', '未采集']);
+  await expect(panel.getByRole('row')).toHaveCount(9);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(views).toEqual(['creative']);
+});
+
+test('website traffic falls back for the released API rejection and checks creative support again on refresh', async ({ page }) => {
+  await installTraffic(page);
+  const requests: [AnalyticsAdSourcesQuery, string | null][] = [];
+  let supportsCreative = false;
+  await page.route(`**${adEndpoint}?*`, route => {
+    const query = adDates(route);
+    const view = new URL(route.request().url()).searchParams.get('view');
+    requests.push([query, view]);
+    if (view === 'creative' && !supportsCreative) {
+      const rejection = error('INVALID_REQUEST');
+      return reply(route, { ...rejection, error: { ...rejection.error,
+        fields: [{ path: 'request', code: 'INVALID_FIELD', message: 'Invalid field value.' }],
+      } }, 400);
+    }
+    const adCode = view === 'creative' ? 'S9_video' : 'S09';
+    return replyAds(route, query, { coverage: 'complete', collectionStartedAt: iso(shanghaiStart(firstVisitDay)),
+      items: [{ adCode, landingVisits: 1, detailViews: null, whatsappClicks: null, telegramClicks: null }],
+    });
+  });
+  await page.goto(analyticsPage);
+  const panel = ads(page);
+  const oldApi = panel.getByText('当前接口仅提供原广告编号，视频素材暂不可用。', { exact: true });
+  await expect(panel.getByText('S09', { exact: true })).toBeVisible();
+  await expect(oldApi).toBeVisible();
+  await expect(statistic(visits(page), '官网访问量')).toHaveText('6');
+  await page.getByText('今日', { exact: true }).click();
+  await expect.poll(() => requests.length).toBe(3);
+  await expect(panel.getByText('S09', { exact: true })).toBeVisible();
+  supportsCreative = true;
+  await page.getByRole('button', { name: /刷新$/ }).click();
+  await expect(panel.getByText('S9_video', { exact: true })).toBeVisible();
+  await expect(oldApi).toHaveCount(0);
+  const week = { startDate: '2026-11-15', endDate: trafficDate };
+  const today = { startDate: trafficDate, endDate: trafficDate };
+  expect(requests).toEqual([[week, 'creative'], [week, null], [today, null], [today, 'creative']]);
+});
+
+test('website traffic does not fall back for a date validation error or denied creative report', async ({ page }) => {
+  await installTraffic(page);
+  const views: (string | null)[] = [];
+  await page.route(`**${adEndpoint}?*`, route => {
+    views.push(new URL(route.request().url()).searchParams.get('view'));
+    if (views.length > 1) return reply(route, error('FORBIDDEN'), 403);
+    const rejection = error('INVALID_REQUEST');
+    return reply(route, { ...rejection, error: { ...rejection.error,
+      fields: [{ path: 'endDate', code: 'INVALID_FIELD', message: 'Invalid field value.' }],
+    } }, 400);
+  });
+  await page.goto(analyticsPage);
+  const panel = ads(page);
+  await expect(panel.getByText('请检查填写内容后重试。', { exact: false })).toBeVisible();
+  expect(views).toEqual(['creative']);
+  const retry = panel.getByRole('button', { name: '重试广告来源排行', exact: true });
+  await retry.click();
+  await expect(panel.getByText('当前账号没有此操作权限。', { exact: false })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await expect(statistic(visits(page), '官网访问量')).toHaveText('6');
+  expect(views).toEqual(['creative', 'creative']);
 });
 
 test('website traffic loads its chunk on entry and recovers a failed load within the workspace', async ({ page }) => {

@@ -6,7 +6,8 @@ import {
   AnalyticsReportQuerySchema, AnalyticsReportResponseSchema, type AnalyticsReportQuery,
   analyticsContactBodyLimit, AnalyticsContactCountRequestSchema, type AnalyticsContactCountRequest,
   AnalyticsTrafficQuerySchema, AnalyticsTrafficResponseSchema, type AnalyticsTrafficQuery,
-  type AnalyticsIpVisitQuality, AnalyticsAdSourcesQuerySchema, AnalyticsAdSourcesResponseSchema, type AnalyticsAdSourcesQuery,
+  type AnalyticsIpVisitQuality, AnalyticsAdSourcesResponseSchema, AnalyticsAdSourcesCreativeResponseSchema,
+  AnalyticsAdSourcesReadQuerySchema, type AnalyticsAdSourcesReadQuery,
 } from '@hd/contracts/analytics';
 import { ApiErrorSchema } from '@hd/contracts/public';
 import { z } from 'zod';
@@ -194,14 +195,16 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
   });
   app.get('/api/v1/admin/analytics/ad-sources',{
     schema:{tags:['admin','analytics'],security:[{staffSession:[]}],operationId:'getAnalyticsAdSources',
-      querystring:AnalyticsAdSourcesQuerySchema,response:{200:AnalyticsAdSourcesResponseSchema,...errorResponses}},
+      querystring:AnalyticsAdSourcesReadQuerySchema,
+      response:{200:z.union([AnalyticsAdSourcesResponseSchema,AnalyticsAdSourcesCreativeResponseSchema]),...errorResponses}},
   },async request=>{
     if(!isAdmin(request))throw new ApiError(403,'FORBIDDEN','Administrator permission is required.');
-    const query=request.query as AnalyticsAdSourcesQuery;
-    if(query.endDate>localDate.format())
+    const query=request.query as AnalyticsAdSourcesReadQuery;
+    const {startDate,endDate}=query;
+    if(endDate>localDate.format())
       throw new ApiError(400,'INVALID_REQUEST','Report dates cannot extend beyond today in Asia/Shanghai.');
     if(!config.analyticsAdSourcesEnabled)return envelope({
-      timeZone:'Asia/Shanghai' as const,...query,collectionStartedAt:null,coverage:'not_collected' as const,items:[],
+      timeZone:'Asia/Shanghai' as const,startDate,endDate,collectionStartedAt:null,coverage:'not_collected' as const,items:[],
     },request);
     return envelope(await adSourcesReader.run(()=>getAdSources(db,query)),request);
   });

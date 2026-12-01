@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Card, Empty, Space, Spin, Table, Typography, type TableColumnsType } from 'antd';
-import { AnalyticsAdSourcesResponseSchema, type AnalyticsAdSources } from '@hd/contracts/analytics';
+import { AnalyticsAdSourcesCreativeResponseSchema, AnalyticsAdSourcesResponseSchema, type AnalyticsAdSources } from '@hd/contracts/analytics';
 import { usePrivateResource } from '../../shared/api/use-private-resource';
 import type { DateRange } from './analytics-range';
 import { reportTime } from './v2-report-model';
@@ -20,21 +20,30 @@ const columns: TableColumnsType<AdSource> = [
 
 export function AdSourcesRanking({ days, refresh }: { days: DateRange; refresh: number }) {
   const [retry, setRetry] = useState(0);
+  const [legacyRefresh, setLegacyRefresh] = useState<number | null>(null);
+  const creative = legacyRefresh !== refresh;
   const query = new URLSearchParams({ startDate: days.from, endDate: days.to });
+  if (creative) query.set('view', 'creative');
   const path = `/api/v1/admin/analytics/ad-sources?${query}`;
-  const [requested, setRequested] = useState({ path, refresh, retry });
-  const { data, loading: reading, error: readError, errorStatus, resume } = usePrivateResource(
-    requested.path, AnalyticsAdSourcesResponseSchema, `${requested.refresh}:${requested.retry}`, 12_000);
+  const [requested, setRequested] = useState({ path, refresh, retry, creative });
+  const { data, loading: reading, error: readError, errorStatus, failure, resume } = usePrivateResource(
+    requested.path, requested.creative ? AnalyticsAdSourcesCreativeResponseSchema : AnalyticsAdSourcesResponseSchema,
+    `${requested.refresh}:${requested.retry}`, 12_000);
   const waiting = requested.path !== path || requested.refresh !== refresh || requested.retry !== retry;
   const unauthorized = errorStatus === 401 || errorStatus === 403;
-  const loading = !unauthorized && (waiting || reading);
+  // v2.1.7 rejects the additional query key as a single root-level validation error.
+  const unsupportedView = creative && requested.creative && requested.refresh === refresh
+    && failure?.status === 400 && failure.code === 'INVALID_REQUEST' && failure.fields.length === 1
+    && failure.fields[0]?.path === 'request' && failure.fields[0].code === 'INVALID_FIELD';
+  const loading = !unauthorized && (waiting || reading || unsupportedView);
 
   useEffect(() => {
+    if (unsupportedView) { setLegacyRefresh(refresh); return; }
     if (!waiting || reading || (unauthorized && requested.refresh === refresh)) return;
     // The API accepts one active ad report read. Apply only the latest selection once it settles.
     if (errorStatus === 401) resume();
-    setRequested({ path, refresh, retry });
-  }, [path, refresh, retry, waiting, reading, unauthorized, errorStatus, requested.refresh, resume]);
+    setRequested({ path, refresh, retry, creative });
+  }, [path, refresh, retry, creative, waiting, reading, unauthorized, errorStatus, requested.refresh, resume, unsupportedView]);
 
   const report = loading ? undefined : data?.data;
   const mismatched = report && (report.startDate !== days.from || report.endDate !== days.to);
@@ -52,6 +61,7 @@ export function AdSourcesRanking({ days, refresh }: { days: DateRange; refresh: 
               ? <Button size="small" aria-label="重试广告来源排行" onClick={() => setRetry(value => value + 1)}>重试</Button> : undefined} />
           : report && <>
             <Typography.Text type="secondary">采集开始时间　{report.collectionStartedAt ? `${reportTime(report.collectionStartedAt)}（北京时间）` : '暂无记录'}</Typography.Text>
+            {!requested.creative && <Typography.Text type="secondary">当前接口仅提供原广告编号，视频素材暂不可用。</Typography.Text>}
             {report.coverage === 'partial' && <Alert showIcon type="warning" title="所选期间采集不完整，显示已记录的数据。" />}
             {report.coverage === 'not_collected' || report.items.length === 0
               ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={report.coverage === 'not_collected' ? '所选期间未采集广告来源数据' : '所选期间暂无广告来源记录'} />

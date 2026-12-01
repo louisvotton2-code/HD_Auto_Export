@@ -455,9 +455,10 @@ export async function buildApp(config:Config=readConfig(), options:{
       if(config.publicBrowseCacheEnabled) await db.pool.query('SELECT browse_generation FROM public_catalog_state LIMIT 0');
       if(config.publicKeywordTermPostings) await db.pool.query(`SELECT t.term_id,m.listing_id
         FROM public.external_keyword_terms_ready t LEFT JOIN public.external_keyword_term_members m ON false LIMIT 0`);
-      if(config.analyticsAdSourcesEnabled) await db.pool.query(`SELECT a.day,k.digest,c.hour,s.started_at
+      if(config.analyticsAdSourcesEnabled) await db.pool.query(`SELECT a.day,k.digest,c.hour,s.started_at,v.ad_code
         FROM analytics_ad_daily a LEFT JOIN analytics_ad_visit_keys k ON false
-        LEFT JOIN analytics_ad_landing_coverage c ON false LEFT JOIN analytics_ad_collection s ON false LIMIT 0`);
+        LEFT JOIN analytics_ad_landing_coverage c ON false LEFT JOIN analytics_ad_collection s ON false
+        LEFT JOIN analytics_ad_creative_daily v ON false LIMIT 0`);
       if(config.publicSeoEnabled) await db.pool.query('SELECT 1 FROM seo_external_selection LIMIT 0');
       if(config.externalCatalog) {
         const externalReady=await db.pool.query(`SELECT el.formal_primary,el.first_imported_at,j.received_seq,sb.hash,sb.compressed,ss.revision,state.revision,state.locale_counts,f.locale_mask,o.text_source_identities,fs.version,fs.detail_turn,fs.timing_started_at,obs.slot_at,ve.export_status,ev.source_revision,ev.overview,overview.row_count,overview.make_winner_labels,global_facets.row_count,keyword.ready,keyword_match.locale FROM external_catalog_state state

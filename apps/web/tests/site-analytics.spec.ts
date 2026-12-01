@@ -211,14 +211,22 @@ test('ad codes survive soft navigation and detail language changes and decorate 
 
   await page.locator('[data-vehicle-contacts] a[data-analytics-contact="whatsapp"]').last().click();
   await expect.poll(() => contacts.length).toBe(1);
-  await page.evaluate(() => history.pushState(null, '', '?ad=S10'));
+  await page.evaluate(() => history.pushState(null, '', '?ad=S09_VIDEO'));
   await page.locator('[data-vehicle-contacts] a[data-analytics-contact="telegram"]').last().click();
   await expect.poll(() => contacts.length).toBe(2);
   expect(contacts).toEqual([
     { vehicleId: id, channel: 'whatsapp', adCode: 'S09' },
-    { vehicleId: id, channel: 'telegram', adCode: 'S10' },
+    { vehicleId: id, channel: 'telegram', adCode: 'S9_video' },
   ]);
-  expect(events.filter(event => 'adCode' in event).map(event => event.type)).toEqual(['page_view', 'page_view']);
+
+  await page.locator('header .language-switch summary').click();
+  await page.locator('header .language-switch a[lang="ru"]').click();
+  await expect(page).toHaveURL(new RegExp(`/ru/cars/${id}/$`));
+  await expect.poll(() => events.find(event => event.type === 'page_view' && event.pageType === 'vehicle' && event.locale === 'ru'))
+    .toMatchObject({ vehicleId: id, adCode: 'S9_video' });
+  expect(events.flatMap(event => 'adCode' in event ? [[event.type, event.adCode]] : [])).toEqual([
+    ['page_view', 'S09'], ['page_view', 'S09'], ['page_view', 'S9_video'],
+  ]);
   expect(JSON.stringify([events, contacts])).not.toMatch(/utm_|fbclid|must-not-send/);
   expect(invalid).toEqual([]);
   expect(externalAnalytics).toEqual([]);
@@ -230,11 +238,11 @@ test('direct and malformed entrances are isolated from previous advertisement at
   const path = `/ru/cars/${externalFixtureId(1)}/`;
   await page.goto(`${path}?from=s09`);
   await expect.poll(() => events[0]).toMatchObject({ type: 'page_view', adCode: 'S09' });
-  await page.goto(`${path}?ad=S10&a%64&from=S09`);
-  await expect.poll(() => events.length).toBe(2);
-  expect(events[1]).not.toHaveProperty('adCode');
-  await page.goto(`${path}?ad=S10`);
-  await expect.poll(() => events[2]).toMatchObject({ adCode: 'S10' });
+  await page.goto(`${path}?ad=S9_video&from=S09`);
+  await expect.poll(() => events[1]).toMatchObject({ adCode: 'S9_video' });
+  await page.goto(`${path}?ad=S09_video&a%64&from=S09`);
+  await expect.poll(() => events.length).toBe(3);
+  expect(events[2]).not.toHaveProperty('adCode');
   await page.goto(path);
   await expect.poll(() => events.length).toBe(4);
   expect(events[3]).not.toHaveProperty('adCode');
@@ -250,7 +258,15 @@ test('root locale redirect forwards a canonical ad and only approved campaign ke
   expect(target.pathname).toBe('/ru/');
   expect(Object.fromEntries(target.searchParams)).toEqual({ utm_source: 'facebook', utm_medium: 'paid_social', ad: 'S09' });
 
-  const invalid = await request.get('/?ad=bad&from=S09&fbclid=private', { maxRedirects: 0 });
+  const video = await request.get('/?utm_source=facebook&utm_medium=paid_social&from=s09_VIDEO&fbclid=private', { maxRedirects: 0 });
+  expect(video.status()).toBe(307);
+  expect(video.headers()['cache-control']).toBe('private, no-store');
+  const videoTarget = new URL(video.headers().location, baseURL);
+  expect(videoTarget.origin).toBe(target.origin);
+  expect(videoTarget.pathname).toBe(target.pathname);
+  expect(Object.fromEntries(videoTarget.searchParams)).toEqual({ utm_source: 'facebook', utm_medium: 'paid_social', ad: 'S9_video' });
+
+  const invalid = await request.get('/?ad=bad&from=S9_video&fbclid=private', { maxRedirects: 0 });
   expect(invalid.status()).toBe(307);
   expect(new URL(invalid.headers().location, baseURL).search).toBe('');
 });

@@ -2,7 +2,6 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { notFoundDocument } from '@/shared/lib/not-found-document';
 import { siteConfig } from '@/shared/config/site';
 import { routing, type Locale } from '@/i18n/routing';
-import { explicitAdCode } from '@/shared/lib/ad-code';
 
 function errorDocument(locale: Locale, status: 200 | 404 | 429 | 503,
   problem?: Parameters<typeof notFoundDocument>[1], retryAfter?: string) {
@@ -21,7 +20,8 @@ function errorDocument(locale: Locale, status: 200 | 404 | 429 | 503,
 /** Invalid dynamic root locales otherwise fail before a locale layout can render its 404. */
 export async function proxy(request: NextRequest) {
   const path = request.nextUrl.pathname;
-  if (path === '/' && ['GET', 'HEAD'].includes(request.method)) {
+  if (path === '/' && request.nextUrl.search && ['GET', 'HEAD'].includes(request.method)) {
+    const { explicitAdCode } = await import('@/shared/lib/ad-code');
     const query = request.nextUrl.searchParams;
     const adCode = explicitAdCode(query);
     if (adCode) {

@@ -13,13 +13,23 @@ export const AnalyticsDeviceSchema = z.enum(['unknown','mobile','tablet','deskto
 export const AnalyticsEntrySchema = z.enum(['unknown',...AnalyticsPageTypeSchema.options]);
 export const AnalyticsCountrySchema = z.string().regex(/^[A-Z]{2}$/);
 export const AnalyticsVehicleIdSchema = z.union([z.uuid().regex(/^[a-f0-9-]+$/),ExternalListingIdSchema]);
-// Fixed vocabulary bounds each UTC+8 day's ad aggregation to at most 100 codes.
-export const AnalyticsAdCodeSchema = z.string().regex(/^S[0-9]{2}$/);
+const LegacyAdCodeSchema = z.string().regex(/^S[0-9]{2}$/);
+const videoAlias = /^[sS]([0-9]{1,2})_[vV][iI][dD][eE][oO]$/;
+export const AnalyticsAdCodeSchema = z.union([
+  LegacyAdCodeSchema,
+  z.string().regex(/^S(?:0|[1-9][0-9]?)_video$/),
+]);
 export function normalizeAnalyticsAdCode(value:string):string|undefined {
-  return /^[sS][0-9]{2}$/.test(value)?value.toUpperCase():undefined;
+  if(/^[sS][0-9]{2}$/.test(value))return value.toUpperCase();
+  const number=videoAlias.exec(value)?.[1];
+  return number===undefined?undefined:`S${Number(number)}_video`;
 }
+const AnalyticsAdCodeInputSchema = z.union([
+  LegacyAdCodeSchema,
+  z.string().regex(videoAlias).transform(value=>normalizeAnalyticsAdCode(value)!),
+]);
 export const AnalyticsContactChannelSchema = z.enum(['whatsapp','telegram']);
-export const AnalyticsContactCountRequestSchema = z.strictObject({vehicleId:AnalyticsVehicleIdSchema,channel:AnalyticsContactChannelSchema,adCode:AnalyticsAdCodeSchema.optional()});
+export const AnalyticsContactCountRequestSchema = z.strictObject({vehicleId:AnalyticsVehicleIdSchema,channel:AnalyticsContactChannelSchema,adCode:AnalyticsAdCodeInputSchema.optional()});
 export type AnalyticsContactCountRequest = z.infer<typeof AnalyticsContactCountRequestSchema>;
 const eventFields = {
   eventId:z.uuid(),pageType:AnalyticsPageTypeSchema,locale:LocaleSchema,
@@ -28,7 +38,7 @@ const eventFields = {
   device:AnalyticsDeviceSchema.optional(),source:AnalyticsSourceSchema.optional(),campaign:AnalyticsCampaignSchema.optional(),
 };
 export const AnalyticsEventSchema = z.discriminatedUnion('type',[
-  z.strictObject({...eventFields,type:z.literal('page_view'),vehicleId:AnalyticsVehicleIdSchema.optional(),adCode:AnalyticsAdCodeSchema.optional()}),
+  z.strictObject({...eventFields,type:z.literal('page_view'),vehicleId:AnalyticsVehicleIdSchema.optional(),adCode:AnalyticsAdCodeInputSchema.optional()}),
   z.strictObject({...eventFields,type:z.literal('vehicle_click'),vehicleId:AnalyticsVehicleIdSchema}),
   z.strictObject({...eventFields,type:z.literal('contact_click'),vehicleId:AnalyticsVehicleIdSchema.optional(),channel:AnalyticsChannelSchema.optional()}),
   z.strictObject({...eventFields,type:z.literal('filter_submit'),pageType:z.literal('catalog')}),
@@ -160,23 +170,37 @@ export const AnalyticsTrafficSchema = z.strictObject({
 export type AnalyticsTraffic = z.infer<typeof AnalyticsTrafficSchema>;
 export const AnalyticsTrafficResponseSchema = responseSchema(AnalyticsTrafficSchema);
 
-export const AnalyticsAdSourcesQuerySchema = z.strictObject({
+const adSourceDates = {
   startDate:z.iso.date(),endDate:z.iso.date(),
-}).superRefine(validateDateFilters);
+};
+export const AnalyticsAdSourcesQuerySchema = z.strictObject(adSourceDates).superRefine(validateDateFilters);
 export type AnalyticsAdSourcesQuery = z.infer<typeof AnalyticsAdSourcesQuerySchema>;
+export const AnalyticsAdSourcesCreativeQuerySchema = z.strictObject({
+  ...adSourceDates,view:z.literal('creative'),
+}).superRefine(validateDateFilters);
+export type AnalyticsAdSourcesCreativeQuery = z.infer<typeof AnalyticsAdSourcesCreativeQuerySchema>;
+export const AnalyticsAdSourcesReadQuerySchema = z.strictObject({
+  ...adSourceDates,view:z.literal('creative').optional(),
+}).superRefine(validateDateFilters);
+export type AnalyticsAdSourcesReadQuery = z.infer<typeof AnalyticsAdSourcesReadQuerySchema>;
+const adSourceItem = z.strictObject({
+  adCode:LegacyAdCodeSchema,
+  landingVisits:count.nullable(),detailViews:count.nullable(),
+  whatsappClicks:count.nullable(),telegramClicks:count.nullable(),
+});
 export const AnalyticsAdSourcesSchema = z.strictObject({
   timeZone:z.literal('Asia/Shanghai'),
-  startDate:z.iso.date(),endDate:z.iso.date(),
+  ...adSourceDates,
   collectionStartedAt:TimestampSchema.nullable(),
   coverage:z.enum(['not_collected','partial','complete']),
-  items:z.array(z.strictObject({
-    adCode:AnalyticsAdCodeSchema,
-    landingVisits:count.nullable(),detailViews:count.nullable(),
-    whatsappClicks:count.nullable(),telegramClicks:count.nullable(),
-  })).max(100),
+  items:z.array(adSourceItem).max(100),
 });
 export type AnalyticsAdSources = z.infer<typeof AnalyticsAdSourcesSchema>;
 export const AnalyticsAdSourcesResponseSchema = responseSchema(AnalyticsAdSourcesSchema);
+export const AnalyticsAdSourcesCreativeSchema = AnalyticsAdSourcesSchema.extend({
+  items:z.array(adSourceItem.extend({adCode:AnalyticsAdCodeSchema})).max(200),
+});
+export const AnalyticsAdSourcesCreativeResponseSchema = responseSchema(AnalyticsAdSourcesCreativeSchema);
 
 export const AnalyticsDocumentSnapshotSchema = z.strictObject({
   version:z.literal(1),hour:z.iso.datetime({offset:true}).refine(value=>Date.parse(value)%3_600_000===0),
@@ -192,7 +216,7 @@ export const analyticsAdSourceAckHeader = 'x-hd-analytics-ad-source';
 export const analyticsIpVisitBodyLimit = 512;
 export const AnalyticsIpVisitRequestSchema = z.discriminatedUnion('kind',[
   z.strictObject({version:z.literal(1),kind:z.literal('document'),address:z.string().min(2).max(45).regex(/^[0-9a-fA-F:.]+$/),
-    observedAt:z.iso.datetime({offset:true}),adCode:AnalyticsAdCodeSchema.optional()}),
+    observedAt:z.iso.datetime({offset:true}),adCode:AnalyticsAdCodeInputSchema.optional()}),
   z.strictObject({version:z.literal(1),kind:z.literal('coverage'),status:z.enum(['complete','partial']),adStatus:z.enum(['complete','partial']).optional(),
     hour:z.iso.datetime({offset:true}).refine(value=>Date.parse(value)%3_600_000===0)}),
 ]);
