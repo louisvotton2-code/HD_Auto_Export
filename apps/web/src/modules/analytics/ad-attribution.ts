@@ -1,3 +1,4 @@
+import { normalizeAnalyticsAdCode } from '@hd/contracts/analytics';
 import { explicitAdCode } from '@/shared/lib/ad-code';
 import { getTrackingConsent } from '@/shared/lib/tracking-consent';
 
@@ -15,7 +16,7 @@ function read(now: number): Attribution | null {
     const current = sessionStorage.getItem(key);
     value = current ? JSON.parse(current) as Attribution : null;
   } catch { /* Keep state inside this document if storage is unavailable. */ }
-  return value && typeof value.code === 'string' && /^S[0-9]{2}$/.test(value.code) &&
+  return value && typeof value.code === 'string' && normalizeAnalyticsAdCode(value.code) === value.code &&
     Number.isFinite(value.lastActivity) && now >= value.lastActivity && now - value.lastActivity < idleLimit
     ? value : null;
 }
