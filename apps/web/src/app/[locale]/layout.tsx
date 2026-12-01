@@ -80,7 +80,8 @@ export default async function LocaleLayout({
           } />
           <InteractionMotion />
           <PublicNavigationFreshness />
-          <SiteAnalytics locale={locale} sessionAnalyticsEnabled={sessionAnalyticsEnabled} pixelId={pixelId} />
+          <SiteAnalytics locale={locale} sessionAnalyticsEnabled={sessionAnalyticsEnabled} pixelId={pixelId}
+            adAttributionEnabled={process.env.ANALYTICS_ADS_REF_ENABLED === 'true'} />
           </EnquiryProvider>
         </NextIntlClientProvider>
       </body>

@@ -10,6 +10,8 @@ import unittest
 RUNTIME = Path(__file__).resolve().parent
 RELEASE = 'a' * 40
 ANALYTICS = 'ANALYTICS_V2_ENABLED'
+AD_SOURCES = 'ANALYTICS_AD_SOURCES_ENABLED'
+ADS_REF = 'ANALYTICS_ADS_REF_ENABLED'
 SEO = 'PUBLIC_SEO_ENABLED'
 SLOTS = importlib.util.spec_from_file_location('release_slots', RUNTIME / 'production/release-slots.py')
 slots = importlib.util.module_from_spec(SLOTS)
@@ -95,8 +97,9 @@ class ReleaseFeatureFlags(unittest.TestCase):
         services = config['services']
         targets = {mount['target'] for mount in services['proxy']['volumes'] if mount['read_only']}
         self.assertTrue({'/etc/nginx/hd-analytics-geo', '/run/hd-visits'} <= targets)
+        self.assertEqual(services['web']['environment'][ADS_REF], 'false')
         for name in ('web', 'full-worker'):
-            self.assertFalse(any(key.startswith('ANALYTICS_') and key != ANALYTICS
+            self.assertFalse(any(key.startswith('ANALYTICS_') and key not in (ANALYTICS, ADS_REF)
                                  for key in services[name]['environment']))
         for color, ip in (('blue', 11), ('green', 21)):
             slot = slots.slot_config(config, slot=color, release=RELEASE, api_ip=f'172.30.80.{ip}',
@@ -111,8 +114,32 @@ class ReleaseFeatureFlags(unittest.TestCase):
             self.assertTrue({'analytics_gateway_key', 'analytics_visit_gateway_key',
                              'analytics_visit_hash_key'} <= secret_names)
 
+    def test_ad_attribution_is_opt_in_and_reaches_each_release_slot(self):
+        for flags, ads_sources, ads_ref in (
+            ({}, 'false', 'false'),
+            ({AD_SOURCES: 'true'}, 'true', 'false'),
+            ({ADS_REF: 'true'}, 'false', 'true'),
+            ({AD_SOURCES: 'true', ADS_REF: 'true'}, 'true', 'true'),
+        ):
+            with self.subTest(flags=flags):
+                config = render_production(flags)
+                services = config['services']
+                self.assertEqual(services['web']['build']['args'][ADS_REF], ads_ref)
+                self.assertFalse({AD_SOURCES, ADS_REF} & services['full-worker']['environment'].keys())
+                for color, ip in (('blue', 11), ('green', 21)):
+                    slot = slots.slot_config(config, slot=color, release=RELEASE, api_ip=f'172.30.80.{ip}',
+                                             web_ip=f'172.30.80.{ip + 1}', mode_root=f'/srv/test/slots/{color}')
+                    api = slot['services'][f'api-{color}']['environment']
+                    web = slot['services'][f'web-{color}']['environment']
+                    self.assertEqual(api[AD_SOURCES], ads_sources)
+                    self.assertEqual(web[ADS_REF], ads_ref)
+                    self.assertNotIn(ADS_REF, api)
+                    self.assertNotIn(AD_SOURCES, web)
+
     def test_website_build_receives_analytics_before_next_build(self):
         build = (RUNTIME / 'Dockerfile').read_text().split('FROM build AS web-build\n', 1)[1]
         prefix = build.split('RUN pnpm --filter @hd/web build', 1)[0]
         self.assertIn('ARG ANALYTICS_V2_ENABLED=false\n', prefix)
         self.assertIn('ENV ANALYTICS_V2_ENABLED=$ANALYTICS_V2_ENABLED\n', prefix)
+        self.assertIn(f'ARG {ADS_REF}=false\n', prefix)
+        self.assertIn(f'ENV {ADS_REF}=${ADS_REF}\n', prefix)

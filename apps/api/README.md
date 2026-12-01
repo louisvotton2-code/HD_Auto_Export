@@ -383,3 +383,12 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 | 分批清理停用词条 | `SELECT public.cleanup_external_keyword_term_postings(词条编号,128)` |
 
 按独立短事务执行每步。沿用供应商写锁和资源护栏，维护作业设置 200 毫秒锁、1.2 秒语句及 3 秒事务预算。遇写入竞争或资源不足，保留游标并进入下个合规窗口。推进返回 `ready` 前走现有精确查询。启用应用配置前验证新表读取权限、现役 worker 写入触发器、生产备份范围和旧应用回退。停用词条立即切回原读法，数据按批清理。出现有误的公开缓存时使用既有紧急缓存屏障和代际失效流程。
+
+### 广告来源统计
+
+`ANALYTICS_AD_SOURCES_ENABLED` 默认关闭。空库沿用普通迁移，现有 0062 数据库可执行 `pnpm --filter @hd/api db:migrate --apply-ad-sources`，兼容已延期或已完成的 0050。0063 创建空表，无历史回填。启用后复用现有可信 IP 到站入口、密钥和同源上报。停用时旧统计继续服务，广告摘要按原有周期清理。
+
+- 可信网关向 `POST /internal/analytics/ip-visits` 的成功 HTML 文档事件传可选 `adCode`，小时封存传可选 `adStatus`。广告码为 `S00` 至 `S99`。收到 `204` 和 `X-HD-Analytics-Ad-Source: accepted` 才确认广告已处理。缺少回执、开启或中断涉及的小时应标为 `partial`。同一 IP、同一广告滚动 60 分钟仅计一次，重复请求不续期。不同广告单独计数。
+- `POST /api/v1/analytics/events` 的车辆详情浏览和 `POST /api/v1/analytics/contact-count` 的实际联系可携带同一可选 `adCode`，沿用原有资格、去重和权限。不接受完整地址或外部广告追踪标识。
+- 管理员 `GET /api/v1/admin/analytics/ad-sources?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD` 返回北京时间日期范围内的广告计数。两端日期包含在内，最多 90 天。只有所选范围的网关到站覆盖完整时，缺项才可显示为到站 0。详情和联系的缺项为 `null`，表示未观察到计数。
+- 广告汇总保留最近 90 个北京时间日期。去重只保留密钥摘要和必要时间，摘要经过两分钟允许迟到窗口后清理，逻辑备份只保留汇总和表结构。

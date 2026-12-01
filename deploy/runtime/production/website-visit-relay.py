@@ -31,25 +31,29 @@ SEAL_DELAY_MS = 125_000
 AUDIT_WAIT_MS = 600_000
 REORDER_MS = 250
 PRIVATE_ENDPOINT = '/internal/analytics/ip-visits'
+AD_ACCEPTED_HEADER = 'X-HD-Analytics-Ad-Source'
 RFC3164 = re.compile(rb'<190>[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} hd_visit: '
-                     rb'v1 (visit|coverage) ([0-9]{10})\.([0-9]{3})(?: ([0-9A-Fa-f:.]{2,45}))?')
+                     rb'v1 (visit|coverage) ([0-9]{10})\.([0-9]{3})(?: ([0-9A-Fa-f:.]{2,45}))?(?: (ads))?'
+                     rb'(?: (S[0-9]{2}))?')
 
 
 def decode(payload, now_ms):
     match = RFC3164.fullmatch(payload) if len(payload) <= DATAGRAM_LIMIT else None
     if match is None:
         raise ValueError('Unexpected gateway envelope')
-    kind, seconds, milliseconds, raw = match.groups()
+    kind, seconds, milliseconds, raw, ads, ad_code = match.groups()
     timestamp = int(seconds)*1000 + int(milliseconds)
     if not now_ms-MAX_AGE_MS <= timestamp <= now_ms+2_000:
         raise ValueError('Gateway clock outside delivery window')
-    if kind == b'coverage' and raw is None:
-        return {'kind': 'coverage', 'atMs': timestamp}
-    if kind != b'visit' or raw is None:
+    capability = {'adEnabled': True} if ads else {}
+    if kind == b'coverage' and raw is None and ad_code is None:
+        return {'kind': 'coverage', 'atMs': timestamp, **capability}
+    if kind != b'visit' or raw is None or (ad_code is not None and not ads):
         raise ValueError('Unexpected gateway event shape')
     address = ip_address(raw.decode('ascii'))
     address = getattr(address, 'ipv4_mapped', None) or address
-    return {'kind': 'visit', 'atMs': timestamp, 'address': address.compressed}
+    return {'kind': 'visit', 'atMs': timestamp, 'address': address.compressed, **capability,
+            **({'adCode': ad_code.decode('ascii')} if ad_code else {})}
 
 
 def private_file(path, limit):
@@ -81,15 +85,16 @@ class DeliveryFailure(OSError):
 
 
 class PrivateApi:
-    def __init__(self, host, key):
+    def __init__(self, host, key, port=3320):
         self.host = str(host)
+        self.port = port
         self.headers = {'Content-Type': 'application/json', 'X-HD-Analytics-Visit-Key': key,
                         'Connection': 'close'}
 
     def __call__(self, payload):
         # The relay is rate limited and the API is on the same host. A fresh
         # connection avoids losing the first document after an idle period.
-        connection = HTTPConnection(self.host, 3320, timeout=0.75)
+        connection = HTTPConnection(self.host, self.port, timeout=0.75)
         try:
             for attempt in range(2):
                 try:
@@ -103,7 +108,10 @@ class PrivateApi:
             body = json.dumps(payload, separators=(',', ':'))
             try:
                 connection.request('POST', PRIVATE_ENDPOINT, body, self.headers)
-                status = connection.getresponse().status
+                response = connection.getresponse()
+                status = response.status
+                ad_accepted = ('adCode' in payload or 'adStatus' in payload) and (
+                    response.getheader(AD_ACCEPTED_HEADER) == 'accepted')
             except (OSError, HTTPException):
                 # Request bytes may already have reached the API.
                 raise DeliveryFailure('outcomeUncertain') from None
@@ -111,7 +119,7 @@ class PrivateApi:
             connection.close()
 
         if status == 204:
-            return attempt != 0
+            return attempt != 0, ad_accepted
         if status == 429:
             raise DeliveryFailure('httpRateLimited')
         if 400 <= status < 500:
@@ -146,26 +154,50 @@ class Coverage:
         self.lock = Lock()
         self.beats = deque(maxlen=768)
         self.hours = {}
+        self.ad_hours = set()
+        self.ad_gaps = set()
         self.delivered = Counter()
         self.sealed_through = -1
 
-    def observe(self, timestamp, *, heartbeat=False, lost=False):
+    def observe(self, timestamp, *, heartbeat=False, lost=False, ad_enabled=None):
         hour = timestamp-timestamp%HOUR_MS
         with self.lock:
             if heartbeat:
-                self.beats.append(timestamp)
+                self.beats.append((timestamp, ad_enabled))
             if hour > self.sealed_through:
                 self.hours[hour] = self.hours.get(hour, False) or lost
+                if ad_enabled:
+                    self.ad_hours.add(hour)
+                elif ad_enabled is False:
+                    self.ad_gaps.add(hour)
 
     def forwarded(self, timestamp):
         with self.lock:
             self.delivered[timestamp-timestamp%HOUR_MS] += 1
+
+    def heartbeat_chain(self, hour):
+        end = hour+HOUR_MS
+        before = max((beat for beat, _ in self.beats if beat <= hour), default=None)
+        after = min((beat for beat, _ in self.beats if beat >= end), default=None)
+        if before is None or after is None:
+            return []
+        return sorted((row for row in self.beats if before <= row[0] <= after), key=lambda row: row[0])
+
+    def ad_status(self, hour, visit_status):
+        with self.lock:
+            if hour not in self.ad_hours:
+                return None
+            chain = self.heartbeat_chain(hour)
+            complete = visit_status == 'complete' and hour not in self.ad_gaps and chain and all(ads for _, ads in chain)
+            return 'complete' if complete else 'partial'
 
     def ready(self, now, audit=lambda _: None):
         with self.lock:
             for hour in tuple(self.hours):
                 if hour+3*HOUR_MS < now:
                     del self.hours[hour]
+                    self.ad_hours.discard(hour)
+                    self.ad_gaps.discard(hour)
                     self.delivered.pop(hour, None)
             if not self.hours:
                 return None
@@ -173,10 +205,8 @@ class Coverage:
             end = first+HOUR_MS
             if end+SEAL_DELAY_MS > now:
                 return None
-            before = max((beat for beat in self.beats if beat <= first), default=0)
-            after = min((beat for beat in self.beats if beat >= end), default=0)
-            chain = sorted(beat for beat in self.beats if before <= beat <= after)
-            covered = (before > 0 and after >= end and not self.hours[first]
+            chain = [beat for beat, _ in self.heartbeat_chain(first)]
+            covered = (bool(chain) and not self.hours[first]
                         and all(b-a <= 45_000 for a,b in zip(chain, chain[1:])))
             if not covered:
                 return first, 'partial'
@@ -188,6 +218,8 @@ class Coverage:
     def sealed(self, hour):
         with self.lock:
             self.hours.pop(hour, None)
+            self.ad_hours.discard(hour)
+            self.ad_gaps.discard(hour)
             self.delivered.pop(hour, None)
             self.sealed_through = hour
 
@@ -233,9 +265,9 @@ def accept(sock, inbox, health, coverage, stop):
             continue
         timestamp = event['atMs']
         if event['kind'] == 'coverage':
-            coverage.observe(timestamp, heartbeat=True)
+            coverage.observe(timestamp, heartbeat=True, ad_enabled=event.get('adEnabled', False))
         else:
-            coverage.observe(timestamp)
+            coverage.observe(timestamp, ad_enabled=event.get('adEnabled', False))
             try:
                 inbox.put_nowait(event)
                 health.record('received')
@@ -246,15 +278,16 @@ def accept(sock, inbox, health, coverage, stop):
 
 def send_with_health(send, payload, health):
     try:
-        recovered = send(payload)
+        recovered, ad_accepted = send(payload)
     except DeliveryFailure as failure:
         health.record(failure.category)
         raise
     if recovered:
         health.record('connectRecovered')
+    return ad_accepted
 
 
-def deliver(inbox, send, health, coverage, stop, audit_directory=None):
+def deliver(inbox, send, health, coverage, stop, audit_directory=None, ad_sources=False):
     next_send = next_seal = 0
     latest_delivery = -1
     pending, order = [], count()
@@ -263,15 +296,27 @@ def deliver(inbox, send, health, coverage, stop, audit_directory=None):
         ready = coverage.ready(now, lambda hour: audited_count(audit_directory, hour)) if monotonic() >= next_seal else None
         if ready is not None:
             hour, status = ready
+            payload = {'version': 1, 'kind': 'coverage', 'hour': utc_iso(hour), 'status': status}
+            if ad_sources and (ad_status := coverage.ad_status(hour, status)) is not None:
+                payload['adStatus'] = ad_status
             try:
-                send_with_health(send, {'version': 1, 'kind': 'coverage', 'hour': utc_iso(hour),
-                                        'status': status}, health)
+                ad_accepted = send_with_health(send, payload, health)
             except (OSError, HTTPException, ValueError):
+                if 'adStatus' in payload:
+                    coverage.observe(hour, ad_enabled=False)
                 health.record('coverageFailed')
                 next_seal = monotonic()+15
             else:
-                coverage.sealed(hour)
-                health.record('coverageComplete' if status == 'complete' else 'coveragePartial')
+                if 'adStatus' in payload and not ad_accepted:
+                    coverage.observe(hour, ad_enabled=False)
+                    health.record('adCoverageUnconfirmed')
+                if payload.get('adStatus') == 'complete' and not ad_accepted:
+                    # The site receipt succeeded. Give its idempotent coverage
+                    # endpoint one opportunity to record degraded ad coverage.
+                    next_seal = monotonic()+15
+                else:
+                    coverage.sealed(hour)
+                    health.record('coverageComplete' if status == 'complete' else 'coveragePartial')
         delay = 0.2 if not pending else max((pending[0][0]+REORDER_MS-now)/1000, next_send-monotonic())
         while len(pending) < QUEUE_LIMIT:
             try:
@@ -297,8 +342,13 @@ def deliver(inbox, send, health, coverage, stop, audit_directory=None):
         latest_delivery = timestamp
         next_send = monotonic()+DELIVERY_INTERVAL
         try:
-            send_with_health(send, {'version': 1, 'kind': 'document', 'address': event['address'],
-                                    'observedAt': utc_iso(timestamp)}, health)
+            payload = {'version': 1, 'kind': 'document', 'address': event['address'], 'observedAt': utc_iso(timestamp)}
+            if ad_sources and 'adCode' in event:
+                payload['adCode'] = event['adCode']
+            ad_accepted = send_with_health(send, payload, health)
+            if 'adCode' in payload and not ad_accepted:
+                coverage.observe(timestamp, ad_enabled=False)
+                health.record('adDocumentUnconfirmed')
             coverage.forwarded(timestamp)
             health.record('forwarded')
         except (OSError, HTTPException, ValueError):
@@ -322,14 +372,14 @@ def clear_stale_socket(path):
             raise ValueError('Gateway socket already has a receiver')
 
 
-def run_listener(path, send, preview_probe=False, audit_directory=None):
+def run_listener(path, send, preview_probe=False, audit_directory=None, ad_sources=False):
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     lock_fd = os.open(path.with_suffix('.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, 'wb') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         clear_stale_socket(path)
-        receive(path, send, preview_probe, audit_directory)
+        receive(path, send, preview_probe, audit_directory, ad_sources)
 
 
 def probe_preview(stop):
@@ -346,7 +396,7 @@ def probe_preview(stop):
         stop.wait(15)
 
 
-def receive(path, send, preview_probe, audit_directory):
+def receive(path, send, preview_probe, audit_directory, ad_sources=False):
     stop = Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
@@ -356,7 +406,7 @@ def receive(path, send, preview_probe, audit_directory):
         receiver.settimeout(0.5)
         receiver.bind(str(path))
         identity = path.stat().st_ino
-        writer = Thread(target=deliver, args=(inbox, send, health, coverage, stop, audit_directory), daemon=True)
+        writer = Thread(target=deliver, args=(inbox, send, health, coverage, stop, audit_directory, ad_sources), daemon=True)
         writer.start()
         if preview_probe:
             Thread(target=probe_preview, args=(stop,), daemon=True).start()
@@ -381,13 +431,18 @@ def main():
             print('{"kind":"website_visit_relay_disabled"}')
             return
         if (config['enabled'] is not True or
-                set(config)-{'enabled', 'socket', 'apiAddress', 'keyFile', 'previewProbe', 'documentAuditDirectory'}):
+                set(config)-{'enabled', 'socket', 'apiAddress', 'keyFile', 'previewProbe', 'documentAuditDirectory',
+                             'adSourcesEnabled', 'localApiPort'}):
             raise ValueError('Unexpected relay settings')
         path = private_socket_path(config['socket'])
         host = ip_address(config['apiAddress'])
         preview_probe = config.get('previewProbe', False)
+        ad_sources = config.get('adSourcesEnabled', False)
+        port = config.get('localApiPort', 3320)
         if (not (host.is_private or host.is_loopback) or host.is_unspecified or host.is_multicast
-                or host.is_link_local or type(preview_probe) is not bool or (preview_probe and not host.is_loopback)):
+                or host.is_link_local or type(preview_probe) is not bool or (preview_probe and not host.is_loopback)
+                or type(ad_sources) is not bool or type(port) is not int or not 1 <= port <= 65535
+                or ('localApiPort' in config and not host.is_loopback)):
             raise ValueError('Expected a private API address')
         key_file = Path(config['keyFile'])
         if not key_file.is_absolute():
@@ -403,7 +458,7 @@ def main():
             audit_info = audit_directory.stat()
             if not stat.S_ISDIR(audit_info.st_mode) or audit_info.st_mode & 0o027:
                 raise ValueError('Expected a protected audit directory')
-        run_listener(path, PrivateApi(host, key), preview_probe, audit_directory)
+        run_listener(path, PrivateApi(host, key, port), preview_probe, audit_directory, ad_sources)
     except (OSError, ValueError, TypeError, KeyError):
         parser.exit(1, 'Website visit relay could not start or stopped unexpectedly.\n')
 

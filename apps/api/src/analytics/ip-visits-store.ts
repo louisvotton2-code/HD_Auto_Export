@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { Database } from '../db/index.js';
+import { recordAdVisit, recordAdCoverage } from './ad-sources-store.js';
 
 type VisitOutcome = 'counted' | 'duplicate' | 'expired';
 type CoverageStatus = 'complete' | 'partial';
@@ -35,7 +36,8 @@ const visitSql = `
 const expiredWrite = Symbol('IP visit expired while waiting on database locks');
 
 /** Only the derived HMAC reaches PostgreSQL. A counted visit and its hour are committed together. */
-export async function recordIpVisit(db: Database, digest: Buffer, observedAt: string, testClock?: Date): Promise<VisitOutcome> {
+export async function recordIpVisit(db: Database, digest: Buffer, observedAt: string, testClock?: Date,
+  ad?: {digest:Buffer;adCode:string}): Promise<VisitOutcome> {
   if (digest.length !== 32) throw new Error('Expected a 32-byte visit digest');
   try {
     return await db.transaction(async tx => {
@@ -44,6 +46,10 @@ export async function recordIpVisit(db: Database, digest: Buffer, observedAt: st
       const outcome = result.rows[0]!.outcome;
       // A near-expiry replay can race a concurrent prune. Recheck after obtaining the aggregate row, then roll back both writes.
       if (outcome === 'expired_write') throw expiredWrite;
+      if(ad&&outcome!=='expired') {
+        const attributed=await recordAdVisit(tx,ad.digest,ad.adCode,observedAt,testClock);
+        if(attributed==='expired'||attributed==='expired_write')throw expiredWrite;
+      }
       return outcome;
     });
   } catch (error) {
@@ -68,11 +74,15 @@ const coverageSql = `
  SELECT EXISTS(SELECT 1 FROM eligible) AS accepted`;
 
 /** A replay is idempotent. When producers disagree, a partial hour stays partial. */
-export async function recordIpVisitCoverage(db: Database, hour: string, status: CoverageStatus, testClock?: Date): Promise<CoverageOutcome> {
+export async function recordIpVisitCoverage(db: Database, hour: string, status: CoverageStatus, testClock?: Date,
+  adStatus?:CoverageStatus): Promise<CoverageOutcome> {
   return db.transaction(async tx => {
     await tx.query("SET LOCAL statement_timeout='450ms'; SET LOCAL lock_timeout='150ms'");
     const result = await tx.query<{ accepted: boolean }>(coverageSql, [hour, status, testClock ?? null]);
-    return result.rows[0]!.accepted ? 'accepted' : 'expired';
+    if(!result.rows[0]!.accepted)return 'expired';
+    if(adStatus&&await recordAdCoverage(tx,hour,adStatus,testClock)!=='accepted')
+      throw new Error('Ad coverage expired while sealing the website hour');
+    return 'accepted';
   });
 }
 

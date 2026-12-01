@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { notFoundDocument } from '@/shared/lib/not-found-document';
 import { siteConfig } from '@/shared/config/site';
-import type { Locale } from '@/i18n/routing';
+import { routing, type Locale } from '@/i18n/routing';
+import { explicitAdCode } from '@/shared/lib/ad-code';
 
 function errorDocument(locale: Locale, status: 200 | 404 | 429 | 503,
   problem?: Parameters<typeof notFoundDocument>[1], retryAfter?: string) {
@@ -20,6 +21,23 @@ function errorDocument(locale: Locale, status: 200 | 404 | 429 | 503,
 /** Invalid dynamic root locales otherwise fail before a locale layout can render its 404. */
 export async function proxy(request: NextRequest) {
   const path = request.nextUrl.pathname;
+  if (path === '/' && ['GET', 'HEAD'].includes(request.method)) {
+    const query = request.nextUrl.searchParams;
+    const adCode = explicitAdCode(query);
+    if (adCode) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/${routing.defaultLocale}/`;
+      target.search = '';
+      for (const [key, value] of [['utm_source', 'facebook'], ['utm_medium', 'paid_social']]) {
+        const values = query.getAll(key);
+        if (values.length === 1 && values[0] === value) target.searchParams.set(key, value);
+      }
+      target.searchParams.set('ad', adCode);
+      const response = NextResponse.redirect(target);
+      response.headers.set('Cache-Control', 'private, no-store');
+      return response;
+    }
+  }
   // OPS uses these three documents only after a genuine vehicle HTML 404.
   // The gateway preserves the original 404; this body source itself returns 200.
   const fallbackLocale = /^\/404\/(zh|en|ru)\/$/.exec(path)?.[1] as Locale | undefined;

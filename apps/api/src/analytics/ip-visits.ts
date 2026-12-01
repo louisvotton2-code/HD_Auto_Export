@@ -3,13 +3,14 @@ import {BlockList,isIP} from 'node:net';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {
-  AnalyticsIpVisitRequestSchema,analyticsIpVisitBodyLimit,analyticsIpVisitKeyHeader,analyticsIpVisitPath,
+  AnalyticsIpVisitRequestSchema,analyticsAdSourceAckHeader,analyticsIpVisitBodyLimit,analyticsIpVisitKeyHeader,analyticsIpVisitPath,
   type AnalyticsIpVisitQuality,type AnalyticsIpVisitRequest,
 } from '@hd/contracts/analytics';
 import type {Config} from '../config.js';
 import {createDatabase} from '../db/index.js';
 import {ApiError,notFound} from '../errors.js';
 import {pruneIpVisits,recordIpVisit,recordIpVisitCoverage} from './ip-visits-store.js';
+import {pruneAdSources} from './ad-sources-store.js';
 
 export function normalizeVisitAddress(value:string):string|undefined {
   const family=isIP(value);
@@ -57,6 +58,10 @@ export function registerIpVisitRoutes(app:FastifyInstance,config:Config,
     void optionalMaintenance(()=>db.transaction(async tx=>{
       await tx.query("SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='100ms'");
       if(await pruneIpVisits(tx))app.log.warn('IP visit retention has an expired backlog.');
+      // Purge ad digests even when collection has been disabled after migration.
+      const {rows:[schema]}=await tx.query<{present:boolean}>(
+        "SELECT to_regclass('public.analytics_ad_visit_keys') IS NOT NULL AS present");
+      if(schema?.present&&await pruneAdSources(tx))app.log.warn('Ad attribution retention has an expired backlog.');
     })).catch((error: unknown)=>{
       const beforeMigration=!service&&typeof error==='object'&&error!==null&&'code' in error&&error.code==='42P01';
       if(!beforeMigration)app.log.warn('IP visit retention cleanup could not run.');
@@ -95,13 +100,19 @@ export function registerIpVisitRoutes(app:FastifyInstance,config:Config,
           const address=normalizeVisitAddress(input.address);
           if(!address)throw new ApiError(400,'INVALID_REQUEST','Invalid gateway visit address.');
           const digest=createHmac('sha256',hashKey).update('hd-ip-visit-v1\0').update(address).digest();
-          const result=await recordIpVisit(db,digest,input.observedAt).catch(()=>{throw unavailable();});
+          const adCode=config.analyticsAdSourcesEnabled?input.adCode:undefined;
+          const ad=adCode===undefined?undefined:{adCode,
+            digest:createHmac('sha256',hashKey).update('hd-ad-visit-v1\0').update(adCode).update('\0').update(address).digest()};
+          const result=await recordIpVisit(db,digest,input.observedAt,undefined,ad).catch(()=>{throw unavailable();});
           if(result==='expired')throw new ApiError(400,'INVALID_REQUEST','Gateway visit is outside its delivery window.');
           if(result==='counted')stats.accepted++;
           else stats.duplicates++;
+          if(ad)reply.header(analyticsAdSourceAckHeader,'accepted');
         }else{
-          const result=await recordIpVisitCoverage(db,input.hour,input.status).catch(()=>{throw unavailable();});
+          const adStatus=config.analyticsAdSourcesEnabled?input.adStatus:undefined;
+          const result=await recordIpVisitCoverage(db,input.hour,input.status,undefined,adStatus).catch(()=>{throw unavailable();});
           if(result==='expired')throw new ApiError(400,'INVALID_REQUEST','Gateway hour is outside its seal window.');
+          if(adStatus)reply.header(analyticsAdSourceAckHeader,'accepted');
         }
         return reply.code(204).send();
       }finally{active--;}

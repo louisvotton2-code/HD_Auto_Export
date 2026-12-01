@@ -13,8 +13,13 @@ export const AnalyticsDeviceSchema = z.enum(['unknown','mobile','tablet','deskto
 export const AnalyticsEntrySchema = z.enum(['unknown',...AnalyticsPageTypeSchema.options]);
 export const AnalyticsCountrySchema = z.string().regex(/^[A-Z]{2}$/);
 export const AnalyticsVehicleIdSchema = z.union([z.uuid().regex(/^[a-f0-9-]+$/),ExternalListingIdSchema]);
+// Fixed vocabulary bounds each UTC+8 day's ad aggregation to at most 100 codes.
+export const AnalyticsAdCodeSchema = z.string().regex(/^S[0-9]{2}$/);
+export function normalizeAnalyticsAdCode(value:string):string|undefined {
+  return /^[sS][0-9]{2}$/.test(value)?value.toUpperCase():undefined;
+}
 export const AnalyticsContactChannelSchema = z.enum(['whatsapp','telegram']);
-export const AnalyticsContactCountRequestSchema = z.strictObject({vehicleId:AnalyticsVehicleIdSchema,channel:AnalyticsContactChannelSchema});
+export const AnalyticsContactCountRequestSchema = z.strictObject({vehicleId:AnalyticsVehicleIdSchema,channel:AnalyticsContactChannelSchema,adCode:AnalyticsAdCodeSchema.optional()});
 export type AnalyticsContactCountRequest = z.infer<typeof AnalyticsContactCountRequestSchema>;
 const eventFields = {
   eventId:z.uuid(),pageType:AnalyticsPageTypeSchema,locale:LocaleSchema,
@@ -23,7 +28,7 @@ const eventFields = {
   device:AnalyticsDeviceSchema.optional(),source:AnalyticsSourceSchema.optional(),campaign:AnalyticsCampaignSchema.optional(),
 };
 export const AnalyticsEventSchema = z.discriminatedUnion('type',[
-  z.strictObject({...eventFields,type:z.literal('page_view'),vehicleId:AnalyticsVehicleIdSchema.optional()}),
+  z.strictObject({...eventFields,type:z.literal('page_view'),vehicleId:AnalyticsVehicleIdSchema.optional(),adCode:AnalyticsAdCodeSchema.optional()}),
   z.strictObject({...eventFields,type:z.literal('vehicle_click'),vehicleId:AnalyticsVehicleIdSchema}),
   z.strictObject({...eventFields,type:z.literal('contact_click'),vehicleId:AnalyticsVehicleIdSchema.optional(),channel:AnalyticsChannelSchema.optional()}),
   z.strictObject({...eventFields,type:z.literal('filter_submit'),pageType:z.literal('catalog')}),
@@ -32,6 +37,9 @@ export const AnalyticsEventSchema = z.discriminatedUnion('type',[
 ]).superRefine((event,ctx)=>{
   if (event.type==='page_view' && (event.pageType==='vehicle') !== (event.vehicleId!==undefined)) {
     ctx.addIssue({code:'custom',path:['vehicleId'],message:'A vehicle ID is allowed and required only for vehicle detail page views.'});
+  }
+  if(event.type==='page_view'&&event.adCode!==undefined&&event.pageType!=='vehicle') {
+    ctx.addIssue({code:'custom',path:['adCode'],message:'Ad attribution is only supported for vehicle detail page views.'});
   }
   if ((event.sessionId===undefined)!==(event.sequence===undefined))
     ctx.addIssue({code:'custom',path:['sequence'],message:'Session ID and sequence must be supplied together.'});
@@ -152,6 +160,24 @@ export const AnalyticsTrafficSchema = z.strictObject({
 export type AnalyticsTraffic = z.infer<typeof AnalyticsTrafficSchema>;
 export const AnalyticsTrafficResponseSchema = responseSchema(AnalyticsTrafficSchema);
 
+export const AnalyticsAdSourcesQuerySchema = z.strictObject({
+  startDate:z.iso.date(),endDate:z.iso.date(),
+}).superRefine(validateDateFilters);
+export type AnalyticsAdSourcesQuery = z.infer<typeof AnalyticsAdSourcesQuerySchema>;
+export const AnalyticsAdSourcesSchema = z.strictObject({
+  timeZone:z.literal('Asia/Shanghai'),
+  startDate:z.iso.date(),endDate:z.iso.date(),
+  collectionStartedAt:TimestampSchema.nullable(),
+  coverage:z.enum(['not_collected','partial','complete']),
+  items:z.array(z.strictObject({
+    adCode:AnalyticsAdCodeSchema,
+    landingVisits:count.nullable(),detailViews:count.nullable(),
+    whatsappClicks:count.nullable(),telegramClicks:count.nullable(),
+  })).max(100),
+});
+export type AnalyticsAdSources = z.infer<typeof AnalyticsAdSourcesSchema>;
+export const AnalyticsAdSourcesResponseSchema = responseSchema(AnalyticsAdSourcesSchema);
+
 export const AnalyticsDocumentSnapshotSchema = z.strictObject({
   version:z.literal(1),hour:z.iso.datetime({offset:true}).refine(value=>Date.parse(value)%3_600_000===0),
   status:z.enum(['complete','partial']),rows:z.array(z.strictObject({locale:LocaleSchema,pageType:AnalyticsPageTypeSchema,
@@ -162,11 +188,12 @@ export type AnalyticsDocumentSnapshot = z.infer<typeof AnalyticsDocumentSnapshot
 /** Private gateway transport. This schema is never mounted under a public URL. */
 export const analyticsIpVisitPath = '/internal/analytics/ip-visits';
 export const analyticsIpVisitKeyHeader = 'x-hd-analytics-visit-key';
+export const analyticsAdSourceAckHeader = 'x-hd-analytics-ad-source';
 export const analyticsIpVisitBodyLimit = 512;
 export const AnalyticsIpVisitRequestSchema = z.discriminatedUnion('kind',[
   z.strictObject({version:z.literal(1),kind:z.literal('document'),address:z.string().min(2).max(45).regex(/^[0-9a-fA-F:.]+$/),
-    observedAt:z.iso.datetime({offset:true})}),
-  z.strictObject({version:z.literal(1),kind:z.literal('coverage'),status:z.enum(['complete','partial']),
+    observedAt:z.iso.datetime({offset:true}),adCode:AnalyticsAdCodeSchema.optional()}),
+  z.strictObject({version:z.literal(1),kind:z.literal('coverage'),status:z.enum(['complete','partial']),adStatus:z.enum(['complete','partial']).optional(),
     hour:z.iso.datetime({offset:true}).refine(value=>Date.parse(value)%3_600_000===0)}),
 ]);
 export type AnalyticsIpVisitRequest = z.infer<typeof AnalyticsIpVisitRequestSchema>;

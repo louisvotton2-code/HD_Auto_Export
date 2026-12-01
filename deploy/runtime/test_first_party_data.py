@@ -21,16 +21,26 @@ restore_spec.loader.exec_module(restore)
 class FirstPartyAnalytics(unittest.TestCase):
     def test_short_lived_identifiers_are_excluded_but_anonymous_statistics_remain(self):
         for table in ('analytics_event_receipts', 'analytics_ip_keys', 'analytics_ip_visit_keys',
-                      'analytics_session_events', 'analytics_session_keys'):
+                      'analytics_session_events', 'analytics_session_keys', 'analytics_ad_visit_keys'):
             with self.subTest(table=table):
                 self.assertIn(f'--exclude-table-data=public.{table}', data.dump_options())
                 self.assertIn(f"'{table}'", data.measurement_sql())
         for table in ('analytics_activity_hourly', 'analytics_contact_hourly', 'analytics_document_snapshots',
                       'analytics_document_hourly', 'analytics_ip_visit_hourly', 'analytics_ip_visit_coverage',
-                      'analytics_sessions', 'analytics_session_vehicles'):
+                      'analytics_sessions', 'analytics_session_vehicles',
+                      'analytics_ad_daily', 'analytics_ad_landing_coverage', 'analytics_ad_collection'):
             with self.subTest(table=table):
                 self.assertNotIn(f'--exclude-table-data=public.{table}', data.dump_options())
                 self.assertNotIn(f"'{table}'", data.measurement_sql())
+
+
+    def test_ad_statistics_follow_restore_retention_and_deduplication_keys_are_discarded(self):
+        self.assertEqual(data.dump_options(data.FULL_SCOPE), ['--exclude-table-data=public.analytics_ad_visit_keys'])
+        restore_sql = data.analytics_restore_retention_sql()
+        self.assertIn("('analytics_ad_daily', 'day < ", restore_sql)
+        self.assertIn("('analytics_ad_landing_coverage', 'hour < ", restore_sql)
+        self.assertIn("('analytics_ad_visit_keys', 'true')", restore_sql)
+        self.assertNotIn('analytics_ad_collection', restore_sql)
 
 
 class FirstPartySupplierFacets(unittest.TestCase):

@@ -13,6 +13,8 @@
 .count :global(.ant-statistic-content) { font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .section { min-width: 0; }
 .section :global(.ant-card-head-wrapper) { flex-wrap: wrap; gap: 8px 16px; }
+.panelHeading { margin: 0; font: inherit; }
+.reportBody { display: flex; min-width: 0; }
 .metricSelect { min-width: 156px; }
 .trend { margin: 0; min-width: 0; }
 .chartSurface { width: 100%; height: var(--report-chart-height, 270px); }
