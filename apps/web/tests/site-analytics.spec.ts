@@ -3,6 +3,7 @@ import { AnalyticsEventsRequestSchema, type AnalyticsEvent } from '@hd/contracts
 import { externalFixtureId } from '@hd/contracts/fixtures';
 import { authorizePreview, installPreviewTransport, openPreviewHost, waitForPreviewEvent } from './helpers/publication-preview';
 import { resetPublicFixture, setPublicFixtureState } from './helpers/public-fixture';
+import { chooseCatalogBrand } from './helpers/catalog-brand';
 
 test.skip(!process.env.PUBLIC_FIXTURE_API_URL, 'Isolated public and staff fixtures are required.');
 test.beforeEach(async ({ request, page }) => {
@@ -175,4 +176,81 @@ test('the legacy calculator entry counts only the destination actually displayed
   await expect.poll(() => events.length).toBe(1);
   expect(events[0]).toMatchObject({ type: 'page_view', pageType: 'calculator', locale: 'zh' });
   expect(invalid).toEqual([]);
+});
+
+test('ad codes survive soft navigation and detail language changes and decorate only existing requests', async ({ page, context, request }) => {
+  await setPublicFixtureState(request, { importedPublished: true });
+  const { events, invalid, externalAnalytics } = await capture(page);
+  const id = externalFixtureId(1);
+  const contacts: unknown[] = [];
+  await context.route('**/api/v1/analytics/contact-count', async (route) => {
+    contacts.push(route.request().postDataJSON());
+    expect((await route.request().allHeaders()).referer).toBeUndefined();
+    await route.fulfill({ status: 204 });
+  });
+  await context.route(/https:\/\/(?:wa\.me|t\.me)\//, route => route.fulfill({ status: 200 }));
+  await page.goto('/zh/?utm_source=facebook&utm_medium=paid_social&ad=s09&fbclid=must-not-send');
+  await expect.poll(() => events.find(event => event.pageType === 'home')).toBeDefined();
+  const epoch = await page.evaluate(() => performance.timeOrigin);
+  await page.locator('#home-shortcuts a[href="/zh/cars/"]').click();
+  await expect(page).toHaveURL(/\/zh\/cars\/$/);
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(epoch);
+  const filters = page.locator('main form').first();
+  await chooseCatalogBrand(filters, 'toyota');
+  await filters.locator('[type="submit"]').last().click();
+  await expect(page).toHaveURL(/make=toyota/);
+  await page.locator(`[data-public-vehicle="${id}"] h2 a`).click();
+  await expect.poll(() => events.find(event => event.type === 'page_view' && event.pageType === 'vehicle'))
+    .toMatchObject({ vehicleId: id, locale: 'zh', adCode: 'S09' });
+
+  await page.locator('header .language-switch summary').click();
+  await page.locator('header .language-switch a[lang="en"]').click();
+  await expect(page).toHaveURL(new RegExp(`/en/cars/${id}/$`));
+  await expect.poll(() => events.find(event => event.type === 'page_view' && event.pageType === 'vehicle' && event.locale === 'en'))
+    .toMatchObject({ vehicleId: id, adCode: 'S09' });
+
+  await page.locator('[data-vehicle-contacts] a[data-analytics-contact="whatsapp"]').last().click();
+  await expect.poll(() => contacts.length).toBe(1);
+  await page.evaluate(() => history.pushState(null, '', '?ad=S10'));
+  await page.locator('[data-vehicle-contacts] a[data-analytics-contact="telegram"]').last().click();
+  await expect.poll(() => contacts.length).toBe(2);
+  expect(contacts).toEqual([
+    { vehicleId: id, channel: 'whatsapp', adCode: 'S09' },
+    { vehicleId: id, channel: 'telegram', adCode: 'S10' },
+  ]);
+  expect(events.filter(event => 'adCode' in event).map(event => event.type)).toEqual(['page_view', 'page_view']);
+  expect(JSON.stringify([events, contacts])).not.toMatch(/utm_|fbclid|must-not-send/);
+  expect(invalid).toEqual([]);
+  expect(externalAnalytics).toEqual([]);
+});
+
+test('direct and malformed entrances are isolated from previous advertisement attribution', async ({ page, request }) => {
+  await setPublicFixtureState(request, { importedPublished: true });
+  const { events, invalid } = await capture(page);
+  const path = `/ru/cars/${externalFixtureId(1)}/`;
+  await page.goto(`${path}?from=s09`);
+  await expect.poll(() => events[0]).toMatchObject({ type: 'page_view', adCode: 'S09' });
+  await page.goto(`${path}?ad=S10&a%64&from=S09`);
+  await expect.poll(() => events.length).toBe(2);
+  expect(events[1]).not.toHaveProperty('adCode');
+  await page.goto(`${path}?ad=S10`);
+  await expect.poll(() => events[2]).toMatchObject({ adCode: 'S10' });
+  await page.goto(path);
+  await expect.poll(() => events.length).toBe(4);
+  expect(events[3]).not.toHaveProperty('adCode');
+  expect(invalid).toEqual([]);
+});
+
+test('root locale redirect forwards a canonical ad and only approved campaign keys', async ({ request, baseURL }) => {
+  const response = await request.get('/?utm_source=facebook&utm_medium=paid_social&from=s09&fbclid=private', { maxRedirects: 0 });
+  expect(response.status()).toBe(307);
+  expect(response.headers()['cache-control']).toBe('private, no-store');
+  const target = new URL(response.headers().location, baseURL);
+  expect(target.origin).toBe(new URL(baseURL!).origin);
+  expect(target.pathname).toBe('/ru/');
+  expect(Object.fromEntries(target.searchParams)).toEqual({ utm_source: 'facebook', utm_medium: 'paid_social', ad: 'S09' });
+
+  const invalid = await request.get('/?ad=bad&from=S09&fbclid=private', { maxRedirects: 0 });
+  expect(invalid.status()).toBe(307);
+  expect(new URL(invalid.headers().location, baseURL).search).toBe('');
 });

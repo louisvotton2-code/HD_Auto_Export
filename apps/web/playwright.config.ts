@@ -40,6 +40,7 @@ export default defineConfig({
             ...fixtureEnvironment,
             VEHICLE_API_BASE_URL: fixtureOrigin,
             VEHICLE_API_TRUST_PROXY_IP: 'true',
+            ANALYTICS_ADS_REF_ENABLED: process.env.ANALYTICS_ADS_REF_ENABLED ?? 'true',
           },
           reuseExistingServer: false,
           timeout: 120_000,
