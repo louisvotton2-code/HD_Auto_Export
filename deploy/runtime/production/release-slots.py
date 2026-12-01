@@ -146,7 +146,8 @@ def slot_config(config, *, slot, release, api_ip, web_ip, mode_root,
 
 def gateway_files(source, *, web_host, public_api_host, admin_api_host, freeze_admin=False,
                   html_cache_host=None, page_documents=False, page_visits=False,
-                  website_origin=LEGACY_WEBSITE_ORIGIN, browse_documents=False, page_ad_sources=False):
+                  website_origin=LEGACY_WEBSITE_ORIGIN, browse_documents=False, page_ad_sources=False,
+                  page_ad_video_sources=False):
     if website_origin not in (LEGACY_WEBSITE_ORIGIN, APEX_WEBSITE_ORIGIN):
         raise ValueError('Only an exact supported HTTPS website origin is accepted')
     for value in (web_host, public_api_host, admin_api_host):
@@ -211,6 +212,10 @@ def gateway_files(source, *, web_host, public_api_host, admin_api_host, freeze_a
         if not page_visits:
             raise ValueError('Advertising sources require the trusted visit relay')
         text = text.replace('set $hd_page_ad_sources_enabled 0;', 'set $hd_page_ad_sources_enabled 1;')
+    if page_ad_video_sources:
+        if not page_ad_sources:
+            raise ValueError('Video advertising sources require advertising sources')
+        text = text.replace('set $hd_page_ad_video_sources_enabled 0;', 'set $hd_page_ad_video_sources_enabled 1;')
     # Replace the upstream only, retaining MIME, compression and response policies from the template.
     text=re.sub(r'(    location \^~ /_next/static/ \{\n)(?:        [^\n]*\n)*?(?=        gzip_types )',
                 r'\1        root /srv/hd-assets;\n        try_files $uri =404;\n',text)

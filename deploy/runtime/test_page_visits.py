@@ -41,9 +41,19 @@ class VisitConfiguration(unittest.TestCase):
         on = SLOTS['gateway_files'](HERE, **args, page_visits=True, page_ad_sources=True)['default.conf']
         self.assertEqual(on.count('set $hd_page_ad_sources_enabled 1;'), 2)
 
+    def test_video_sources_default_off_and_require_existing_ad_sources(self):
+        args = dict(web_host='web-blue', public_api_host='api-blue', admin_api_host='api-blue', page_visits=True)
+        with self.assertRaisesRegex(ValueError, 'require advertising sources'):
+            SLOTS['gateway_files'](HERE, **args, page_ad_video_sources=True)
+        baseline = SLOTS['gateway_files'](HERE, **args, page_ad_sources=True)['default.conf']
+        enabled = SLOTS['gateway_files'](HERE, **args, page_ad_sources=True, page_ad_video_sources=True)['default.conf']
+        self.assertEqual(baseline.count('set $hd_page_ad_video_sources_enabled 0;'), 2)
+        self.assertEqual(enabled, baseline.replace('set $hd_page_ad_video_sources_enabled 0;',
+                                                   'set $hd_page_ad_video_sources_enabled 1;'))
+
 
 @contextmanager
-def gateway(enabled, documents_enabled=False, ad_sources=False):
+def gateway(enabled, documents_enabled=False, ad_sources=False, ad_video_sources=False):
     with tempfile.TemporaryDirectory(prefix='hdv-') as work, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
         root = Path(work).resolve()
         receiver.bind(str(root/'ev.sock'))
@@ -89,6 +99,7 @@ http {{
         location = /health/proxy {{
             set $hd_page_visits_enabled {int(enabled)};
             set $hd_page_ad_sources_enabled {int(ad_sources)};
+            set $hd_page_ad_video_sources_enabled {int(ad_video_sources)};
             {heartbeat_log}
             return 200 'ok';
         }}
@@ -99,6 +110,7 @@ http {{
         server_name cars.hongdingauto.com;
         set $hd_page_visits_enabled {int(enabled)};
         set $hd_page_ad_sources_enabled {int(ad_sources)};
+        set $hd_page_ad_video_sources_enabled {int(ad_video_sources)};
         set $hd_page_documents_enabled {int(documents_enabled)};
         access_log {root}/documents.log hd_page_document if=$hd_page_document_selected;
         access_log {root}/diagnostics.log diagnostics;
@@ -188,6 +200,40 @@ class VisitDatagrams(unittest.TestCase):
         with gateway(True) as (_, port, receiver):
             self.assertEqual(request(port, '/zh/?ad=S09'), 200)
             self.assertIsNotNone(VISIT.fullmatch(receiver.recv(160)))
+
+    def test_video_aliases_and_original_code_emit_one_private_visit(self):
+        with gateway(True, documents_enabled=True, ad_sources=True, ad_video_sources=True) as (root, port, receiver):
+            cases = (
+                ('ad=S9_video', 'S9_video'), ('ad=S09_video', 'S9_video'), ('ad=s9_VIDEO', 'S9_video'),
+                ('%61d=%73%30%39%5f%56%49%44%45%4f', 'S9_video'),
+                ('ad=S0_video', 'S0_video'), ('ad=S00_video', 'S0_video'), ('ad=S99_video', 'S99_video'),
+                ('from=s10_vIdEo', 'S10_video'), ('ad=S09&from=S9_video', 'S09'), ('ad=S09', 'S09'),
+                ('ad=S9_video&from=S09', 'S9_video'), ('ad=S9_video&a%64=S09_video', None),
+                ('ad=S09&ad=S9_video', None), ('ad=&from=S9_video', None), ('from=S9_video&from=S09_video', None),
+                ('ad=S009_video', None), ('ad=S100_video', None), ('ad=S9_photo', None),
+                ('ad=S9%255fvideo', None), ('ad=S9%0avideo&from=S09', None), ('ad=S9', None),
+            )
+            for query, code in cases:
+                with self.subTest(query=query):
+                    self.assertEqual(request(port, '/ru/?'+query+'&sentinel=private-query'), 200)
+                    suffix = b' ads' + (b' '+code.encode() if code else b'')
+                    packet = receiver.recv(160)
+                    self.assertTrue(packet.endswith(suffix), packet)
+                    self.assertIsNotNone(VISIT.fullmatch(packet[:-len(suffix)]))
+            with self.assertRaises(TimeoutError):
+                receiver.recv(160)
+            documents = (root/'documents.log').read_text()
+            self.assertEqual(len(documents.splitlines()), len(cases))
+            self.assertNotIn('private-query', documents)
+            self.assertNotIn('S9_video', documents)
+            self.assertTrue(all(json.loads(line)['cache']=='hot' for line in documents.splitlines()))
+
+    def test_video_disabled_keeps_legacy_private_messages(self):
+        for ads, video in ((True, False), (False, True)):
+            with gateway(True, ad_sources=ads, ad_video_sources=video) as (_, port, receiver):
+                self.assertEqual(request(port, '/ru/?ad=S9_video'), 200)
+                envelope = receiver.recv(160)
+                self.assertIsNotNone(VISIT.fullmatch(envelope[:-4] if ads else envelope))
 
     def test_hot_cache_response_and_cold_origin_each_deliver_one_visit_candidate(self):
         with gateway(True, documents_enabled=True) as (root, port, receiver):

@@ -128,8 +128,9 @@ class PrivateApiTransport(unittest.TestCase):
             response.getheader.assert_not_called()
             for marker in (None, 'accepted, accepted', 'Accepted', 'accepted'):
                 response.getheader.return_value = marker
-                self.assertEqual(relay(dict(DOCUMENT, adCode='S09')), (False, marker=='accepted'))
-                response.getheader.assert_called_with(RELAY['AD_ACCEPTED_HEADER'])
+                for code in ('S09', 'S9_video'):
+                    self.assertEqual(relay(dict(DOCUMENT, adCode=code)), (False, marker=='accepted'))
+                    response.getheader.assert_called_with(RELAY['AD_ACCEPTED_HEADER'])
 
 
 class VisitRelay(unittest.TestCase):
@@ -154,6 +155,18 @@ class VisitRelay(unittest.TestCase):
                         b'visit 1795260310.123 192.0.2.4 S09'):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 parse(prefix+payload, instant)
+
+    def test_video_wire_values_are_canonical_and_fit_the_existing_limit(self):
+        visit = b'<190>Nov  8 20:15:00 hd_visit: v1 visit 1795260310.123 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+        instant = 1_795_260_310_123
+        for code in (b'S0_video', b'S9_video', b'S99_video', b'S09'):
+            packet = visit+b' ads '+code
+            self.assertLessEqual(len(packet), RELAY['DATAGRAM_LIMIT'])
+            self.assertEqual(RELAY['decode'](packet, instant)['adCode'], code.decode())
+        for suffix in (b' S9_video', b' ads S09_video', b' ads s9_video', b' ads S9_VIDEO',
+                       b' ads S100_video', b' ads S9_video S09', b' ads S9_videobot'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                RELAY['decode'](visit+suffix, instant)
 
     def test_hour_only_closes_after_delivery_and_coverage_window(self):
         coverage = RELAY['Coverage']()
@@ -187,10 +200,14 @@ class VisitRelay(unittest.TestCase):
                 self.assertEqual(coverage.ad_status(hour, 'complete'), 'partial')
 
     def test_one_existing_document_delivery_optionally_contains_only_the_canonical_code(self):
-        for enabled, acknowledged in ((False,False),(True,False),(True,True)):
+        for code, enabled, video, acknowledged, sent in (
+            ('S09', False, False, False, False), ('S09', True, False, False, True),
+            ('S09', True, False, True, True), ('S9_video', True, False, False, False),
+            ('S9_video', True, True, False, True), ('S9_video', True, True, True, True),
+        ):
             inbox, stop = Queue(), Event()
             timestamp = int(time()*1000)
-            inbox.put({'kind': 'visit', 'atMs': timestamp, 'address': '192.0.2.4', 'adCode': 'S09'})
+            inbox.put({'kind': 'visit', 'atMs': timestamp, 'address': '192.0.2.4', 'adCode': code})
             seen = []
             health, coverage = RELAY['Health'](), RELAY['Coverage']()
 
@@ -199,9 +216,9 @@ class VisitRelay(unittest.TestCase):
                 stop.set()
                 return False, acknowledged
 
-            RELAY['deliver'](inbox, send, health, coverage, stop, ad_sources=enabled)
+            RELAY['deliver'](inbox, send, health, coverage, stop, ad_sources=enabled, ad_video_sources=video)
             self.assertEqual(seen, [dict(DOCUMENT, observedAt=RELAY['utc_iso'](timestamp),
-                                         **({'adCode': 'S09'} if enabled else {}))])
+                                         **({'adCode': code} if sent else {}))])
             self.assertEqual(health.counts.get('adDocumentUnconfirmed',0), int(enabled and not acknowledged))
             self.assertEqual(health.counts['forwarded'],1)
             self.assertEqual(bool(coverage.ad_gaps), enabled and not acknowledged)
