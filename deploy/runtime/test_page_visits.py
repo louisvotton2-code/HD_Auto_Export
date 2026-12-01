@@ -34,9 +34,16 @@ class VisitConfiguration(unittest.TestCase):
         self.assertNotIn('set $hd_page_documents_enabled 1;', on)
         self.assertFalse(any('stdout' in line for line in on.splitlines() if 'hd_page_visit ' in line))
 
+    def test_ad_sources_require_explicit_opt_in_with_visits(self):
+        args = dict(web_host='web-blue', public_api_host='api-blue', admin_api_host='api-blue')
+        with self.assertRaisesRegex(ValueError, 'trusted visit relay'):
+            SLOTS['gateway_files'](HERE, **args, page_ad_sources=True)
+        on = SLOTS['gateway_files'](HERE, **args, page_visits=True, page_ad_sources=True)['default.conf']
+        self.assertEqual(on.count('set $hd_page_ad_sources_enabled 1;'), 2)
+
 
 @contextmanager
-def gateway(enabled, documents_enabled=False):
+def gateway(enabled, documents_enabled=False, ad_sources=False):
     with tempfile.TemporaryDirectory(prefix='hdv-') as work, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
         root = Path(work).resolve()
         receiver.bind(str(root/'ev.sock'))
@@ -81,6 +88,7 @@ http {{
         server_name _;
         location = /health/proxy {{
             set $hd_page_visits_enabled {int(enabled)};
+            set $hd_page_ad_sources_enabled {int(ad_sources)};
             {heartbeat_log}
             return 200 'ok';
         }}
@@ -90,6 +98,7 @@ http {{
         listen 127.0.0.1:{port};
         server_name cars.hongdingauto.com;
         set $hd_page_visits_enabled {int(enabled)};
+        set $hd_page_ad_sources_enabled {int(ad_sources)};
         set $hd_page_documents_enabled {int(documents_enabled)};
         access_log {root}/documents.log hd_page_document if=$hd_page_document_selected;
         access_log {root}/diagnostics.log diagnostics;
@@ -145,6 +154,41 @@ def request(destination, path, *, host='cars.hongdingauto.com', headers=None, me
 
 @unittest.skipUnless(NGINX, 'native nginx is required')
 class VisitDatagrams(unittest.TestCase):
+    def test_ad_selection_matches_form_query_without_adding_a_visit(self):
+        with gateway(True, documents_enabled=True, ad_sources=True) as (root, port, receiver):
+            for suffix, code in (
+                ('?utm_source=facebook&utm_medium=paid_social&ad=S09&sentinel=secret', 'S09'),
+                ('?from=s10', 'S10'), ('?ad=%53%30%39&from=S10', 'S09'), ('?a%64=S00', 'S00'),
+                ('?ad', None), ('?ad&from=S10', None), ('?ad=&from=S10', None),
+                ('?a%64=&ad=S09', None), ('?ad=S09&a%64', None), ('?ad=S09&ad=S09', None),
+                ('?from=S10&%66rom=S10', None), ('?ad=S09%0A&from=S10', None),
+                ('?other=ad=S09', None), ('?AD=S09', None), ('?ad=%255309', None),
+                ('?ad=S09&from=S10&from=S11', 'S09'), ('?ad=S99', 'S99'),
+            ):
+                with self.subTest(suffix=suffix):
+                    self.assertEqual(request(port, '/ru/'+suffix), 200)
+                    packet = receiver.recv(160)
+                    if code:
+                        self.assertTrue(packet.endswith(b' '+code.encode('ascii')))
+                        packet = packet[:-4]
+                    self.assertTrue(packet.endswith(b' ads'))
+                    self.assertIsNotNone(VISIT.fullmatch(packet[:-4]))
+            rows = [json.loads(line) for line in (root/'documents.log').read_text().splitlines()]
+            self.assertEqual(len(rows), 17)
+            self.assertTrue(all(row['cache'] == 'hot' for row in rows))
+            self.assertTrue(all('adCode' not in row for row in rows))
+            self.assertEqual(request(port, '/health/proxy', host='health.invalid'), 200)
+            heartbeat = receiver.recv(160)
+            self.assertTrue(heartbeat.endswith(b' ads'))
+            self.assertIsNotNone(COVERAGE.fullmatch(heartbeat[:-4]))
+            with self.assertRaises(TimeoutError):
+                receiver.recv(160)
+
+    def test_existing_visit_flow_does_not_emit_ad_if_disabled(self):
+        with gateway(True) as (_, port, receiver):
+            self.assertEqual(request(port, '/zh/?ad=S09'), 200)
+            self.assertIsNotNone(VISIT.fullmatch(receiver.recv(160)))
+
     def test_hot_cache_response_and_cold_origin_each_deliver_one_visit_candidate(self):
         with gateway(True, documents_enabled=True) as (root, port, receiver):
             for path in ('/ru/', '/en/'):

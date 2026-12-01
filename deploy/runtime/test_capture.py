@@ -13,7 +13,8 @@ class StopWindowTests(unittest.TestCase):
    os.link(f,media/'01234567-0123-4123-8123-012345678902.webp')
    env=root/'source.env';env.write_text(f'DATABASE_URL=postgresql://test:unused@127.0.0.1/testdb\nMEDIA_ROOT={media}\n')
    args=['capture','--source-env',str(env),'--database-container','test-pg','--release-id','test','--backup',str(root/'backup')]
-   with patch.object(sys,'argv',args),patch.object(c,'ensure_api_stopped'),patch.object(c.subprocess,'run',return_value=subprocess.CompletedProcess([],0)),self.assertRaises(ValueError):c.main()
+   with patch.object(sys,'argv',args),patch.object(c,'ensure_api_stopped'),patch.object(c.subprocess,'run',return_value=subprocess.CompletedProcess([],0)) as run,self.assertRaises(ValueError):c.main()
+   self.assertIn('--exclude-table-data=public.analytics_ad_visit_keys',run.call_args.args[0])
    self.assertFalse((root/'backup').exists())
  def test_actual_refused_connection_is_required(self):
   sock=MagicMock();sock.__enter__.return_value.connect_ex.return_value=errno.ECONNREFUSED

@@ -49,6 +49,7 @@ class RuntimeFailureTests(unittest.TestCase):
         with patch.object(r,'run',side_effect=success):self.invoke(extra=['--keep-stopped'])
         dump=next(c for c in self.calls if 'pg_dump' in c)
         self.assertEqual(dump[dump.index('-d')+1],database)
+        self.assertIn('--exclude-table-data=public.analytics_ad_visit_keys',dump)
         self.assertFalse(any('start' in c for c in self.calls))
         self.assertEqual(json.loads((self.backup/'manifest.json').read_text())['sourceDatabase'],database)
     def test_release_backup_uses_selected_media_and_refuses_remaining_clients(self):

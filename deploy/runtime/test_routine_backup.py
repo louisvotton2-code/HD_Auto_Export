@@ -121,7 +121,7 @@ class OnlineInputs(unittest.TestCase):
                 self.assertIsNone(routine.dump_database(['pg_dump'],psql,root,None,root,routine.FULL_SCOPE))
                 export.assert_not_called()
                 supplement.assert_not_called()
-                self.assertEqual(dump.call_args.args[0],['pg_dump'])
+                self.assertEqual(dump.call_args.args[0], ['pg_dump', '--exclude-table-data=public.analytics_ad_visit_keys'])
 
     def test_snapshot_pin_changes_require_the_same_durable_lease(self):
         reference='backup:ext07:daily-20261119T042000Z'

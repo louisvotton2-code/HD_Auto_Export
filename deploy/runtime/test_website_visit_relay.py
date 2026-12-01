@@ -2,6 +2,7 @@
 
 from http.client import HTTPConnection, HTTPException, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 import json
 from pathlib import Path
 from queue import Queue
@@ -31,7 +32,7 @@ class PrivateApiTransport(unittest.TestCase):
         connection = Mock()
         connection.connect.side_effect = [TimeoutError, None]
         connection.getresponse.return_value = SimpleNamespace(status=204)
-        self.assertTrue(self.send(connection))
+        self.assertEqual(self.send(connection), (True, False))
         self.assertEqual(connection.connect.call_count, 2)
         self.assertEqual(connection.request.call_count, 1)
 
@@ -109,13 +110,26 @@ class PrivateApiTransport(unittest.TestCase):
 
                 with patch.dict(PrivateApi.__call__.__globals__, HTTPConnection=local):
                     relay = PrivateApi('127.0.0.1', 'fixture-key')
-                    self.assertFalse(relay(DOCUMENT))
+                    self.assertEqual(relay(DOCUMENT), (False, False))
                     self.assertTrue(closed_or_idle.wait(2))
-                    self.assertFalse(relay(DOCUMENT))
+                    self.assertEqual(relay(DOCUMENT), (False, False))
                 self.assertEqual(documents, [DOCUMENT, DOCUMENT])
             finally:
                 server.shutdown()
                 thread.join(2)
+
+    def test_exact_ad_receipt_checked_only_when_requested(self):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 204
+        relay = PrivateApi('127.0.0.1','fixture-key')
+        with patch.dict(PrivateApi.__call__.__globals__, HTTPConnection=Mock(return_value=connection)):
+            self.assertEqual(relay(DOCUMENT), (False, False))
+            response.getheader.assert_not_called()
+            for marker in (None, 'accepted, accepted', 'Accepted', 'accepted'):
+                response.getheader.return_value = marker
+                self.assertEqual(relay(dict(DOCUMENT, adCode='S09')), (False, marker=='accepted'))
+                response.getheader.assert_called_with(RELAY['AD_ACCEPTED_HEADER'])
 
 
 class VisitRelay(unittest.TestCase):
@@ -127,8 +141,17 @@ class VisitRelay(unittest.TestCase):
                          {'kind': 'visit', 'atMs': instant, 'address': '192.0.2.4'})
         self.assertEqual(parse(prefix+b'coverage 1795260310.123', instant),
                          {'kind': 'coverage', 'atMs': instant})
+        self.assertEqual(parse(prefix+b'visit 1795260310.123 192.0.2.4 ads S09', instant),
+                         {'kind': 'visit', 'atMs': instant, 'address': '192.0.2.4', 'adEnabled': True, 'adCode': 'S09'})
+        self.assertEqual(parse(prefix+b'visit 1795260310.123 192.0.2.4 ads', instant),
+                         {'kind': 'visit', 'atMs': instant, 'address': '192.0.2.4', 'adEnabled': True})
+        self.assertEqual(parse(prefix+b'coverage 1795260310.123 ads', instant),
+                         {'kind': 'coverage', 'atMs': instant, 'adEnabled': True})
         for payload in (b'visit 1795260310.123 192.0.2.4 extra', b'visit 1795260310.123 ::1%en0',
-                        b'coverage 1795260310.123 192.0.2.4', b'visit 1795260010.123 192.0.2.4'):
+                        b'coverage 1795260310.123 192.0.2.4', b'visit 1795260010.123 192.0.2.4',
+                        b'visit 1795260310.123 192.0.2.4 ads s09', b'coverage 1795260310.123 ads S09',
+                        b'visit 1795260310.123 192.0.2.4 ads S099', b'visit 1795260310.123 ads S09',
+                        b'visit 1795260310.123 192.0.2.4 S09'):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 parse(prefix+payload, instant)
 
@@ -148,6 +171,60 @@ class VisitRelay(unittest.TestCase):
         coverage.sealed(hour)
         self.assertIsNone(coverage.ready(hour+3_725_000))
 
+    def test_ad_coverage_needs_an_uninterrupted_marked_hour(self):
+        hour = HOUR-HOUR%3_600_000
+        for mode, expected in (('enabled', 'complete'), ('mixed', 'partial'), ('disabled', None)):
+            coverage = RELAY['Coverage']()
+            for stamp in range(hour-15_000, hour+3_631_000, 15_000):
+                coverage.observe(stamp, heartbeat=True,
+                                 ad_enabled=mode == 'enabled' or (mode == 'mixed' and stamp != hour+15_000))
+            coverage.sealed(hour-3_600_000)
+            self.assertEqual(coverage.ready(hour+3_725_000, lambda _: 0), (hour, 'complete'))
+            self.assertEqual(coverage.ad_status(hour, 'complete'), expected)
+            self.assertEqual(coverage.ad_status(hour, 'partial'), 'partial' if expected else None)
+            if mode == 'enabled':
+                coverage.observe(hour+1000, ad_enabled=False)
+                self.assertEqual(coverage.ad_status(hour, 'complete'), 'partial')
+
+    def test_one_existing_document_delivery_optionally_contains_only_the_canonical_code(self):
+        for enabled, acknowledged in ((False,False),(True,False),(True,True)):
+            inbox, stop = Queue(), Event()
+            timestamp = int(time()*1000)
+            inbox.put({'kind': 'visit', 'atMs': timestamp, 'address': '192.0.2.4', 'adCode': 'S09'})
+            seen = []
+            health, coverage = RELAY['Health'](), RELAY['Coverage']()
+
+            def send(event):
+                seen.append(event)
+                stop.set()
+                return False, acknowledged
+
+            RELAY['deliver'](inbox, send, health, coverage, stop, ad_sources=enabled)
+            self.assertEqual(seen, [dict(DOCUMENT, observedAt=RELAY['utc_iso'](timestamp),
+                                         **({'adCode': 'S09'} if enabled else {}))])
+            self.assertEqual(health.counts.get('adDocumentUnconfirmed',0), int(enabled and not acknowledged))
+            self.assertEqual(health.counts['forwarded'],1)
+            self.assertEqual(bool(coverage.ad_gaps), enabled and not acknowledged)
+
+    def test_unconfirmed_complete_ad_hour_retries_once_as_partial_without_changing_site_status(self):
+        hour = HOUR-HOUR%3_600_000
+        inbox, stop, health, coverage = Queue(), Event(), RELAY['Health'](), RELAY['Coverage']()
+        for stamp in range(hour-15_000,hour+3_631_000,15_000):
+            coverage.observe(stamp,heartbeat=True,ad_enabled=True)
+        coverage.sealed(hour-3_600_000)
+        sent = []
+        def send(payload):
+            sent.append(payload)
+            if len(sent)==2:stop.set()
+            return False, len(sent)==2
+        ticks = count(step=16)
+        with patch.dict(RELAY['deliver'].__globals__, time=lambda:(hour+3_725_000)/1000,
+                        monotonic=lambda:next(ticks),audited_count=lambda *_:0):
+            RELAY['deliver'](inbox,send,health,coverage,stop,ad_sources=True)
+        self.assertEqual([(value['status'],value['adStatus']) for value in sent],
+                         [('complete','complete'),('complete','partial')])
+        self.assertEqual(health.counts,{'adCoverageUnconfirmed':1,'coverageComplete':1})
+
     def test_relay_does_not_deduplicate_or_retry_failed_documents(self):
         health, coverage = RELAY['Health'](), RELAY['Coverage']()
         inbox, stop = Queue(), Event()
@@ -161,7 +238,7 @@ class VisitRelay(unittest.TestCase):
             if len(seen) == 1:
                 raise DeliveryFailure('outcomeUncertain')
             stop.set()
-            return True
+            return True, False
 
         RELAY['deliver'](inbox, send, health, coverage, stop)
         self.assertEqual([event['kind'] for event in seen], ['document', 'document'])

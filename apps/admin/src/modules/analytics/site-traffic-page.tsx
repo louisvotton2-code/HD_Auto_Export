@@ -4,6 +4,7 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { AnalyticsTrafficResponseSchema } from '@hd/contracts/analytics';
 import { usePrivateResource } from '../../shared/api/use-private-resource';
 import { AccessDenied } from '../auth';
+import { AdSourcesRanking } from './ad-sources-ranking';
 import { matchesReportDates, presetDates, type AnalyticsPeriod, type DateRange, type RangePreset } from './analytics-range';
 import { reportTime } from './v2-report-model';
 import { V2RangeControls } from './v2-range-controls';
@@ -19,6 +20,7 @@ export function SiteTrafficPage({ period: { preset, days }, onPeriodChange }: {
   const [custom, setCustom] = useState(days);
   const [rank, setRank] = useState<{ metric: RankMetric; page: number }>({ metric: 'contactClicks', page: 1 });
   const [trendMetric, setTrendMetric] = useState<TrafficMetric>('uniqueIpVisits');
+  const [adRefresh, setAdRefresh] = useState(0);
   const query = trafficQuery(days, rank.metric, rank.page);
   const path = `/api/v1/admin/analytics/traffic?${new URLSearchParams(query)}`;
   const [request, setRequest] = useState({ path, revision: 0 });
@@ -67,6 +69,7 @@ export function SiteTrafficPage({ period: { preset, days }, onPeriodChange }: {
 
   function reload() {
     resource.resume();
+    setAdRefresh(value => value + 1);
     if (preset !== 'custom') {
       const next = presetDates(preset);
       if (next.from !== days.from || next.to !== days.to) { applyRange(next); return; }
@@ -95,5 +98,6 @@ export function SiteTrafficPage({ period: { preset, days }, onPeriodChange }: {
         onMetricChange: metric => setRank({ metric, page: 1 }), onPageChange: page => setRank(current => ({ ...current, page })),
       }} />
     </>}
+    <AdSourcesRanking days={days} refresh={adRefresh} />
   </section>;
 }

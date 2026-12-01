@@ -158,7 +158,8 @@ def main():
                         capture_output=True,text=True).stdout.strip()
                     if clients!='0': raise ValueError('Database still has clients; stop all writers before backup')
                 with (stage/'database.dump').open('wb') as f:
-                    compose('exec','-T','postgres','pg_dump','-U','postgres','-d',database,'--format=custom','--no-owner','--no-acl',stdout=f)
+                    compose('exec','-T','postgres','pg_dump','-U','postgres','-d',database,'--format=custom','--no-owner','--no-acl',
+                        '--exclude-table-data=public.analytics_ad_visit_keys',stdout=f)
                 media={}
                 with tarfile.open(stage/'media.tar','w') as tar:
                     for item in sorted(media_root.iterdir()):

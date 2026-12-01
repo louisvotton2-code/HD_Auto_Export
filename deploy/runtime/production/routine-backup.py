@@ -399,7 +399,7 @@ def exported_snapshot(psql, log):
 def dump_database(command, psql, point, log, backup_root, backup_scope):
     with (point/'database.dump').open('xb') as dump:
         if backup_scope != SCOPE:
-            copy_dump(command, dump, log, backup_root)
+            copy_dump([*command, *dump_options(backup_scope)], dump, log, backup_root)
             return None
         with exported_snapshot(psql, log) as snapshot:
             total, used = check_disk_budget(backup_root)

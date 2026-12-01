@@ -1,7 +1,7 @@
 'use client';
 
 import { usePathname } from 'next/navigation';
-import { useEffect } from 'react';
+import { Suspense, useEffect } from 'react';
 import {
   AnalyticsVehicleIdSchema, type AnalyticsEvent,
 } from '@hd/contracts/analytics';
@@ -10,6 +10,8 @@ import { publicAnalyticsActionEvent, type PublicAnalyticsAction } from '@/shared
 import { publicNavigationVersion } from '@/shared/lib/public-navigation-events';
 import { getTrackingConsent, refreshTrackingConsent, subscribeTrackingConsent } from '@/shared/lib/tracking-consent';
 import { countVehicleContact } from './contact-count';
+import { currentAdCode } from './ad-attribution';
+import { AdAttributionObserver } from './ad-attribution-observer';
 import { startVehiclePixel, stopVehiclePixel, trackVehiclePixelContact } from './pixel';
 import { vehiclePixelPath } from './pixel-config';
 import { clearAnalyticsSession, nextAnalyticsSession } from './session';
@@ -75,10 +77,11 @@ function record(enabled: boolean, details: EventDetails, entryPage: PageType = d
 let lastAnalyticsView: string | null = null;
 
 /** One observer under the public locale layout. Staff preview has a separate root. */
-export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId }: {
+export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId, adAttributionEnabled }: {
   locale: Locale;
   sessionAnalyticsEnabled: boolean;
   pixelId: string | null;
+  adAttributionEnabled: boolean;
 }) {
   const pathname = usePathname();
   useEffect(() => {
@@ -96,7 +99,8 @@ export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId }: {
       const { pixelFresh, pixelEnabled, ...context } = current;
       if (sessionAnalyticsEnabled && consent === 'accepted' && lastAnalyticsView !== key) {
         lastAnalyticsView = key;
-        record(sessionAnalyticsEnabled, { ...context, type: 'page_view' });
+        const adCode = adAttributionEnabled && context.vehicleId ? currentAdCode() : undefined;
+        record(sessionAnalyticsEnabled, { ...context, type: 'page_view', ...(adCode ? { adCode } : {}) });
       }
       if (pixelId && consent === 'accepted' && current.vehicleId && pixelEnabled) {
         startVehiclePixel(pixelId, current.vehicleId, () => pageContext(pathname, locale)?.pixelEnabled === true);
@@ -138,7 +142,7 @@ export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId }: {
       document.removeEventListener('prerenderingchange', view);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [locale, pathname, pixelId, sessionAnalyticsEnabled]);
+  }, [adAttributionEnabled, locale, pathname, pixelId, sessionAnalyticsEnabled]);
 
   useEffect(() => {
     if (window.parent !== window) return;
@@ -168,7 +172,8 @@ export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId }: {
       if (taggedVehicle !== undefined && !contactVehicle) return;
       if (contactVehicle) {
         if (context.pixelEnabled && contactVehicle === context.vehicleId) trackVehiclePixelContact(contactVehicle, channel);
-        countVehicleContact({ vehicleId: contactVehicle, channel });
+        const adCode = adAttributionEnabled ? currentAdCode() : undefined;
+        countVehicleContact({ vehicleId: contactVehicle, channel, ...(adCode ? { adCode } : {}) });
       }
       record(sessionAnalyticsEnabled, { type: 'contact_click', locale, pageType, channel,
         ...(contactVehicle ? { vehicleId: contactVehicle } : {}),
@@ -212,6 +217,6 @@ export function SiteAnalytics({ locale, sessionAnalyticsEnabled, pixelId }: {
       window.removeEventListener('pagehide', onPageHide);
       unsubscribe();
     };
-  }, [locale, pixelId, sessionAnalyticsEnabled]);
-  return null;
+  }, [adAttributionEnabled, locale, pixelId, sessionAnalyticsEnabled]);
+  return adAttributionEnabled ? <Suspense fallback={null}><AdAttributionObserver /></Suspense> : null;
 }

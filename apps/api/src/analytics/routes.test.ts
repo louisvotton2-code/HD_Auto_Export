@@ -102,7 +102,9 @@ test('analytics accepts anonymous JSON and gives the same acknowledgement for a 
     cookie:adminCookie, authorization:'Bearer analytics-test-ignored', 'sec-fetch-site':'same-origin',
   });
   assertAccepted(hidden);
-  assert.deepEqual(ingest.mock.calls.map(call => call.arguments), [[[pageView], true, undefined], [[hiddenClick], true, undefined]]);
+  assert.deepEqual(ingest.mock.calls.map(call => call.arguments), [
+    [[pageView], true, undefined, false], [[hiddenClick], true, undefined, false],
+  ]);
   assert.equal(getSession.mock.callCount(), 0);
   assert.equal(hidden.headers['set-cookie'], undefined);
 });
