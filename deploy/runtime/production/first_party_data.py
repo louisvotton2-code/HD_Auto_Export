@@ -46,18 +46,21 @@ _SUPPLIER_TABLES = tuple('''
     external_vehicle_extras
 '''.split()) + MARKET_PROJECTION_TABLES
 
+_AD_VISIT_KEYS = 'analytics_ad_visit_keys'
 _ANALYTICS_TRANSIENT = (
+    _AD_VISIT_KEYS,
     'analytics_event_receipts', 'analytics_ip_keys', 'analytics_ip_visit_keys',
     'analytics_session_events', 'analytics_session_keys',
 )
 _EXCLUDED_DATA = (*_SUPPLIER_TABLES, *_ANALYTICS_TRANSIENT, 'backup_gc_leases')
 
 
-def dump_options():
+def dump_options(backup_scope=SCOPE):
     # Preserve all definitions and the migration journal. Write the exceptions
     # from the same MVCC snapshot, without copying rebuildable supplier data.
     # Exclude tables by name so the inquiry sequence's watermark stays in the dump.
-    return [f'--exclude-table-data=public.{name}' for name in _EXCLUDED_DATA]
+    excluded = _EXCLUDED_DATA if backup_scope == SCOPE else (_AD_VISIT_KEYS,)
+    return [f'--exclude-table-data=public.{name}' for name in excluded]
 
 
 def _protected_listings(pixel_settings, seo_selection):
@@ -186,7 +189,7 @@ def measurement_sql():
 
 
 def analytics_restore_retention_sql():
-    # Match BE analytics/storage.ts, activity.ts and ip-visits-store.ts. The
+    # Match the API analytics retention windows. The
     # recovery target is offline, so each statement can remove every expired row.
     day = "(transaction_timestamp() AT TIME ZONE 'Asia/Shanghai')::date"
     day_cutoff = day + ' - 89'
@@ -212,6 +215,10 @@ def analytics_restore_retention_sql():
         ('analytics_ip_visit_keys', 'expires_at <= transaction_timestamp()'),
         ('analytics_ip_visit_hourly', 'hour < ' + hour_cutoff),
         ('analytics_ip_visit_coverage', 'hour < ' + hour_cutoff),
+        ('analytics_ad_daily', 'day < ' + day_cutoff),
+        ('analytics_ad_landing_coverage', 'hour < ' + hour_cutoff),
+        # The digest is a short-lived deduplication key, including on restore.
+        (_AD_VISIT_KEYS, 'true'),
     )
     values = ',\n'.join("('{}', '{}')".format(name, predicate.replace("'", "''")) for name, predicate in retention)
     return f"""

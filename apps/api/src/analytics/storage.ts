@@ -2,9 +2,10 @@ import { AnalyticsVehicleIdSchema, type AnalyticsDays, type AnalyticsEvent, type
 import type { PoolClient } from 'pg';
 import type { Database } from '../db/index.js';
 import {addAnalyticsActivity, beijingDay, markAnalyticsHeartbeat, pruneAnalyticsActivity, type AnalyticsContext, type IngestQuality} from './activity.js';
+import {addAdBehavior} from './ad-sources-store.js';
 
 export interface AnalyticsStorage {
-  ingest(events: readonly AnalyticsEvent[], allowExternal: boolean, context?: AnalyticsContext): Promise<IngestQuality>;
+  ingest(events: readonly AnalyticsEvent[], allowExternal: boolean, context?: AnalyticsContext, includeAds?: boolean): Promise<IngestQuality>;
   overview(days: AnalyticsDays): Promise<AnalyticsOverview>;
   prune(heartbeat?:boolean): Promise<boolean>;
 }
@@ -145,7 +146,7 @@ export function createAnalyticsStorage(db: Database): AnalyticsStorage {
     return work(client);
   });
   return {
-    async ingest(events, allowExternal, context) {
+    async ingest(events, allowExternal, context, includeAds=false) {
       const batch = events.flatMap((event, batchIndex) => {
         const {eventId,type,pageType,locale}=event;
         const vehicleId='vehicleId' in event?event.vehicleId:undefined;
@@ -164,6 +165,13 @@ export function createAnalyticsStorage(db: Database): AnalyticsStorage {
         const duplicates=batch.length-decision!.unique_count+decision!.eligible-accepted.length;
         const quality={received:events.length,accepted:accepted.length,duplicates,dropped:events.length-accepted.length-duplicates};
         if(context)await addAnalyticsActivity(client,accepted,context,quality);
+        if(includeAds) {
+          const adViews=accepted.flatMap(event=>{
+            if(event.type!=='page_view'||event.pageType!=='vehicle'||event.vehicleId===undefined||event.adCode===undefined)return [];
+            return [{adCode:event.adCode,occurredAt:event.occurredAt,metric:'detail' as const}];
+          });
+          if(adViews.length)await addAdBehavior(client,adViews);
+        }
         return quality;
       });
     },

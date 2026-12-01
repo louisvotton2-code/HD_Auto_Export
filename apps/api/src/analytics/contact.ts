@@ -1,5 +1,6 @@
 import type {AnalyticsContactCountRequest} from '@hd/contracts/analytics';
 import type {Database} from '../db/index.js';
+import {addAdBehavior} from './ad-sources-store.js';
 
 /** Same public eligibility as analytics receipts, but no event identity or request metadata. */
 const trim = "U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'";
@@ -26,14 +27,18 @@ const countSql = `
    INSERT INTO analytics_contact_collection(id,started_at)
    SELECT 1,statement_timestamp() FROM counted ON CONFLICT DO NOTHING
  )
- SELECT EXISTS(SELECT 1 FROM counted) AS counted`;
+ SELECT EXISTS(SELECT 1 FROM counted) AS counted, statement_timestamp() AS counted_at`;
 
-export function countContact(db:Database,input:AnalyticsContactCountRequest,allowExternal:boolean) {
+export function countContact(db:Database,input:AnalyticsContactCountRequest,allowExternal:boolean,includeAds=false) {
   const supplier=input.vehicleId.startsWith('ext-');
   const id=supplier?input.vehicleId.slice(4):input.vehicleId;
   return db.transaction(async tx=>{
     await tx.query("SET LOCAL statement_timeout='400ms'; SET LOCAL lock_timeout='100ms'");
-    const {rows:[result]}=await tx.query<{counted:boolean}>(countSql,[id,supplier,input.channel,allowExternal]);
-    return result?.counted===true;
+    const {rows:[result]}=await tx.query<{counted:boolean;counted_at:Date}>(countSql,[id,supplier,input.channel,allowExternal]);
+    if(result?.counted!==true)return false;
+    if(includeAds&&input.adCode!==undefined) {
+      await addAdBehavior(tx,[{adCode:input.adCode,occurredAt:result.counted_at,metric:input.channel}]);
+    }
+    return true;
   });
 }

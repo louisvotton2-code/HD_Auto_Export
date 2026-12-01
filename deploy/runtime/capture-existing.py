@@ -33,7 +33,8 @@ def main():
     if target.exists() or media==target or media in target.parents: raise ValueError('Backup must be new and outside media')
     stage.mkdir(parents=True,mode=0o700)
     with (stage/'database.dump').open('wb') as f:
-        subprocess.run(['docker','exec',a.database_container,'pg_dump','-U',user,'-d',name,'--format=custom','--no-owner','--no-acl'],stdout=f,check=True)
+        subprocess.run(['docker','exec',a.database_container,'pg_dump','-U',user,'-d',name,'--format=custom','--no-owner','--no-acl',
+                        '--exclude-table-data=public.analytics_ad_visit_keys'],stdout=f,check=True)
     hashes={}
     with tarfile.open(stage/'media.tar','w') as tar:
         for file in sorted(media.iterdir()):

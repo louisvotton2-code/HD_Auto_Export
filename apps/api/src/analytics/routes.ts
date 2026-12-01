@@ -6,7 +6,7 @@ import {
   AnalyticsReportQuerySchema, AnalyticsReportResponseSchema, type AnalyticsReportQuery,
   analyticsContactBodyLimit, AnalyticsContactCountRequestSchema, type AnalyticsContactCountRequest,
   AnalyticsTrafficQuerySchema, AnalyticsTrafficResponseSchema, type AnalyticsTrafficQuery,
-  type AnalyticsIpVisitQuality,
+  type AnalyticsIpVisitQuality, AnalyticsAdSourcesQuerySchema, AnalyticsAdSourcesResponseSchema, type AnalyticsAdSourcesQuery,
 } from '@hd/contracts/analytics';
 import { ApiErrorSchema } from '@hd/contracts/public';
 import { z } from 'zod';
@@ -17,6 +17,7 @@ import { createAnalyticsStorage } from './storage.js';
 import { getAnalyticsReport } from './report.js';
 import { countContact } from './contact.js';
 import { getAnalyticsTraffic } from './traffic.js';
+import { getAdSources } from './ad-sources-store.js';
 import { normalizeVisitAddress } from './ip-visits.js';
 
 export const analyticsEventsPath='/api/v1/analytics/events';
@@ -80,7 +81,7 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
   const db=createDatabase(config.databaseUrl,2,false,500);
   const contactDb=createDatabase(config.databaseUrl,1,false,250);
   const analytics=createAnalyticsStorage(db);
-  const writer=lane(), reader=lane(), contactWriter=lane(), trafficReader=lane();
+  const writer=lane(), reader=lane(), contactWriter=lane(), trafficReader=lane(), adSourcesReader=lane();
   const runtimeQuality={acceptedBatches:0,rejectedBatches:0,rateLimitedBatches:0,unavailableBatches:0,since:new Date().toISOString()};
   const contactQuality={configured:config.analyticsOrigins.length>0,
     accepted:0,rejected:0,rateLimited:0,unavailable:0,since:runtimeQuality.since};
@@ -129,7 +130,7 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
     }
     await writer.run(async()=>{
       acceptedBatches++;
-      const quality=await analytics.ingest((request.body as {events:AnalyticsEvent[]}).events,config.externalCatalog,analyticsContext(request,config));
+      const quality=await analytics.ingest((request.body as {events:AnalyticsEvent[]}).events,config.externalCatalog,analyticsContext(request,config),config.analyticsAdSourcesEnabled);
       if(quality.duplicates||quality.dropped)app.log.info(quality,'Analytics event decisions');
     });
     return reply.code(202).send(envelope({accepted:true as const},request));
@@ -156,7 +157,7 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
     }
     const counted=await contactWriter.run(()=>{
       contactWrites++;
-      return countContact(contactDb,request.body as AnalyticsContactCountRequest,config.externalCatalog);
+      return countContact(contactDb,request.body as AnalyticsContactCountRequest,config.externalCatalog,config.analyticsAdSourcesEnabled);
     });
     if(!counted)throw new ApiError(404,'NOT_FOUND','Resource is not available.');
     return reply.code(204).send();
@@ -190,6 +191,19 @@ export function registerAnalyticsRoutes(app:FastifyInstance,config:Config,isAdmi
       throw new ApiError(400,'INVALID_REQUEST','Report dates cannot extend beyond today in Asia/Shanghai.');
     return envelope(await trafficReader.run(()=>getAnalyticsTraffic(db,query,{...contactQuality},undefined,
       query.include==='unique-ip-visits'?ipVisitQuality():undefined,config.externalCatalog)),request);
+  });
+  app.get('/api/v1/admin/analytics/ad-sources',{
+    schema:{tags:['admin','analytics'],security:[{staffSession:[]}],operationId:'getAnalyticsAdSources',
+      querystring:AnalyticsAdSourcesQuerySchema,response:{200:AnalyticsAdSourcesResponseSchema,...errorResponses}},
+  },async request=>{
+    if(!isAdmin(request))throw new ApiError(403,'FORBIDDEN','Administrator permission is required.');
+    const query=request.query as AnalyticsAdSourcesQuery;
+    if(query.endDate>localDate.format())
+      throw new ApiError(400,'INVALID_REQUEST','Report dates cannot extend beyond today in Asia/Shanghai.');
+    if(!config.analyticsAdSourcesEnabled)return envelope({
+      timeZone:'Asia/Shanghai' as const,...query,collectionStartedAt:null,coverage:'not_collected' as const,items:[],
+    },request);
+    return envelope(await adSourcesReader.run(()=>getAdSources(db,query)),request);
   });
   return analytics;
 }
