@@ -449,12 +449,25 @@ test('an ordered prefix of archived public prices can publish before slower supp
   feed=scope.map((vehicleId,i)=>({id:1000+i,source:'che168',vehicleId,type:'new',at}));
   await sync.receiveDelta();assert.equal(await sync.applyEvents(),scope.length);
   await setTurn(1);
-  assert.equal(await sync.details(),scope.length);
+  // The materialization budget applies per round, including fixture setup.
+  let materialized=0;
+  for(let round=1;round<=scope.length&&materialized<scope.length;round++){
+   const observationStart=observations.length;
+   const completed=await sync.details();
+   const slice=observations.slice(observationStart).find(item=>item.event==='external.full_sync.materialization_slice');
+   assert.ok(completed>0,`Fixture detail round ${round} made no progress (${materialized}/${scope.length})`);
+   assert.equal(slice?.failed,0,`Fixture detail round ${round} failed to materialize a vehicle`);
+   materialized+=completed;
+  }
+  assert.equal(materialized,scope.length,'Fixture detail rounds must materialize the full scope');
   const publicIds=(await database.pool.query<{id:string;external_id:string}>(`SELECT id,external_id FROM external_listings
    WHERE provider='chinacarapi' AND platform_id='che168' AND external_id=ANY($1::text[])`,[scope])).rows;
+  assert.deepEqual(publicIds.map(row=>row.external_id).sort(),[...scope].sort(),'Fixture listings must match the source IDs');
+  assert.equal(new Set(publicIds.map(row=>row.id)).size,scope.length,'Fixture listings must have unique public IDs');
   const publicId=(id:string)=>`ext-${publicIds.find(row=>row.external_id===id)!.id}`;
   const inventory=new InventoryService(database,true);
-  assert.equal((await inventory.getPublic(publicId(prepared[0]!),'en','localized')).price.money?.amount,'70000.00');
+  for(const id of scope)
+   assert.equal((await inventory.getPublic(publicId(id),'en','localized')).price.money?.amount,'70000.00',`Fixture listing ${id} must be public at the starting price`);
 
   sourceAt=changedAt;price=65000;
   feed=[...[...prepared,missing].map((vehicleId,i)=>({id:2000+i,source:'che168' as const,vehicleId,type:'price' as const,at:changedAt})),
