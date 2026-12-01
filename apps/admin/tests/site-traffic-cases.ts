@@ -1,7 +1,8 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import {
-  AnalyticsOverviewResponseSchema, AnalyticsTrafficQuerySchema, AnalyticsTrafficResponseSchema,
-  type AnalyticsTraffic, type AnalyticsTrafficQuery,
+  AnalyticsAdSourcesQuerySchema, AnalyticsAdSourcesResponseSchema, AnalyticsOverviewResponseSchema,
+  AnalyticsTrafficQuerySchema, AnalyticsTrafficResponseSchema,
+  type AnalyticsAdSources, type AnalyticsAdSourcesQuery, type AnalyticsTraffic, type AnalyticsTrafficQuery,
 } from '@hd/contracts/analytics';
 import { envelope, error, installApi, reply, staff } from './api-fixture';
 import { select } from './ui-helpers';
@@ -14,6 +15,7 @@ const hour = 3_600_000;
 const shanghaiStart = (day: string) => Date.parse(`${day}T00:00:00+08:00`);
 const iso = (timestamp: number) => new Date(timestamp).toISOString();
 const endpoint = '/api/v1/admin/analytics';
+const adEndpoint = `${endpoint}/ad-sources`;
 const analyticsPage = '/admin/analytics';
 const vehicleId = '10000000-0000-4000-8000-000000000601';
 const supplierId = 'ext-10000000-0000-4000-8000-000000000602';
@@ -104,6 +106,18 @@ function trafficFixture(query: AnalyticsTrafficQuery, { earlierMissing = false, 
 
 type RouteTraffic = (route: Route, query: AnalyticsTrafficQuery) => void | Promise<void>;
 
+function adDates(route: Route) {
+  const request = route.request();
+  expect(request.method()).toBe('GET');
+  return AnalyticsAdSourcesQuerySchema.parse(Object.fromEntries(new URL(request.url()).searchParams));
+}
+
+function replyAds(route: Route, dates: AnalyticsAdSourcesQuery, report: Partial<AnalyticsAdSources> = {}) {
+  return reply(route, AnalyticsAdSourcesResponseSchema.parse(envelope({
+    timeZone: 'Asia/Shanghai', ...dates, coverage: 'not_collected', collectionStartedAt: null, items: [], ...report,
+  })));
+}
+
 async function installTraffic(page: Page, serve: RouteTraffic = (route, query) => reply(route, trafficFixture(query))) {
   await page.clock.setFixedTime(new Date(now));
   await installApi(page, { role: 'admin', permissions: [...staff.permissions, 'staff:manage'] });
@@ -113,6 +127,7 @@ async function installTraffic(page: Page, serve: RouteTraffic = (route, query) =
     const request = route.request();
     expect(request.method()).toBe('GET');
     const url = new URL(request.url());
+    if (url.pathname === adEndpoint) return replyAds(route, adDates(route));
     reads.push(url.pathname.split('/').at(-1)!);
     if (url.pathname !== `${endpoint}/traffic`) return reply(route, error('NOT_FOUND'), 404);
     const query = AnalyticsTrafficQuerySchema.parse(Object.fromEntries(url.searchParams));
@@ -127,6 +142,7 @@ const visits = (page: Page) => page.getByRole('region', { name: '官网访问量
 const statistic = (scope: Page | Locator, title: string) => scope.locator('.ant-statistic').filter({ hasText: title }).locator('.ant-statistic-content');
 const trend = (page: Page, metric: string, interval = '每日') => page.getByRole('figure', { name: `${metric}${interval}趋势`, exact: true });
 const rank = (page: Page, identifier: string) => page.getByRole('row').filter({ hasText: identifier }).getByRole('cell').first();
+const ads = (page: Page) => page.getByRole('region', { name: '广告来源排行', exact: true });
 
 async function expectNoDocumentUi(page: Page) {
   await expect(page.getByText('HTML 文档请求', { exact: true })).toHaveCount(0);
@@ -244,6 +260,75 @@ test('website traffic links only to eligible Chinese public vehicle detail in a 
   expect(reads).toEqual(['traffic']);
 });
 
+test('website traffic ad sources use the selected Shanghai dates and preserve unknown counts', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installTraffic(page);
+  const requests: AnalyticsAdSourcesQuery[] = [];
+  let held: Route | undefined;
+  await page.route(`**${adEndpoint}?*`, route => {
+    const query = adDates(route);
+    requests.push(query);
+    if (query.endDate === previousDate) {
+      if (!held) { held = route; return; }
+      return replyAds(route, query, { collectionStartedAt: iso(shanghaiStart(trafficDate)) });
+    }
+    return replyAds(route, query, {
+      coverage: 'partial', collectionStartedAt: iso(shanghaiStart(trafficDate)),
+      items: [{ adCode: 'S09', landingVisits: 1200, detailViews: 5, whatsappClicks: 0, telegramClicks: null }],
+    });
+  });
+  await page.goto(analyticsPage);
+  const panel = ads(page);
+  await expect(panel.getByRole('columnheader')).toHaveText(['广告编号', '到站访问数', '车辆详情浏览', 'WhatsApp 点击', 'Telegram 点击']);
+  await expect(panel.getByRole('row').filter({ hasText: 'S09' }).getByRole('cell')).toHaveText(['S09', '1,200', '5', '0', '未采集']);
+  await expect(panel.getByText(/同一 IP、同一广告.*60 分钟/)).toBeVisible();
+  await expect(panel.getByText(/采集开始时间.*2026\/11\/21.*00:00.*北京时间/)).toBeVisible();
+  await expect(panel.getByText('所选期间采集不完整，显示已记录的数据。')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.getByText('昨日', { exact: true }).click();
+  await expect(panel.getByText('正在读取广告来源排行…')).toBeVisible();
+  await expect(panel.getByText('S09', { exact: true })).toHaveCount(0);
+  await expect.poll(() => held !== undefined).toBe(true);
+  await page.getByText('今日', { exact: true }).click();
+  await expect(page.getByText(`统计范围　${trafficDate} 至 ${trafficDate}（北京时间）`, { exact: true })).toBeVisible();
+  expect(requests).toHaveLength(2);
+  await replyAds(held!, { startDate: previousDate, endDate: previousDate }, { collectionStartedAt: iso(shanghaiStart(trafficDate)) });
+  await expect(panel.getByText('S09', { exact: true })).toBeVisible();
+  await page.getByText('昨日', { exact: true }).click();
+  await expect(panel.getByText('所选期间未采集广告来源数据')).toBeVisible();
+  expect(requests).toEqual([
+    { startDate: '2026-11-15', endDate: trafficDate }, { startDate: previousDate, endDate: previousDate },
+    { startDate: trafficDate, endDate: trafficDate }, { startDate: previousDate, endDate: previousDate },
+  ]);
+});
+
+test('website traffic keeps overview available when ad sources are unavailable and can retry', async ({ page }) => {
+  await installTraffic(page);
+  let adReads = 0;
+  await page.route(`**${adEndpoint}?*`, route => {
+    const query = adDates(route);
+    adReads++;
+    if (adReads === 1) return reply(route, error('NOT_FOUND'), 404);
+    if (adReads === 2) return reply(route, error('SERVICE_UNAVAILABLE'), 503);
+    if (adReads === 3) return replyAds(route, { startDate: previousDate, endDate: previousDate });
+    return replyAds(route, query, { coverage: 'complete', collectionStartedAt: iso(shanghaiStart(firstVisitDay)) });
+  });
+  await page.goto(analyticsPage);
+  const panel = ads(page);
+  await expect(panel.getByText('广告来源排行暂不可用', { exact: true })).toBeVisible();
+  const retry = panel.getByRole('button', { name: '重试广告来源排行', exact: true });
+  await retry.click();
+  await expect(panel.getByText('广告来源排行读取失败', { exact: true })).toBeVisible();
+  await expect(statistic(visits(page), '官网访问量')).toHaveText('6');
+  await retry.click();
+  await expect(panel.getByText('服务返回的广告统计日期与当前选择不一致。', { exact: true })).toBeVisible();
+  await retry.click();
+  await expect(panel.getByText('所选期间暂无广告来源记录', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /刷新$/ }).click();
+  await expect.poll(() => adReads).toBe(5);
+  await expect(panel.getByText('所选期间暂无广告来源记录', { exact: true })).toBeVisible();
+});
+
 test('website traffic loads its chunk on entry and recovers a failed load within the workspace', async ({ page }) => {
   await installTraffic(page, (route, query) => reply(route, trafficFixture({ ...query, include: undefined })));
   const pattern = /\/admin\/assets\/site-analytics-page-[^/]+\.js$/;
@@ -303,6 +388,12 @@ test('website traffic pages server-ranked vehicles by total, WhatsApp and Telegr
     if (query.rankBy === 'total' && query.page === 2) { deferredPage = { route, query }; return; }
     return reply(route, trafficFixture(query, { vehicles }));
   });
+  const adReads: string[] = [];
+  await page.route(`**${adEndpoint}?*`, route => {
+    adReads.push(route.request().url());
+    const query = adDates(route);
+    return replyAds(route, query);
+  });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(analyticsPage);
   const staffLink = page.getByRole('link', { name: '合成自录车', exact: true });
@@ -347,6 +438,7 @@ test('website traffic pages server-ranked vehicles by total, WhatsApp and Telegr
     ['total', 1, 20], ['total', 2, 20], ['whatsapp', 1, 20], ['whatsapp', 2, 20], ['telegram', 1, 20], ['telegram', 2, 20],
   ]);
   expect(reads).toEqual(Array.from({ length: 6 }, () => 'traffic'));
+  expect(adReads).toHaveLength(1);
 });
 
 test('website traffic loads the session report only when chosen and falls back to the old overview on 404', async ({ page }) => {
