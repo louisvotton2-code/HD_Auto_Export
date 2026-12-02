@@ -32,7 +32,7 @@ import {
   type StoredCalculatorDraft,
 } from '../application/draft';
 import { convertImportAmountToUsd } from '../application/display-currency';
-import { normalizePageInput, usesAssessedPrice } from '../application/page-input';
+import { normalizePageInput, usesAssessedPrice, showsEuroRate, usesEngineDisplacement } from '../application/page-input';
 import { calculatorErrorKey, calculatorReasonKey } from '../application/calculator-status';
 import { needsTajikTariffInputs, tajikDocumentedManufactureYear, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
 import { getCopyQuoteFacts, type CopyQuoteText } from '../application/copy-quote';
@@ -41,7 +41,7 @@ import { FeeLine } from './fee-line';
 import { ResultStamp } from './result-stamp';
 import { ManufactureRangeResult } from './manufacture-range-result';
 import { useCalculatorCompletion } from './use-calculator-completion';
-import { formatFeeFormula, formatMethodParameters } from '../application/fee-presentation';
+import { feeLabelKey, formatFeeFormula, formatMethodParameters } from '../application/fee-presentation';
 import type { CalculationLine } from '../core/types';
 import {
   deriveRates,
@@ -207,7 +207,7 @@ export function CalculatorPage({
   }
   const isElectric = input.powertrain === 'bev';
   const needsTajikTariff = needsTajikTariffInputs(country.code, input.powertrain);
-  const needsDisplacement = !isElectric && !(country.code === 'KG' && input.powertrain === 'erev');
+  const needsDisplacement = usesEngineDisplacement(country.code, input.powertrain);
   const fuelGroup = !input.powertrain ? null : isElectric
     ? 'electric'
     : ['hev', 'phev', 'erev'].includes(input.powertrain)
@@ -289,10 +289,12 @@ export function CalculatorPage({
     setAdvanced(true);
     setExpandedFees(new Set());
   }
-  function feeLabel(id: string) {
+  function feeLabel(line: CalculationLine) {
+    const id = feeLabelKey(line);
     return tf(
       [
         'duty',
+        'byUnifiedDuty',
         'customsFee',
         'recycling',
         'excise',
@@ -337,12 +339,12 @@ export function CalculatorPage({
         .map(fact => `${quoteText(fact.label)}: ${quoteText(fact.value)}`),
       t('costBreakdown'),
       ...quote.lines.flatMap(line => [
-        `${feeLabel(line.id)}: ${format(line.amount)} ${quote.currency} (${usdText(line.amount)})`,
+        `${feeLabel(line)}: ${format(line.amount)} ${quote.currency} (${usdText(line.amount)})`,
         methodText(line), `${td('formula')}: ${formulaText(line)}`,
       ]),
       `${t('importTotal')}: ${format(quote.total!)} ${quote.currency} (${usdText(quote.total!)})`,
       ...(quote.additionalCosts.length ? [t('additionalCostsTitle'), ...quote.additionalCosts.flatMap(line => [
-        `${feeLabel(line.id)}: ${format(line.amount)} ${quote.currency} (${usdText(line.amount)})`,
+        `${feeLabel(line)}: ${format(line.amount)} ${quote.currency} (${usdText(line.amount)})`,
         methodText(line), `${td('formula')}: ${formulaText(line)}`,
       ])] : []),
       ...quote.assumptions.map(key => ta(key)),
@@ -355,7 +357,9 @@ export function CalculatorPage({
       : describe(normalized, result);
     const text = [
       `${siteConfig.name} · ${tc(country.code)}`,
-      ...(scopeLabel ? [scopeLabel] : []),
+      ...(country.code === 'BY'
+        ? [t('byPersonalScope'), ...(input.powertrain === 'erev' ? [t('bySeriesEligibility')] : [])]
+        : scopeLabel ? [scopeLabel] : []),
       ...quotes,
       ...(tajikElectricRange ? [rangeCopy.tajikElectricAge] : manufactureNote ? [manufactureNote.lead + manufactureNote.period] : []),
       t('usdReferenceHint'),
@@ -481,7 +485,7 @@ export function CalculatorPage({
             <div className="card-heading">
               <div>
                 <h2 id="form-title">{t('simpleFormTitle')}</h2>
-                <p>{t('defaultsReady')}</p>
+                <p>{t(country.code === 'BY' ? 'byPersonalScope' : 'defaultsReady')}</p>
               </div>
               <button type="button" className="reset-button" onClick={reset} disabled={!ready}>
                 <Icon name="refresh" size={14} />
@@ -492,7 +496,7 @@ export function CalculatorPage({
               {country.needsPrice && (
                 <div className="price-row">
                   {field('price', t(usesAssessedPrice(country.code, input.powertrain) ? 'tjCustomsValue' : 'price'), {
-                    note: country.code === 'TJ' ? t('tjCustomsValueHelp') : undefined,
+                    note: country.code === 'BY' ? t('byCustomsValueHelp') : country.code === 'TJ' ? t('tjCustomsValueHelp') : undefined,
                     children: (
                       <select
                         aria-label={t('currency')}
@@ -547,6 +551,7 @@ export function CalculatorPage({
                   ))}
                 </div>
               </fieldset>
+              {country.code === 'BY' && input.powertrain === 'erev' && <p className="condition-help">{t('bySeriesEligibility')}</p>}
               {country.code === 'UZ' && (
                 <div className="form-field condition-field">
                   <label htmlFor="condition">{t('condition')}</label>
@@ -642,7 +647,7 @@ export function CalculatorPage({
                       field('transactionRate', t('transactionRate'), {
                         unit: `${country.currency}/${input.currency}`,
                       })}
-                    {country.needsEuroRate && (country.code !== 'TJ' || needsTajikTariff) &&
+                    {showsEuroRate(country, input.powertrain) &&
                       field('euroRate', t('euroRate'), { unit: `${country.currency}/EUR` })}
                     {country.needsUsdRate &&
                       input.currency !== 'USD' &&
@@ -738,7 +743,7 @@ export function CalculatorPage({
                       <FeeLine
                         key={line.id}
                         line={line}
-                        label={feeLabel(line.id)}
+                        label={feeLabel(line)}
                         amount={format(line.amount)}
                         usd={usdText(line.amount)}
                         currency={result.currency}
@@ -780,7 +785,7 @@ export function CalculatorPage({
                         <FeeLine
                           key={line.id}
                           line={line}
-                          label={feeLabel(line.id)}
+                          label={feeLabel(line)}
                           amount={format(line.amount)}
                           usd={usdText(line.amount)}
                           currency={result.currency}

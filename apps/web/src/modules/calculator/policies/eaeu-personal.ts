@@ -29,15 +29,15 @@ export function throughEaeuAnniversary(facts: ReferencePolicyFacts, years: numbe
 
 /** Decision 107, Annex 2 table 2; article 267 excludes separately stated freight/insurance. */
 export function personalCombustionDuty(
-  country: 'RU' | 'KG' | 'AM' | 'KZ',
+  country: 'RU' | 'KG' | 'AM' | 'KZ' | 'BY',
   facts: ReferencePolicyFacts,
 ): CalculationLine {
   const { input } = facts;
   const cc = new Amount(input.displacementCc);
   const euroRate = new Amount(input.euroRate);
-  const value = new Amount(input.price).mul(input.transactionRate);
-  const decimals = country === 'KG' ? 2 : 0;
+  const decimals = country === 'KG' || country === 'BY' ? 2 : 0;
   if (throughEaeuAnniversary(facts, 3)) {
+    const value = new Amount(input.price).mul(input.transactionRate);
     const euroValue = value.div(euroRate);
     const [, rate, minimum] = valueBands.find(([limit]) => euroValue.lte(limit))!;
     const charge = Amount.max(value.mul(rate), cc.mul(minimum).mul(euroRate));

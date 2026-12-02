@@ -9,6 +9,7 @@ import type { ManufactureRangeCalculation, ManufactureQuoteScenario } from '../a
 import { januaryRangeNote, manufactureRangeCopy } from '../application/manufacture-range-copy';
 import { convertImportAmountToUsd } from '../application/display-currency';
 import type { ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
+import { feeLabelKey } from '../application/fee-presentation';
 import { FeeLine } from './fee-line';
 import styles from './manufacture-range-result.module.css';
 
@@ -41,7 +42,7 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
     const allExpanded = allIds.length > 0 && allIds.every(id => expanded.has(id));
     const renderFee = (line: typeof result.lines[number], additional = false) => {
       const id = feeId(line, additional);
-      return <FeeLine key={id} line={line} label={tf(line.id)} amount={format(line.amount)} usd={usd(scenario, line.amount)}
+      return <FeeLine key={id} line={line} label={tf(feeLabelKey(line))} amount={format(line.amount)} usd={usd(scenario, line.amount)}
         currency={result.currency} detailsId={id} expanded={expanded.has(id)} additional={additional}
         onToggle={() => setExpanded(previous => {
           const next = new Set(previous);

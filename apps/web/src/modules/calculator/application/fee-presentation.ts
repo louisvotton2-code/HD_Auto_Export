@@ -1,6 +1,11 @@
 import { Amount } from '../core/decimal';
 import type { CalculationLine } from '../core/types';
 
+export function feeLabelKey(line: CalculationLine): string {
+  return line.method?.key === 'BY.unifiedYoung' || line.method?.key === 'BY.unifiedUsed'
+    ? 'byUnifiedDuty' : line.id;
+}
+
 const numeric = /^-?\d+(?:\.\d+)?$/;
 
 function numberText(value: string, locale: string, precision: number) {

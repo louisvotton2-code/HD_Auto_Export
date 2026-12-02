@@ -11,6 +11,7 @@ const destinations = [
   'albania',
   'tajikistan',
   'turkmenistan',
+  'belarus',
 ] as const;
 
 for (const locale of ['zh', 'en', 'ru'] as const) {
@@ -96,7 +97,7 @@ test('home and calculator entries remain usable with JavaScript disabled', async
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   await page.goto('/zh/calculator/');
   const countryChoices = page.locator('main').getByRole('navigation');
-  await expect(countryChoices.getByRole('link')).toHaveCount(9);
+  await expect(countryChoices.getByRole('link')).toHaveCount(10);
   const calculatorLink = countryChoices.getByRole('link', { name: '俄罗斯', exact: true });
   await expect(calculatorLink).toHaveAttribute('href', '/zh/calculator/russia/');
   await expect(countryChoices.getByRole('link', { name: '哈萨克斯坦', exact: true })).toHaveAttribute('href', '/zh/calculator/kazakhstan/');

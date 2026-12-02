@@ -125,6 +125,13 @@ export function getResultStamp(
         subtitle: text('acceptedValue'),
         condition: text(charged('luxuryOnce') ? 'annualTaxExtra' : 'registrationIncluded'),
       };
+    case 'BY':
+      return {
+        ...base, tone: electric ? 'blue' : 'gold',
+        title: text(electric ? 'electricSchedule' : input.powertrain === 'erev' ? 'commonTariff' : 'personalTariff'),
+        subtitle: personalAge(),
+        condition: electric ? text(charged('vat') ? 'vat20' : 'vatExempt') : propulsion,
+      };
     case 'TJ':
     case 'TM':
       return {

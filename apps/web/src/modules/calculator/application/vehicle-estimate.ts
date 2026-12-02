@@ -84,7 +84,7 @@ export function retargetVehicleEstimateDraft(
   vehicle: VehicleEstimateSource,
 ): VehicleEstimateDraft {
   let price = input.price;
-  if (input.country === 'TJ' && country !== 'TJ') {
+  if ((input.country === 'TJ' || input.country === 'BY') && country !== input.country) {
     const published = vehicleTransactionPrice(vehicle);
     price = published.currency === input.currency
       ? published.price

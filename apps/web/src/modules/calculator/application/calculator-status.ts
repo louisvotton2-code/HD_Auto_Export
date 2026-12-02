@@ -16,6 +16,7 @@ const reasons: Record<string, string> = {
   kz_declaration_review: 'kz_declaration_review',
   uz_age_boundary: 'uz_age_boundary',
   uz_classification_review: 'uz_classification_review',
+  by_rule_date_outside_reference: 'by_date_pending',
   tj_age_limit: 'tj_age_limit',
   tj_electric_age_review: 'tj_electric_age_review',
   tj_rule_date_outside_reference: 'tj_year_pending',

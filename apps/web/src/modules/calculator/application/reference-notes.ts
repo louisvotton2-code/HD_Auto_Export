@@ -1,3 +1,4 @@
+import { BY_REFERENCE_SOURCE } from '../policies/by/reference';
 import type { CalculationInput, CountryCode } from '../core/types';
 import { ageInMonths, parseCustomsDate, parseManufactureMonth } from '../core/dates';
 import { applyDocumentedYear } from '../core/documented-facts';
@@ -12,6 +13,7 @@ const baseNotes: Record<CountryCode, readonly string[]> = {
   KG: ['KG.exchange', 'KG.excluded'],
   AL: ['AL.personalScope', 'AL.luxury', 'AL.exchange', 'AL.excluded'],
   TJ: ['TJ.scope', 'TJ.value', 'TJ.vat', 'TJ.ev'],
+  BY: ['BY.scope', 'BY.unified', 'BY.electric', 'BY.fees', 'BY.exchange'],
   TM: ['TM.scope', 'TM.value', 'TM.hybrids', 'TM.admission'],
 };
 
@@ -24,6 +26,7 @@ const primarySources: Record<CountryCode, string> = {
   KG: 'https://docs.eaeunion.org/documents/317/8824/',
   AL: 'https://www.dogana.gov.al/english/c/179/customs-clearance-of-vehicles',
   TJ: 'https://mmih.adlia.tj/Search/DocumentView?DocumentId=169398',
+  BY: BY_REFERENCE_SOURCE,
   TM: 'https://www.customs.gov.tm/index.php/ru/customs-info/customs-fees/duties',
 };
 
@@ -40,6 +43,17 @@ const additionalSources = {
     { name: '2026', url: 'https://jumhuriyat.tj/7201-onuni-umurii-toikiston-dar-borai-bueti-davlatii-umurii-toikiston-baroi-soli-2026.html' },
     { name: '№ 2347', url: 'https://jumhuriyat.tj/9525-onuni-umurii-toikiston-dar-borai-bueti-davlatii-umurii-toikiston-baroi-soli-2027.html' },
   ],
+  BY: [
+    { name: 'customs.gov.by', url: primarySources.BY },
+    { name: '№ 107', url: 'https://eec.eaeunion.org/upload/medialibrary/48d/754bnati3u804penijmb0h866e5g6cng/Prilozhenie-2_107.pdf#page=5' },
+    { name: '№ 74', url: 'https://docs.eaeunion.org/documents/315/3038/' },
+    { name: '№ 81', url: 'https://docs.eaeunion.org/upload/iblock/4ea/8apjsw330wr43q8t6hy9jgiieacklrb3/Reshenie-Kollegii-_-81-ot-23-sentyabrya-2025-g.pdf#page=5' },
+    { name: '№ 443', url: 'https://pravo.by/document/?guid=3871&p0=P30600443' },
+    { name: '№ 195', url: 'https://nalog.gov.by/news/35105/' },
+    { name: '№ 428', url: 'https://president.gov.by/ru/documents/ukaz-no-428-ot-11-dekabra-2025-g' },
+    { name: '№ 111', url: 'https://docs.eaeunion.org/documents/447/10407/' },
+    { name: 'НБРБ', url: 'https://www.nbrb.by/statistics/rates/ratesdaily' },
+  ],
   TM: [
     { name: '61', url: primarySources.TM },
     { name: '119', url: 'https://mejlis.gov.tm/single-code/10?lang=ru' },
@@ -50,7 +64,7 @@ const additionalSources = {
 };
 
 export function getCountryOfficialSources(country: CountryCode) {
-  return country === 'TJ' || country === 'TM' ? additionalSources[country] : [];
+  return country === 'TJ' || country === 'TM' || country === 'BY' ? additionalSources[country] : [];
 }
 
 export function getCountryReferenceUrl(country: CountryCode): string {

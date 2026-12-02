@@ -45,6 +45,7 @@ const countryCapabilities = {
   KZ: { needsEuroRate: true },
   TJ: { personalReference: true, needsEuroRate: true, needsUsdRate: true },
   TM: { personalReference: true, needsUsdRate: true, needsSteering: true },
+  BY: { personalReference: true, needsEuroRate: true },
   RU: { personalReference: true, needsPower: true, needsEuroRate: true },
   GE: { needsPrice: false, needsSteering: true },
   AM: { personalReference: true, needsEuroRate: true, needsFreight: true },
@@ -52,7 +53,7 @@ const countryCapabilities = {
 } satisfies Record<CountryCode, Partial<CountryCapabilities>>;
 
 const countryFlags = {
-  KG: '🇰🇬', UZ: '🇺🇿', KZ: '🇰🇿', TJ: '🇹🇯', TM: '🇹🇲',
+  KG: '🇰🇬', UZ: '🇺🇿', KZ: '🇰🇿', TJ: '🇹🇯', TM: '🇹🇲', BY: '🇧🇾',
   RU: '🇷🇺', GE: '🇬🇪', AM: '🇦🇲', AL: '🇦🇱',
 } satisfies Record<CountryCode, string>;
 
