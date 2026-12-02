@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { fillNumericDate } from './helpers/numeric-date';
+import { resetPublicFixture, setPublicFixtureState } from './helpers/public-fixture';
+import { chooseVehicleDestination } from './helpers/vehicle-destination';
 
 const destinations = ['kyrgyzstan', 'uzbekistan', 'kazakhstan', 'tajikistan', 'turkmenistan', 'russia', 'georgia', 'armenia', 'albania'];
 test.beforeEach(async ({ page }) => {
@@ -36,8 +38,12 @@ test('Tajikistan prefills editable fuel tariff references and retains an overrid
   await expect(page.locator('#tjExciseMinimum')).toHaveValue('0.20');
   await expect(page.getByLabel('海关计税价值', { exact: true })).toHaveValue('25000');
   await expect(page.locator('#freight, #insurance')).toHaveCount(0);
-  await expect(page.getByRole('link', { name: '官方来源 · № 470' })).toHaveAttribute('href', 'https://new.edavlat.tj/api/files_storage/3467');
+  await expect(page.getByRole('link', { name: '官方来源 · № 470' })).toHaveAttribute('href', 'https://mmih.tj/search/DownloadFile?filepath=149344');
   await expect(page.getByRole('link', { name: '官方来源 · № 335' })).toHaveAttribute('href', 'https://mmih.adlia.tj/Search/DocumentView?DocumentId=169398');
+  await page.getByLabel('海关计税价值', { exact: true }).fill('20000');
+  await page.locator('#transactionRate').fill('10');
+  await expect(page.getByTestId('total')).toContainText('96,322.48');
+  await expect(page.getByTestId('total-usd')).toContainText('9,632.25 USD');
   await page.locator('#tjExciseMinimum').fill('');
   await expect(page.getByTestId('total')).toHaveCount(0);
   await page.locator('#tjExciseMinimum').fill('0.25');
@@ -54,4 +60,70 @@ test('Turkmenistan shows an ordinary amount and withholds a total for a restrict
   await fillNumericDate(page.locator('main'), 'manufactureDate', '2021-01');
   await expect(page.getByTestId('total')).toHaveCount(0);
   await expect(page.locator('#calculation-result')).toContainText('5 个日历年');
+});
+
+test('Tajikistan month-only electric anniversary scenarios agree in vehicle detail and standalone', async ({ page }) => {
+  await page.goto('/zh/cars/fixture_car_1/');
+  const detail = page.getByTestId('vehicle-import-estimate');
+  const picker = detail.getByTestId('vehicle-destination-picker');
+  await expect(picker).not.toHaveAttribute('aria-disabled', 'true');
+  await picker.click();
+  await detail.locator('[data-country-option="TJ"]').click();
+  await detail.locator('select[name="currency"]').selectOption('USD');
+  await detail.locator('[name="price"]').fill('20000');
+  await detail.locator('[name="transactionRate"]').fill('10');
+  await detail.locator('select[name="powertrain"]').selectOption('petrol');
+  await detail.locator('[name="euroRate"]').fill('');
+  await detail.locator('select[name="powertrain"]').selectOption('bev');
+  await fillNumericDate(detail, 'customsDate', '2027-01-23');
+  await fillNumericDate(detail, 'manufactureDate', '2026-01');
+  await expect(detail.locator('[name="manufactureDateDay"]')).toHaveCount(0);
+  await expect(detail.getByTestId('manufacture-range-total')).toContainText(/12,364(?:\.00)? – 94,211\.32 TJS/);
+  await expect(detail.getByTestId('inline-estimate-total')).toHaveCount(0);
+  await detail.getByTestId('vehicle-full-calculator').click();
+
+  await expect(page).toHaveURL(/\/zh\/calculator\/tajikistan\//);
+  await expect(page.locator('[data-numeric-date="manufactureDate"] [name="manufactureDate"]')).toHaveValue('2026-01');
+  await expect(page.locator('[name="manufactureDateDay"]')).toHaveCount(0);
+  await expect(page.getByTestId('manufacture-range-total')).toContainText(/12,364(?:\.00)? – 94,211\.32 TJS/);
+  const taxed = page.locator('[data-range-scenario="maximum"]');
+  await taxed.locator('summary').click();
+  await expect(taxed).toContainText('出厂超过一年（按普通税率）');
+  await taxed.getByRole('button', { name: '全部展开' }).click();
+  await expect(taxed).toContainText('2027 年的 13%');
+  await expect(taxed).toContainText('每单位为 81 TJS');
+  await fillNumericDate(page, 'manufactureDate', '2026-02');
+  await expect(page.getByTestId('total')).toContainText(/12,364(?:\.00)?\s*TJS/);
+  await fillNumericDate(page, 'manufactureDate', '2012-12');
+  await expect(page.getByTestId('result-status')).toContainText('2013');
+  await expect(page.getByTestId('total')).toHaveCount(0);
+});
+
+test('Tajikistan uses only the production year published on vehicle detail', async ({ page, request }) => {
+  test.skip(!process.env.PUBLIC_FIXTURE_API_URL, 'Requires isolated public data fixtures.');
+  await resetPublicFixture(request);
+  try {
+    await setPublicFixtureState(request, { estimateDocumentary: true });
+    await page.goto('/zh/cars/fixture_car_22/');
+    const estimate = page.getByTestId('vehicle-import-estimate');
+    await chooseVehicleDestination(estimate, 'TJ');
+    await estimate.locator('select[name="currency"]').selectOption('USD');
+    await estimate.locator('[name="price"]').fill('20000');
+    await estimate.locator('[name="transactionRate"]').fill('10');
+    await expect(estimate.locator('[name="manufactureDate"]')).toHaveValue('');
+    await expect(estimate).toContainText('已知生产年份为 2023');
+    await expect(estimate.getByTestId('inline-estimate-total')).toContainText(/96,322\.48\s*TJS/);
+    await expect(estimate.getByTestId('manufacture-range-total')).toHaveCount(0);
+    await estimate.getByTestId('vehicle-full-calculator').click();
+    await expect(page).toHaveURL(/\/zh\/calculator\/tajikistan\//);
+    await expect(page.getByTestId('total')).toContainText(/96,322\.48\s*TJS/);
+
+    await page.goto('/zh/cars/fixture_car_23/');
+    await expect(estimate).toHaveAttribute('data-country', 'TJ');
+    await expect(estimate.getByTestId('inline-estimate-status')).toContainText('2013');
+    await expect(estimate.getByTestId('inline-estimate-total')).toHaveCount(0);
+    await expect(estimate.getByTestId('manufacture-range-total')).toHaveCount(0);
+  } finally {
+    await resetPublicFixture(request);
+  }
 });

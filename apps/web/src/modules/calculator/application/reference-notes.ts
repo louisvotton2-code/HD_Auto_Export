@@ -29,11 +29,16 @@ const primarySources: Record<CountryCode, string> = {
 
 const additionalSources = {
   TJ: [
-    { name: '№ 470', url: 'https://new.edavlat.tj/api/files_storage/3467' },
+    { name: '№ 470', url: 'https://mmih.tj/search/DownloadFile?filepath=149344' },
     { name: '№ 335', url: primarySources.TJ },
     { name: '№ 1844', url: 'https://andoz.tj/docs/kodex/Tax-Code__17_12_2025-RT_ru.pdf' },
     { name: '№ 472', url: 'https://tajtrade.tj/media/%E2%84%96472%20%D0%BE%D1%82%2002.12.2005%D0%B3..pdf' },
+    { name: '№ 205', url: 'https://mmih.adlia.tj/SEARCH/DocumentView?DocumentId=148078' },
     { name: '№ 476', url: 'https://www.andoz.tj/docs/postanovleniya-pravitelstvo/Qaror_476_2025_tj.pdf' },
+    { name: '№ 355', url: 'https://tajtrade.tj/media/%D0%9F%D0%9F%D0%A0%D0%A2%20355.pdf' },
+    { name: 'Art. 345', url: 'https://mmih.tj/SEARCH/DocumentView?DocumentId=168028' },
+    { name: '2026', url: 'https://jumhuriyat.tj/7201-onuni-umurii-toikiston-dar-borai-bueti-davlatii-umurii-toikiston-baroi-soli-2026.html' },
+    { name: '№ 2347', url: 'https://jumhuriyat.tj/9525-onuni-umurii-toikiston-dar-borai-bueti-davlatii-umurii-toikiston-baroi-soli-2027.html' },
   ],
   TM: [
     { name: '61', url: primarySources.TM },

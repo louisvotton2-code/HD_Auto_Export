@@ -100,8 +100,9 @@ export function parseVehicleEstimateSeed(value: unknown): VehicleEstimateSeed | 
     || !['', 'new', 'used'].includes(String(input.condition))) return null;
   for (const field of ['price', 'displacementCc', 'powerHp', 'freight', 'insurance'] as const)
     if (input[field] !== '' && !decimal(input[field])) return null;
-  for (const field of ['transactionRate', 'euroRate', 'usdRate'] as const)
-    if (!decimal(input[field], true)) return null;
+  const unusedTajikEuroRate = input.country === 'TJ' && input.powertrain === 'bev' && input.euroRate === '';
+  if (!decimal(input.transactionRate, true) || !decimal(input.usdRate, true)
+    || (!unusedTajikEuroRate && !decimal(input.euroRate, true))) return null;
   if ((input.manufactureDate !== '' && !parseManufactureMonth(input.manufactureDate as string))
     || (!(editedDate && input.customsDate === '') && !parseCustomsDate(input.customsDate as string))) return null;
   if (hasEstimate && !readManufactureEstimate(value.manufactureEstimate, input.manufactureDate)) return null;

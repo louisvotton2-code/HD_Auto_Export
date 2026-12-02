@@ -18,6 +18,7 @@ const reasons: Record<string, string> = {
   uz_classification_review: 'uz_classification_review',
   tj_age_limit: 'tj_age_limit',
   tj_electric_age_review: 'tj_electric_age_review',
+  tj_rule_date_outside_reference: 'tj_year_pending',
   tm_age_limit: 'tm_age_limit',
   tm_steering_limit: 'tm_steering_limit',
   tm_displacement_review: 'tm_displacement_review',

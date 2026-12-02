@@ -67,6 +67,21 @@ describe('explicit vehicle calculator fragment handoff', () => {
       .toEqual({ ...value.input, price: vehiclePrice });
   });
 
+  it('carries TJ electric-car inputs even after the unused EUR rate was cleared', () => {
+    const value = seed();
+    value.input = {
+      ...retargetVehicleEstimateDraft(value.input, 'TJ', value.rates, makePublicVehicleFixture()),
+      powertrain: 'bev', euroRate: '', price: '20000', manufactureDate: '2025-11',
+    };
+    const fragment = createVehicleEstimateFragment(value);
+    expect(fragment).not.toBeNull();
+    expect(readVehicleEstimateFragment(fragment!, 'TJ')?.seed.input).toMatchObject({
+      powertrain: 'bev', price: '20000', manufactureDate: '2025-11', euroRate: '',
+    });
+    expect(parseVehicleEstimateSeed({ ...value, input: { ...value.input, euroRate: 'bad' } })).toBeNull();
+    expect(parseVehicleEstimateSeed({ ...value, input: { ...value.input, powertrain: 'petrol' } })).toBeNull();
+  });
+
   it('removes only its valid entry while preserving other fragment content byte-for-byte', () => {
     const fragment = createVehicleEstimateFragment(seed())!;
     expect(readVehicleEstimateFragment(`#contact&${fragment.slice(1)}&panel=fees%20open`, 'RU')?.remainingHash)

@@ -8,17 +8,17 @@ import { CountryFlag } from '@/shared/ui/country-flag';
 import { Icon } from '@/shared/ui/icon';
 import { useDestinationCountry } from '@/shared/ui/use-destination-country';
 import { DestinationCountryUrlObserver } from '@/shared/ui/destination-country-url-observer';
-import { calculateImportEstimate, type CalculationLine, type CountryCode } from '../index';
+import { type CalculationLine, type CountryCode } from '../index';
 import { countries, getCountryByCode } from '../config/countries';
 import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill } from '../application/draft';
 import { convertTransactionPrice } from '../application/defaults';
 import { convertImportAmountToUsd } from '../application/display-currency';
 import { normalizePageInput, usesAssessedPrice } from '../application/page-input';
 import { calculatorErrorKey, calculatorReasonKey } from '../application/calculator-status';
-import { needsTajikTariffInputs, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
+import { needsTajikTariffInputs, tajikDocumentedManufactureYear, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
 import { getClearanceDate, visitYearForDefault } from '../application/current-date';
 import { createVehicleEstimateFragment } from '../application/estimate-seed';
-import { calculateRecentJanuaryEstimates } from '../application/manufacture-range';
+import { calculateEstimateForManufactureDate } from '../application/manufacture-range';
 import { manufactureRangeCopy } from '../application/manufacture-range-copy';
 import {
   createVehicleEstimateDraft, retargetVehicleEstimateDraft, vehicleEstimateIdentity, vehicleEstimateInput,
@@ -89,10 +89,12 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
   const active = visitDate !== null && ready && preference.ready && !disabled && current && input.country === preference.country;
   const normalized = useMemo(() => normalizePageInput(vehicleEstimateInput(input), country), [input, country]);
   const referenceYear = visitYearForDefault(calculationDate);
-  const dateIsBlank = country.needsManufactureDate && current && normalized.manufactureDate === '';
-  const rangeResult = useMemo(() => dateIsBlank ? calculateRecentJanuaryEstimates(normalized, referenceYear) : null,
-    [dateIsBlank, normalized, referenceYear]);
-  const result = useMemo(() => rangeResult?.result ?? calculateImportEstimate(normalized), [normalized, rangeResult]);
+  const documentedTjYear = tajikDocumentedManufactureYear(normalized);
+  const dateIsBlank = country.needsManufactureDate && current && normalized.manufactureDate === '' && documentedTjYear === null;
+  const { rangeResult, result } = useMemo(
+    () => calculateEstimateForManufactureDate(normalized, dateIsBlank ? referenceYear : null),
+    [dateIsBlank, normalized, referenceYear],
+  );
   const recordCalculationEdit = useCalculatorCompletion(active && result.status === 'reference' && result.total !== null);
   const format = (value: string) => formatDisplayAmount(value, locale, 2);
   const usd = (value: string) => {
@@ -152,11 +154,12 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
   }
   function field(key: Field, label: string, options: { type?: 'month' | 'date'; unit?: string; note?: string } = {}) {
     const { type, unit, note } = options;
+    const value = key === 'manufactureDate' ? normalized.manufactureDate : input[key];
     const error = result.fieldErrors[key];
     const id = `${prefix}-${key}`;
     const describedBy = [error && `${id}-error`, note && `${id}-note`].filter(Boolean).join(' ');
     return <div className={styles.field}>
-      {type ? <NumericDateInput id={id} name={key} value={(key === 'manufactureDate' ? normalized.manufactureDate : input[key]) ?? ''} precision={type} referenceYear={referenceYear} limitToCurrentYear={key === 'manufactureDate'} label={label} locale={locale}
+      {type ? <NumericDateInput id={id} name={key} value={value ?? ''} precision={type} referenceYear={referenceYear} limitToCurrentYear={key === 'manufactureDate'} label={label} locale={locale}
         onChange={value => update(key, value)} describedBy={describedBy || undefined} invalid={Boolean(error)} /> : <>
         <label htmlFor={id}>{label}{unit && <span>{unit}</span>}</label>
         <DecimalDisplayInput precision={fieldDisplayPrecision[key]} id={id} name={key} value={input[key] ?? ''} type="text"
@@ -274,7 +277,10 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
           publishedPower.source === 'engineKw' ? manufactureRangeCopy[locale].convertedEnginePower : manufactureRangeCopy[locale].suppliedPower
         }</p>}
       </>}
-      {country.needsManufactureDate && field('manufactureDate', t('manufactureDate'), { type: 'month' })}
+      {country.needsManufactureDate && field('manufactureDate', t('manufactureDate'), {
+        type: 'month',
+        note: documentedTjYear ? t('tjDocumentedYear', { year: String(documentedTjYear) }) : undefined,
+      })}
       {field('customsDate', t('customsDate'), { type: 'date' })}
       {country.code === 'UZ' && select('condition', t('condition'), <>{emptyOption}
         <option value="used">{t('usedVehicle')}</option><option value="new">{t('newVehicle')}</option></>)}

@@ -73,9 +73,10 @@
     "tjDutyPercent": "Import duty rate",
     "tjExcisePercent": "Excise rate",
     "tjExciseMinimum": "Minimum excise per cc",
-    "tjTariffHelp": "Reference rates for standard petrol and diesel passenger cars are prefilled. You can replace them with the rates confirmed for your import.",
+    "tjTariffHelp": "Reference rates are prefilled for ordinary petrol, diesel, HEV and PHEV passenger cars. Use the rates confirmed for your import when available.",
     "tjCustomsValue": "Customs value",
-    "tjCustomsValueHelp": "Use the assessed value if available, or start with the vehicle price. For personal-use imports, pre-arrival freight is separate.",
+    "tjDocumentedYear": "Known year of manufacture: {year}. Enter the actual production month if available.",
+    "tjCustomsValueHelp": "Use the customs-assessed value if available. The vehicle price can be used for a preliminary estimate. Do not add freight or insurance already included in the assessed value.",
     "rateHelp": "Enter the rates used for customs clearance. Prefilled rates use the build-time snapshot, or default reference values when a snapshot is unavailable.",
     "rateUnit": "{currency} / {unit}",
     "sample": "Load example",
@@ -196,7 +197,8 @@
     "displacement_pending": "Rules for this engine size are being confirmed.",
     "year_pending": "This reference snapshot covers clearance in 2026 only. Other years require the corresponding rules to be reviewed.",
     "tj_age_limit": "Tajikistan prohibits imports of this class of vehicle when manufactured before 2013.",
-    "tj_electric_age_review": "Check the production day. This electric-vehicle relief estimate covers cars no more than one year old on clearance.",
+    "tj_electric_age_review": "The known manufacture date cannot establish eligibility for the electric-car exemption. Customs uses the actual manufacture date on the vehicle documents.",
+    "tj_year_pending": "This estimate covers clearance in 2026 and 2027. Other years require a separate quote.",
     "tm_age_limit": "Turkmenistan prohibits imports of this class of vehicle once it reaches 5 calendar years of age, excluding the year of manufacture.",
     "tm_steering_limit": "Turkmenistan prohibits right-hand-drive vehicles and vehicles converted from right-hand to left-hand drive. This estimate applies to factory left-hand-drive vehicles.",
     "tm_displacement_review": "Engine displacement above 3,500 cc is outside this personal-use estimate. Confirm admission and charges separately.",
@@ -244,10 +246,10 @@
     "officialSource": "Official source · {name}",
     "officialSources": "Official sources",
     "TJ": {
-      "scope": "This estimate covers permanent personal-use imports of China-origin HS 8703 passenger cars. Qualifying battery-electric cars can be estimated under the relief rules. Vehicles manufactured before 2013 are prohibited.",
-      "value": "The standard import duty for petrol and diesel passenger cars is 10% of customs value. Excise is the higher of 14% of customs value and EUR 0.20 per cc of engine displacement. Customs may reassess the declared value.",
-      "vat": "This estimate uses 2026 rates: 14% import VAT, a clearance fee based on customs value, and a recycling charge of 144 × 78 TJS. The Tax Code sets import VAT at 13% from 1 January 2027.",
-      "ev": "Qualifying battery EVs no more than one year old may receive tax relief. Clearance and recycling fees remain payable. Verify the date of manufacture near the first anniversary."
+      "scope": "This estimate covers permanent personal-use imports of China-origin HS 8703 passenger cars. Imports of this class manufactured before 2013 are prohibited.",
+      "value": "Standard duty for petrol, diesel, HEV and PHEV passenger cars is 10% of customs value. Excise is the higher of 14% of customs value and EUR 0.20 per cc. Range-extended vehicles require confirmation of tariff classification.",
+      "vat": "Standard import VAT is 14% in 2026 and 13% in 2027. The import recycling charge is 11,232 TJS in 2026 and 11,664 TJS in 2027. The clearance fee is based on customs value.",
+      "ev": "Qualifying battery-electric cars no more than one year old are exempt from import duty, excise and VAT. Clearance and recycling fees still apply. Older battery-electric cars use 10% duty, 14% value-based excise and the VAT rate for the clearance year."
     },
     "TM": {
       "scope": "This estimate covers permanent personal-use imports of China-origin, factory left-hand-drive passenger cars. It covers vehicles under 5 calendar years old excluding the year of manufacture and engines up to 3,500 cc, subject to admission.",

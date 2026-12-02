@@ -1,20 +1,16 @@
 import type { CalculationInput, CountryCode } from '../core/types';
 import { Amount } from '../core/decimal';
 import type { TransactionCurrency } from '../core/types';
-import type { TajikTariffField } from '../core/tajik-input';
+import { TAJIK_GENERAL_TARIFF, type TajikTariffField } from '../core/tajik-input';
 import {
   deriveRates,
   REFERENCE_FX_SNAPSHOT,
   type ExchangeRateSnapshot,
 } from '../infrastructure/exchange-rates';
 
-// Ordinary China-origin HS 8703 petrol/diesel, 2026 reference. See TJ source notes.
+// Ordinary China-origin HS 8703 tariff. See the Tajikistan source notes.
 export function getTajikTariffDefaults(country: CountryCode): Partial<Record<TajikTariffField, string>> {
-  return country === 'TJ' ? {
-    tjDutyPercent: '10',
-    tjExcisePercent: '14',
-    tjExciseMinimum: '0.20',
-  } : {};
+  return country === 'TJ' ? { ...TAJIK_GENERAL_TARIFF } : {};
 }
 
 /**

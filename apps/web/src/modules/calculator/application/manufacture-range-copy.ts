@@ -5,6 +5,9 @@ export const manufactureRangeCopy = {
   zh: {
     january: '生产月份未填，按最近六年各年 1 月测算',
     januaryPeriod: '（{from} 至 {to}，共 {count} 种情形）。',
+    tajikElectricAge: '纯电车是否超过一年取决于实际出厂日期。以下为两种清关费用，满一年当天仍适用免税。',
+    tajikElectricMinimum: '出厂不超过一年（适用免税）',
+    tajikElectricMaximum: '出厂超过一年（按普通税率）',
     unavailable: '该生产日期范围尚不能完整报价，请补充或核对下方车辆资料。不能计算的月份不会被省略后当作完整区间。',
     minimum: '最低费用', maximum: '最高费用',
     sameTotal: '六个生产月份的测算费用相同。',
@@ -15,6 +18,9 @@ export const manufactureRangeCopy = {
   en: {
     january: 'No manufacture month selected. The estimate uses January of each of the last six years',
     januaryPeriod: ' ({from} to {to}, {count} scenarios).',
+    tajikElectricAge: 'The actual manufacture date determines whether the electric car is over one year old. Both outcomes are shown below. The exemption still applies on the first anniversary.',
+    tajikElectricMinimum: 'One year old or less (exempt)',
+    tajikElectricMaximum: 'More than one year old (standard rates)',
     unavailable: 'A complete quote is not yet available for this manufacture range. Complete or check the vehicle details below. Unpriced months are not silently excluded from the bounds.',
     minimum: 'Lowest cost', maximum: 'Highest cost',
     sameTotal: 'The estimated cost is the same for all six manufacture months.',
@@ -25,6 +31,9 @@ export const manufactureRangeCopy = {
   ru: {
     january: 'Месяц выпуска не указан. Расчёт выполнен для января каждого из последних шести лет',
     januaryPeriod: ' ({from} — {to}, {count} вариантов).',
+    tajikElectricAge: 'Точная дата выпуска определяет, превышает ли возраст электромобиля один год. Ниже приведены оба варианта. В день первой годовщины льгота ещё действует.',
+    tajikElectricMinimum: 'Не старше одного года (льгота)',
+    tajikElectricMaximum: 'Старше одного года (обычные ставки)',
     unavailable: 'Полный расчёт для этого диапазона пока недоступен. Дополните или проверьте данные автомобиля ниже. Месяцы без расчёта не исключаются из границ незаметно.',
     minimum: 'Минимальные расходы', maximum: 'Максимальные расходы',
     sameTotal: 'Для всех шести месяцев выпуска расчётная стоимость одинакова.',
