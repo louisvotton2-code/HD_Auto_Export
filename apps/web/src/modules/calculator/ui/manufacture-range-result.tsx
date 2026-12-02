@@ -32,6 +32,7 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
   if (!calculation.minimum || !calculation.maximum) return <p className={styles.notice} role="status" data-manufacture-range-unavailable>{copy.unavailable}</p>;
   const minimum = calculation.minimum;
   const maximum = calculation.maximum;
+  const tajikElectric = calculation.kind === 'tajik-electric-age';
   const note = januaryRangeNote(locale, calculation);
   function scenarioDetails(scenario: ManufactureQuoteScenario, bound: 'minimum' | 'maximum') {
     const { result } = scenario;
@@ -51,8 +52,9 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
     return <details key={bound} className={styles.scenario} data-range-scenario={bound}>
       <summary>
         <span className={styles.scenarioLabel}>
-          <span className={styles.scenarioTitle}>{copy[bound]}</span>
-          <small className={styles.scenarioMonth}>{copy.month}: <time dateTime={scenario.manufactureDate}>{scenario.manufactureDate}</time></small>
+          <span className={styles.scenarioTitle}>{tajikElectric
+            ? copy[bound === 'minimum' ? 'tajikElectricMinimum' : 'tajikElectricMaximum'] : copy[bound]}</span>
+          {!tajikElectric && <small className={styles.scenarioMonth}>{copy.month}: <time dateTime={scenario.manufactureDate}>{scenario.manufactureDate}</time></small>}
         </span>
         <span className={styles.scenarioAmounts}>
           <strong>{format(result.total!)} {result.currency}</strong>
@@ -72,14 +74,14 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
     </details>;
   }
   return <section className={styles.range} data-testid="manufacture-range-result">
-    <p className={styles.note}><strong className={styles.assumption}>{note.lead}</strong>{note.period}</p>
+    <p className={styles.note}>{tajikElectric ? copy.tajikElectricAge : <><strong className={styles.assumption}>{note.lead}</strong>{note.period}</>}</p>
     <div className={styles.total}>
       <span>{t('importTotal')}</span>
       <strong data-testid="manufacture-range-total">{format(minimum.result.total!)} – {format(maximum.result.total!)} {minimum.result.currency}</strong>
       <span data-testid="manufacture-range-usd">{usd(minimum, minimum.result.total!)} – {usd(maximum, maximum.result.total!)}</span>
       <small>{t('notLanded')}</small>
     </div>
-    <p className={styles.note}>{minimum.result.total === maximum.result.total ? copy.sameTotal : copy.sameInputs}</p>
+    {!tajikElectric && <p className={styles.note}>{minimum.result.total === maximum.result.total ? copy.sameTotal : copy.sameInputs}</p>}
     {scenarioDetails(minimum, 'minimum')}
     {scenarioDetails(maximum, 'maximum')}
     <p className={styles.note}>{t('simpleReferenceNotice')}</p>

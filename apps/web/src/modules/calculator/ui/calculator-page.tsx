@@ -16,11 +16,11 @@ import { powerBasis } from '../application/power-basis';
 import { NumericDateInput } from './numeric-date-input';
 import { useValueHighlight } from '@/shared/ui/interaction-motion';
 import { countries, type CountryRecord } from '../config/countries';
-import { calculateImportEstimate, type CalculationInput, type CalculationResult, type Powertrain } from '../index';
+import { type CalculationInput, type CalculationResult, type Powertrain } from '../index';
 import { convertTransactionPrice, getTajikTariffDefaults } from '../application/defaults';
 import { getClearanceDate, visitYearForDefault } from '../application/current-date';
 import { readStoredEstimateRates, readVehicleEstimateFragment } from '../application/estimate-seed';
-import { calculateRecentJanuaryEstimates } from '../application/manufacture-range';
+import { calculateEstimateForManufactureDate } from '../application/manufacture-range';
 import { januaryRangeNote, manufactureRangeCopy } from '../application/manufacture-range-copy';
 import { vehicleEstimateInput, vehicleEstimateMissingLabel } from '../application/vehicle-estimate';
 import {
@@ -34,7 +34,7 @@ import {
 import { convertImportAmountToUsd } from '../application/display-currency';
 import { normalizePageInput, usesAssessedPrice } from '../application/page-input';
 import { calculatorErrorKey, calculatorReasonKey } from '../application/calculator-status';
-import { needsTajikTariffInputs, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
+import { needsTajikTariffInputs, tajikDocumentedManufactureYear, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
 import { getCopyQuoteFacts, type CopyQuoteText } from '../application/copy-quote';
 import { CountryPolicyNotes } from './country-policy-notes';
 import { FeeLine } from './fee-line';
@@ -188,14 +188,17 @@ export function CalculatorPage({
       next[key] = next[key]?.trim() ?? '';
     return next;
   }, [input, country]);
-  const dateIsBlank = country.needsManufactureDate && normalized.manufactureDate === '';
-  const rangeResult = useMemo(() => dateIsBlank ? calculateRecentJanuaryEstimates(normalized, referenceYear) : null,
-    [dateIsBlank, normalized, referenceYear]);
-  const result = useMemo(() => rangeResult?.result ?? calculateImportEstimate(normalized), [normalized, rangeResult]);
+  const documentedTjYear = tajikDocumentedManufactureYear(normalized);
+  const dateIsBlank = country.needsManufactureDate && normalized.manufactureDate === '' && documentedTjYear === null;
+  const { rangeResult, result } = useMemo(
+    () => calculateEstimateForManufactureDate(normalized, dateIsBlank ? referenceYear : null),
+    [dateIsBlank, normalized, referenceYear],
+  );
   const recordCalculationEdit = useCalculatorCompletion(ready && input.country === country.code &&
     result.status === 'reference' && result.total !== null);
   const rangeCopy = manufactureRangeCopy[locale as Locale];
-  const manufactureNote = rangeResult ? januaryRangeNote(locale as Locale, rangeResult) : undefined;
+  const tajikElectricRange = rangeResult?.kind === 'tajik-electric-age';
+  const manufactureNote = rangeResult && !tajikElectricRange ? januaryRangeNote(locale as Locale, rangeResult) : undefined;
   const totalRef = useValueHighlight(`${result.status}:${result.total}:${result.currency}`);
   const format = (amount: string) => formatDisplayAmount(amount, locale, 2);
   function usdText(amount: string) {
@@ -345,14 +348,16 @@ export function CalculatorPage({
       ...quote.assumptions.map(key => ta(key)),
     ];
     const quotes = rangeResult?.minimum && rangeResult.maximum
-      ? [rangeCopy.minimum, ...describe(rangeResult.minimum.input, rangeResult.minimum.result),
-        rangeCopy.maximum, ...describe(rangeResult.maximum.input, rangeResult.maximum.result)]
+      ? [tajikElectricRange ? rangeCopy.tajikElectricMinimum : rangeCopy.minimum,
+        ...describe(rangeResult.minimum.input, rangeResult.minimum.result),
+        tajikElectricRange ? rangeCopy.tajikElectricMaximum : rangeCopy.maximum,
+        ...describe(rangeResult.maximum.input, rangeResult.maximum.result)]
       : describe(normalized, result);
     const text = [
       `${siteConfig.name} · ${tc(country.code)}`,
       ...(scopeLabel ? [scopeLabel] : []),
       ...quotes,
-      ...(manufactureNote ? [manufactureNote.lead + manufactureNote.period] : []),
+      ...(tajikElectricRange ? [rangeCopy.tajikElectricAge] : manufactureNote ? [manufactureNote.lead + manufactureNote.period] : []),
       t('usdReferenceHint'),
       t('referenceNotice'),
     ].join('\n');
@@ -384,6 +389,7 @@ export function CalculatorPage({
     label: string,
     options: { type?: 'month' | 'date'; unit?: string; children?: ReactNode; note?: ReactNode } = {},
   ) {
+    const value = key === 'manufactureDate' ? normalized.manufactureDate : input[key];
     const code = result.fieldErrors[key];
     const error = code
       ? te(calculatorErrorKey(code))
@@ -393,7 +399,7 @@ export function CalculatorPage({
     const describedBy = [error && `${key}-error`, options.note && `${key}-note`].filter(Boolean).join(' ');
     return (
       <div className={`form-field ${error ? 'has-error' : ''}`}>
-        {options.type ? <NumericDateInput id={key} name={key} value={(key === 'manufactureDate' ? normalized.manufactureDate : input[key]) ?? ''}
+        {options.type ? <NumericDateInput id={key} name={key} value={value ?? ''}
           limitToCurrentYear={key === 'manufactureDate'}
           precision={options.type} referenceYear={referenceYear} label={label} locale={locale as Locale} onChange={value => update(key, value)}
           onBlur={() => setTouched(old => new Set(old).add(key))} describedBy={describedBy || undefined} invalid={Boolean(error)} /> : <>
@@ -508,7 +514,9 @@ export function CalculatorPage({
                 {country.needsManufactureDate &&
                   field('manufactureDate', t('manufactureDate'), {
                     type: 'month',
-                    note: manufactureNote && <><strong>{manufactureNote.lead}</strong>{manufactureNote.period}</>,
+                    note: manufactureNote
+                      ? <><strong>{manufactureNote.lead}</strong>{manufactureNote.period}</>
+                      : documentedTjYear && t('tjDocumentedYear', { year: String(documentedTjYear) }),
                   })}
                 {field('customsDate', t('customsDate'), { type: 'date' })}
               </div>

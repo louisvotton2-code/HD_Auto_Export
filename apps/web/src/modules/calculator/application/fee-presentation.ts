@@ -24,7 +24,7 @@ export function formatMethodParameters(
   return Object.fromEntries(
     Object.entries(params).map(([key, raw]) => {
       const value = String(raw);
-      if (!numeric.test(value)) return [key, value];
+      if (key === 'year' || !numeric.test(value)) return [key, value];
       const rate = /rate|coeff|percent|percc|multiplier/i.test(key);
       const rendered = numberText(value, locale, rate ? 6 : 2);
       return [key, `${rendered.approximate ? '≈ ' : ''}${rendered.text}`];

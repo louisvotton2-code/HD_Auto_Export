@@ -381,11 +381,13 @@ const documentaryVehicles = {
   fixture_car_19: ['2023-11-23', 'petrol', 'never_registered', 0],
   fixture_car_20: ['2025-11', 'petrol', 'never_registered', 0],
   fixture_car_21: ['2023-11', 'bev', 'registered', 10000],
+  fixture_car_22: ['2023', 'bev', 'registered', 10000],
+  fixture_car_23: ['2012', 'bev', 'registered', 10000],
 };
 function segmentSeed(state, row, locale) {
   if (state.estimateDocumentary && documentaryVehicles[row.id]) {
     const [value, powertrain, registrationStatus, mileageKm] = documentaryVehicles[row.id];
-    const date = { value, precision: value.length === 10 ? 'day' : 'month' };
+    const date = { value, precision: value.length === 10 ? 'day' : value.length === 7 ? 'month' : 'year' };
     row.facts = { ...row.facts, manufacturedAt: date, powertrain, registrationStatus,
       engineCc: powertrain === 'bev' ? null : 1000, mileageKm };
     row.manufacture = { date, range: null, source: 'supplier', basis: null };

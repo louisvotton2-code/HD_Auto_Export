@@ -1,5 +1,6 @@
 import { calculateImportEstimate } from './calculate';
-import { parseCustomsDate, parseManufactureMonth } from './dates';
+import { daysInMonth, parseCustomsDate, parseManufactureMonth } from './dates';
+import { tajikDocumentedManufactureYear } from './tajik-input';
 import { Amount } from './decimal';
 import type { CalculationInput, CalculationResult } from './types';
 
@@ -10,6 +11,7 @@ export type ManufactureQuoteScenario = {
   result: CalculationResult;
 };
 export type ManufactureRangeCalculation = {
+  kind?: 'tajik-electric-age';
   range: ManufactureMonthRange;
   evaluatedMonths: number;
   incompleteMonths: number;
@@ -65,6 +67,32 @@ export function calculateRecentJanuaryEstimates(input: CalculationInput, year: n
   return evaluateManufactureDates(input, { from: dates[0], to: dates[5] }, dates);
 }
 
+/**
+ * The actual day can change whether a Tajik BEV qualifies for relief. Quote both
+ * legal outcomes using the extremes of the known period without storing either day.
+ */
+export function calculateTajikElectricAgeRange(input: CalculationInput, result: CalculationResult): ManufactureRangeCalculation | null {
+  if (input.country !== 'TJ' || input.powertrain !== 'bev' || result.reason !== 'tj_electric_age_review') return null;
+  const month = parseManufactureMonth(input.manufactureDate);
+  const year = tajikDocumentedManufactureYear(input);
+  if (!month && year === null) return null;
+  const from = month ? input.manufactureDate : `${year}-01`;
+  const to = month ? input.manufactureDate : `${year}-12`;
+  const lastDay = month ? daysInMonth(month.year, month.month) : 31;
+  function scenario(day: string): ManufactureQuoteScenario {
+    const manufactureDate = day.slice(0, 7);
+    const result = calculateImportEstimate({ ...input, manufactureDate, manufactureDay: day, manufactureYear: undefined });
+    return { manufactureDate, input, result };
+  }
+  const maximum = scenario(`${from}-01`);
+  const minimum = scenario(`${to}-${lastDay}`);
+  if (minimum.result.total === null || maximum.result.total === null) return null;
+  return {
+    kind: 'tajik-electric-age', range: { from, to }, evaluatedMonths: month ? 1 : 12, incompleteMonths: 0,
+    minimum, maximum, result: minimum.result,
+  };
+}
+
 function evaluateManufactureDates(input: CalculationInput, range: ManufactureMonthRange, dates: string[]): ManufactureRangeCalculation {
   let minimum: ManufactureQuoteScenario | null = null;
   let maximum: ManufactureQuoteScenario | null = null;
@@ -74,14 +102,19 @@ function evaluateManufactureDates(input: CalculationInput, range: ManufactureMon
   for (const manufactureDate of dates) {
     const scenarioInput = { ...input, manufactureDate };
     const result = calculateImportEstimate(scenarioInput);
-    if (result.status !== 'reference' || result.total === null) {
+    const conditional = calculateTajikElectricAgeRange(scenarioInput, result);
+    if (conditional?.minimum && conditional.maximum) {
+      const { minimum: low, maximum: high } = conditional;
+      if (!minimum || new Amount(low.result.total!).lt(minimum.result.total!)) minimum = low;
+      if (!maximum || new Amount(high.result.total!).gt(maximum.result.total!)) maximum = high;
+    } else if (result.status === 'reference' && result.total !== null) {
+      const scenario = { manufactureDate, input: scenarioInput, result };
+      if (!minimum || new Amount(result.total).lt(minimum.result.total!)) minimum = scenario;
+      if (!maximum || new Amount(result.total).gt(maximum.result.total!)) maximum = scenario;
+    } else {
       incompleteMonths++;
       if (!failure || severity[result.status] > severity[failure.status]) failure = result;
-      continue;
     }
-    const scenario = { manufactureDate, input: scenarioInput, result };
-    if (!minimum || new Amount(result.total).lt(minimum.result.total!)) minimum = scenario;
-    if (!maximum || new Amount(result.total).gt(maximum.result.total!)) maximum = scenario;
   }
   if (failure) {
     // Some months cannot be priced: valid months do not become a purported complete range.

@@ -11,7 +11,7 @@ import { calculateTmReference, TM_REFERENCE_VERSION } from '../policies/tm/refer
 import { ageInMonths, parseCustomsDate, parseManufactureMonth } from './dates';
 import { Amount } from './decimal';
 import { COUNTRY_CURRENCIES } from './country-currencies';
-import { needsTajikTariffInputs, TAJIK_TARIFF_FIELDS, type TajikTariffField } from './tajik-input';
+import { needsTajikTariffInputs, tajikDocumentedManufactureYear, TAJIK_TARIFF_FIELDS, type TajikTariffField } from './tajik-input';
 import type {
   CalculationInput,
   CalculationResult,
@@ -45,7 +45,7 @@ type NumericField =
   | TajikTariffField;
 const zeroAllowed = new Set<NumericField>(['freight', 'insurance', ...TAJIK_TARIFF_FIELDS]);
 
-/** Pure, deterministic 2026 reference preview. Dates and exchange rates are explicit. */
+/** Pure, deterministic reference preview. Dates and exchange rates are explicit. */
 export function calculateImportEstimate(raw: CalculationInput): CalculationResult {
   const input = applyDocumentedYear({
     ...raw,
@@ -85,7 +85,8 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
     'powertrain',
     'customsDate',
   ]);
-  if (input.country !== 'AL') required.add('manufactureDate');
+  const tjManufactureYear = tajikDocumentedManufactureYear(input);
+  if (input.country !== 'AL' && tjManufactureYear === null) required.add('manufactureDate');
   const active = input.importerType === 'individual' || ['KG', 'KZ'].includes(input.country);
   const electric = input.powertrain === 'bev';
   const seriesInKg = input.country === 'KG' && input.powertrain === 'erev';
@@ -176,8 +177,10 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
     (input.customsDate != null && typeof input.customsDate !== 'string')
   )
     result.fieldErrors.customsDate = 'invalid_date';
-  if (manufacture && customs && ageInMonths(manufacture, customs) < 0)
+  if (customs && ((manufacture && ageInMonths(manufacture, customs) < 0)
+    || (tjManufactureYear !== null && tjManufactureYear > customs.year))) {
     result.fieldErrors.manufactureDate = 'manufacture_after_customs';
+  }
   if (Object.keys(result.fieldErrors).length) return { ...result, status: 'invalid' };
   if (result.missingFields.length) return result;
   const pending = (reason: string): CalculationResult => ({
@@ -187,7 +190,7 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
   });
   if (input.importerType === 'company' && !['KG', 'KZ'].includes(input.country))
     return pending('company_rules_pending');
-  if (customs!.year !== 2026) return pending('rule_date_outside_reference');
+  if (customs!.year !== 2026 && input.country !== 'TJ') return pending('rule_date_outside_reference');
 
   const policyFacts = {
     input: facts,
