@@ -38,12 +38,14 @@ describe('explicit vehicle calculator fragment handoff', () => {
     expect(parseVehicleEstimateSeed({ ...value, input: { ...value.input, powerHp: '0' } })).toBeNull();
   });
 
-  it('accepts a seven-destination FX snapshot while preserving all originally supplied rates', () => {
+  it('accepts both older FX snapshots while preserving their original rates', () => {
     const value = seed();
-    const { TJS, TMT, ...legacyRates } = value.rates.rates;
-    const parsed = parseVehicleEstimateSeed({ ...value, rates: { ...value.rates, rates: legacyRates } });
-    expect(parsed?.rates.rates).toEqual({ ...legacyRates, TJS, TMT });
-    expect(parsed?.input).toEqual(value.input);
+    const { BYN, TJS, TMT, ...legacyRates } = value.rates.rates;
+    for (const rates of [legacyRates, { ...legacyRates, TJS, TMT }]) {
+      const parsed = parseVehicleEstimateSeed({ ...value, rates: { ...value.rates, rates } });
+      expect(parsed?.rates.rates).toEqual({ ...legacyRates, TJS, TMT, BYN });
+      expect(parsed?.input).toEqual(value.input);
+    }
   });
 
   it('carries entered Tajik tariff fields to the standalone calculator without accepting them on another route', () => {

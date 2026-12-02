@@ -21,7 +21,7 @@ const BASE: CalculationInput = {
 };
 
 /** Fixed ordinary-car examples using the audited schedules, not live FX or today's age. */
-const FIXTURES: Record<Exclude<CountryCode, 'TJ' | 'TM'>, CalculationInput> = {
+const FIXTURES: Record<Exclude<CountryCode, 'TJ' | 'TM' | 'BY'>, CalculationInput> = {
   RU: BASE,
   KZ: { ...BASE, country: 'KZ', transactionRate: '468.321957', euroRate: '541.1' },
   UZ: {

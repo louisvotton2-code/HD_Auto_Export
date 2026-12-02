@@ -1,9 +1,21 @@
+import { needsTajikTariffInputs } from '../core/tajik-input';
 import { applyDocumentedYear } from '../core/documented-facts';
 import type { CountryRecord } from '../config/countries';
-import type { CalculationInput } from '../core/types';
+import { usesBelarusSeparateRates } from '../policies/by/reference';
+import type { CalculationInput, Powertrain } from '../core/types';
 
 export function usesAssessedPrice(country: string, powertrain: unknown) {
-  return country === 'TJ' || (country === 'KZ' && powertrain === 'bev');
+  return country === 'TJ' || country === 'BY' || (country === 'KZ' && powertrain === 'bev');
+}
+
+export function usesEngineDisplacement(country: string, powertrain: Powertrain | '') {
+  return powertrain !== 'bev' && !(powertrain === 'erev' && (country === 'KG' || country === 'BY'));
+}
+
+export function showsEuroRate(country: CountryRecord, powertrain: Powertrain | '') {
+  if (!country.needsEuroRate) return false;
+  if (country.code === 'TJ') return needsTajikTariffInputs(country.code, powertrain);
+  return country.code !== 'BY' || !usesBelarusSeparateRates(powertrain);
 }
 
 /**

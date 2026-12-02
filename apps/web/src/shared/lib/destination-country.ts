@@ -5,6 +5,7 @@ export const DESTINATION_COUNTRIES = {
   KZ: 'kazakhstan',
   TJ: 'tajikistan',
   TM: 'turkmenistan',
+  BY: 'belarus',
   RU: 'russia',
   GE: 'georgia',
   AM: 'armenia',

@@ -14,7 +14,8 @@ export const LEGACY_EXCHANGE_CURRENCIES = [
   'KGS',
   'ALL',
 ] as const;
-export const EXCHANGE_CURRENCIES = [...LEGACY_EXCHANGE_CURRENCIES, 'TJS', 'TMT'] as const;
+export const CENTRAL_ASIA_EXCHANGE_CURRENCIES = [...LEGACY_EXCHANGE_CURRENCIES, 'TJS', 'TMT'] as const;
+export const EXCHANGE_CURRENCIES = [...CENTRAL_ASIA_EXCHANGE_CURRENCIES, 'BYN'] as const;
 export type ExchangeCurrency = (typeof EXCHANGE_CURRENCIES)[number];
 export type ExchangeRates = Record<ExchangeCurrency, string>;
 
@@ -68,6 +69,8 @@ export const REFERENCE_FX_SNAPSHOT: ExchangeRateSnapshot = Object.freeze({
     // NBT 2026-11-20 and Turkmenistan Finance Ministry. Both are editable reference inputs.
     TJS: '9.2128',
     TMT: '3.5',
+    // NBRB 2026-12-02. The common fallback still uses indicative cross rates.
+    BYN: '3.0221',
   }),
 });
 

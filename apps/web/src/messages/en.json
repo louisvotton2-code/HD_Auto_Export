@@ -30,6 +30,7 @@
     "KZ": "Kazakhstan",
     "TJ": "Tajikistan",
     "TM": "Turkmenistan",
+    "BY": "Belarus",
     "RU": "Russia",
     "GE": "Georgia",
     "AM": "Armenia",
@@ -76,6 +77,9 @@
     "tjTariffHelp": "Reference rates are prefilled for ordinary petrol, diesel, HEV and PHEV passenger cars. Use the rates confirmed for your import when available.",
     "tjCustomsValue": "Customs value",
     "tjDocumentedYear": "Known year of manufacture: {year}. Enter the actual production month if available.",
+    "byPersonalScope": "Personal-use estimate for Belarusian citizens or permanent residents.",
+    "bySeriesEligibility": "The series-hybrid estimate applies when only electric motors drive the wheels and customs classifies the car as 8703 80 000 5.",
+    "byCustomsValueHelp": "Enter the customs-accepted vehicle value. The purchase price can be used for a preliminary estimate. Separately stated transport and insurance are excluded from personal-use vehicle value.",
     "tjCustomsValueHelp": "Use the customs-assessed value if available. The vehicle price can be used for a preliminary estimate. Do not add freight or insurance already included in the assessed value.",
     "rateHelp": "Enter the rates used for customs clearance. Prefilled rates use the build-time snapshot, or default reference values when a snapshot is unavailable.",
     "rateUnit": "{currency} / {unit}",
@@ -164,6 +168,7 @@
     "uzDutyHelp": "Value-based duty and per-cc supplement depend on registration status, powertrain, age and capacity"
   },
   "Fees": {
+    "byUnifiedDuty": "Unified import duty and taxes",
     "duty": "Customs duty",
     "customsFee": "Customs processing fee",
     "recycling": "Recycling fee",
@@ -198,6 +203,7 @@
     "year_pending": "This reference snapshot covers clearance in 2026 only. Other years require the corresponding rules to be reviewed.",
     "tj_age_limit": "Tajikistan prohibits imports of this class of vehicle when manufactured before 2013.",
     "tj_electric_age_review": "The known manufacture date cannot establish eligibility for the electric-car exemption. Customs uses the actual manufacture date on the vehicle documents.",
+    "by_date_pending": "The Belarus estimate covers clearance from 29 April 2026 to 31 December 2027. Other dates need a separate quote.",
     "tj_year_pending": "This estimate covers clearance in 2026 and 2027. Other years require a separate quote.",
     "tm_age_limit": "Turkmenistan prohibits imports of this class of vehicle once it reaches 5 calendar years of age, excluding the year of manufacture.",
     "tm_steering_limit": "Turkmenistan prohibits right-hand-drive vehicles and vehicles converted from right-hand to left-hand drive. This estimate applies to factory left-hand-drive vehicles.",
@@ -208,7 +214,7 @@
   },
   "Meta": {
     "title": "Vehicle import cost calculator | HD Auto Export",
-    "description": "Estimate vehicle import costs from China to Kyrgyzstan, Uzbekistan, Kazakhstan, Tajikistan, Turkmenistan, Russia, Georgia, Armenia and Albania.",
+    "description": "Estimate vehicle import costs from China to Kyrgyzstan, Uzbekistan, Kazakhstan, Tajikistan, Turkmenistan, Belarus, Russia, Georgia, Armenia and Albania.",
     "countryTitle": "Vehicle import cost calculator: {country} | HD Auto Export",
     "countryDescription": "Estimate reference vehicle import fees from China to {country}. Enter vehicle details and explore the cost breakdown, coverage and items still to confirm."
   },
@@ -250,6 +256,13 @@
       "value": "Standard duty for petrol, diesel, HEV and PHEV passenger cars is 10% of customs value. Excise is the higher of 14% of customs value and EUR 0.20 per cc. Range-extended vehicles require confirmation of tariff classification.",
       "vat": "Standard import VAT is 14% in 2026 and 13% in 2027. The import recycling charge is 11,232 TJS in 2026 and 11,664 TJS in 2027. The clearance fee is based on customs value.",
       "ev": "Qualifying battery-electric cars no more than one year old are exempt from import duty, excise and VAT. Clearance and recycling fees still apply. Older battery-electric cars use 10% duty, 14% value-based excise and the VAT rate for the clearance year."
+    },
+    "BY": {
+      "scope": "This estimate covers ordinary M1 passenger cars imported from China by Belarusian citizens or permanent residents for personal use. Business imports, special relief, brokerage and registration need a separate quote.",
+      "unified": "Petrol, diesel and hybrids whose combustion engine can drive the wheels follow the EAEU personal-use rates. Through three years the charge depends on value and displacement. After three years it depends on age and displacement. A known manufacture month without a day uses the 15th.",
+      "electric": "Battery EVs (8703 80 000 3) and series hybrids (8703 80 000 5) are estimated at the standard 15% duty outside the quota. Qualifying Belarusian citizens and permanent residents can use 0% import VAT for a battery EV up to five years old. Other battery EVs and series hybrids are estimated at 20% VAT.",
+      "fees": "Personal-use customs processing costs BYN 120. The recycling fee is BYN 624.92 through three years and BYN 1,282.02 for older cars.",
+      "exchange": "For declaration, use the National Bank of Belarus exchange rate on the date of registration. The rates here are indicative and editable."
     },
     "TM": {
       "scope": "This estimate covers permanent personal-use imports of China-origin, factory left-hand-drive passenger cars. It covers vehicles under 5 calendar years old excluding the year of manufacture and engines up to 3,500 cc, subject to admission.",

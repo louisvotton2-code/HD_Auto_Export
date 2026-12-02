@@ -78,8 +78,8 @@ export function restoreCalculatorDraft(
       'freight',
       'insurance',
     ] as const) {
-      // The TJ price field is an assessed customs value and is specific to that route.
-      if (key === 'price' && draft.country === 'TJ' && country.code !== 'TJ') continue;
+      // Assessed customs values should not become the price of another route.
+      if (key === 'price' && (draft.country === 'TJ' || draft.country === 'BY') && country.code !== draft.country) continue;
       if (
         typeof draft[key] === 'string' &&
         draft[key].length <= 64 &&

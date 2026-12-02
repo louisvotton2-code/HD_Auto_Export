@@ -13,7 +13,7 @@ import { countries, getCountryByCode } from '../config/countries';
 import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill } from '../application/draft';
 import { convertTransactionPrice } from '../application/defaults';
 import { convertImportAmountToUsd } from '../application/display-currency';
-import { normalizePageInput, usesAssessedPrice } from '../application/page-input';
+import { normalizePageInput, usesAssessedPrice, showsEuroRate, usesEngineDisplacement } from '../application/page-input';
 import { calculatorErrorKey, calculatorReasonKey } from '../application/calculator-status';
 import { needsTajikTariffInputs, tajikDocumentedManufactureYear, TAJIK_TARIFF_FIELDS, type TajikTariffField } from '../core/tajik-input';
 import { getClearanceDate, visitYearForDefault } from '../application/current-date';
@@ -26,6 +26,7 @@ import {
 } from '../application/vehicle-estimate';
 import { vehicleEstimateCopy } from '../application/vehicle-estimate-copy';
 import { deriveRates, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
+import { feeLabelKey } from '../application/fee-presentation';
 import { FeeLine } from './fee-line';
 import { ManufactureRangeResult } from './manufacture-range-result';
 import { fieldDisplayPrecision } from './field-display-precision';
@@ -190,6 +191,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
   const feeId = (line: CalculationLine, extra = false) => `${prefix}-${country.code}-${extra ? 'extra-' : ''}${line.id}`;
   const allIds = [...result.lines.map((line) => feeId(line)), ...result.additionalCosts.map((line) => feeId(line, true))];
   const allExpanded = allIds.length > 0 && allIds.every((id) => expanded.has(id));
+  const priceHelp = country.code === 'BY' ? t('byCustomsValueHelp') : country.code === 'TJ' ? t('tjCustomsValueHelp') : undefined;
   const priceLabel = t(usesAssessedPrice(country.code, input.powertrain) ? 'tjCustomsValue' : 'price');
   const labels: Partial<Record<keyof VehicleEstimateDraft, string>> = {
     powertrain: t('powertrain'),
@@ -212,7 +214,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
     : [];
   function renderLine(line: CalculationLine, additional = false) {
     const id = feeId(line, additional);
-    return <FeeLine key={id} line={line} label={tf(line.id)} amount={format(line.amount)} usd={usd(line.amount)}
+    return <FeeLine key={id} line={line} label={tf(feeLabelKey(line))} amount={format(line.amount)} usd={usd(line.amount)}
       currency={result.currency} detailsId={id} expanded={expanded.has(id)} additional={additional}
       onToggle={() => setExpanded((previous) => {
         const next = new Set(previous);
@@ -224,7 +226,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
   return <div className={styles.panel} data-testid="vehicle-import-estimate" data-country={country.code} data-country-ready={preference.ready}>
     <DestinationCountryUrlObserver />
     <p className={styles.intro}>{copy.facts}</p>
-    {country.personalReference && <p className={styles.note}>{t('personal')}</p>}
+    {country.personalReference && <p className={styles.note}>{t(country.code === 'BY' ? 'byPersonalScope' : 'personal')}</p>}
     <fieldset className={styles.fields} disabled={!active}>
       <div className={styles.field}>
         <span id={`${prefix}-country-label`} className={styles.countryLabel}>{t('destination')}</span>
@@ -254,7 +256,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
         </details>
       </div>
       {country.needsPrice && <div className={styles.priceRow}>
-        {field('price', priceLabel, country.code === 'TJ' ? { note: t('tjCustomsValueHelp') } : undefined)}
+        {field('price', priceLabel, { note: priceHelp })}
         <div className={styles.field}>
           <label htmlFor={`${prefix}-currency`}>{t('currency')}</label>
           <select id={`${prefix}-currency`} name="currency" value={input.currency}
@@ -268,7 +270,8 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
       )}
       {select('powertrain', t('powertrain'), <>{emptyOption}{CALCULATOR_POWERTRAINS.map((value) =>
         <option key={value} value={value}>{t(value)}</option>)}</>)}
-      {input.powertrain !== 'bev' && !(country.code === 'KG' && input.powertrain === 'erev')
+      {country.code === 'BY' && input.powertrain === 'erev' && <p className={styles.note}>{t('bySeriesEligibility')}</p>}
+      {usesEngineDisplacement(country.code, input.powertrain)
         && field('displacementCc', t('displacement'))}
       {country.needsPower && <>
         {field('powerHp', t(powerBasis(input.powertrain)))}
@@ -293,7 +296,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
         <summary>{t('advanced')}<Icon name="chevron" size={14} /></summary>
         <div className={styles.settingsFields}>
           {country.needsPrice && field('transactionRate', t('transactionRate'), { unit: `${country.currency}/${input.currency}` })}
-          {country.needsEuroRate && (country.code !== 'TJ' || needsTajikTariff) && field('euroRate', t('euroRate'), { unit: `${country.currency}/EUR` })}
+          {showsEuroRate(country, input.powertrain) && field('euroRate', t('euroRate'), { unit: `${country.currency}/EUR` })}
           {country.needsUsdRate && input.currency !== 'USD' && field('usdRate', t('usdRate'), { unit: `${country.currency}/USD` })}
           {needsTajikTariff && <>
             {TAJIK_TARIFF_FIELDS.map((key) => (

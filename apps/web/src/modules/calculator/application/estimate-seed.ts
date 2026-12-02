@@ -3,7 +3,7 @@ import { powerBasis } from './power-basis';
 import { getCountryByCode } from '../config/countries';
 import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill } from './draft';
 import type { VehicleEstimateDraft } from './vehicle-estimate';
-import { EXCHANGE_CURRENCIES, LEGACY_EXCHANGE_CURRENCIES, REFERENCE_FX_SNAPSHOT, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
+import { CENTRAL_ASIA_EXCHANGE_CURRENCIES, EXCHANGE_CURRENCIES, LEGACY_EXCHANGE_CURRENCIES, REFERENCE_FX_SNAPSHOT, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
 import { parseCustomsDate, parseManufactureMonth } from '../core/dates';
 import { TAJIK_TARIFF_FIELDS } from '../core/tajik-input';
 import { readManufactureEstimate } from './manufacture-estimate';
@@ -45,18 +45,18 @@ export function parseEstimateRates(value: unknown): ExchangeRateSnapshot | null 
     || typeof value.asOf !== 'string' || !parseCustomsDate(value.asOf)
     || !record(value.rates)
     || value.rates.USD !== '1') return null;
-  const legacy = exactKeys(value.rates, LEGACY_EXCHANGE_CURRENCIES);
-  if (!legacy && !exactKeys(value.rates, EXCHANGE_CURRENCIES)) return null;
-  for (const currency of legacy ? LEGACY_EXCHANGE_CURRENCIES : EXCHANGE_CURRENCIES) {
+  const tiers = [EXCHANGE_CURRENCIES, CENTRAL_ASIA_EXCHANGE_CURRENCIES, LEGACY_EXCHANGE_CURRENCIES];
+  const currencies = tiers.find(tier => exactKeys(value.rates as Record<string, unknown>, tier));
+  if (!currencies) return null;
+  for (const currency of currencies) {
     const rate = value.rates[currency];
     // The existing reference cross-rate keeps Decimal's 40 significant digits.
     if (typeof rate !== 'string' || !/^\d{1,18}(?:\.\d{1,40})?$/.test(rate)
       || Number(rate) <= 0) return null;
   }
   const snapshot = value as ExchangeRateSnapshot;
-  if (!legacy) return snapshot;
-  const { TJS, TMT } = REFERENCE_FX_SNAPSHOT.rates;
-  return { ...snapshot, rates: { ...snapshot.rates, TJS, TMT } };
+  if (currencies === EXCHANGE_CURRENCIES) return snapshot;
+  return { ...snapshot, rates: { ...REFERENCE_FX_SNAPSHOT.rates, ...snapshot.rates } };
 }
 
 /** A same-country saved draft retains its display/conversion snapshot, including GE/USD. */
@@ -100,9 +100,10 @@ export function parseVehicleEstimateSeed(value: unknown): VehicleEstimateSeed | 
     || !['', 'new', 'used'].includes(String(input.condition))) return null;
   for (const field of ['price', 'displacementCc', 'powerHp', 'freight', 'insurance'] as const)
     if (input[field] !== '' && !decimal(input[field])) return null;
-  const unusedTajikEuroRate = input.country === 'TJ' && input.powertrain === 'bev' && input.euroRate === '';
+  const unusedEuroRate = input.euroRate === '' && (input.country === 'TJ' && input.powertrain === 'bev'
+    || input.country === 'BY' && (input.powertrain === 'bev' || input.powertrain === 'erev'));
   if (!decimal(input.transactionRate, true) || !decimal(input.usdRate, true)
-    || (!unusedTajikEuroRate && !decimal(input.euroRate, true))) return null;
+    || (!unusedEuroRate && !decimal(input.euroRate, true))) return null;
   if ((input.manufactureDate !== '' && !parseManufactureMonth(input.manufactureDate as string))
     || (!(editedDate && input.customsDate === '') && !parseCustomsDate(input.customsDate as string))) return null;
   if (hasEstimate && !readManufactureEstimate(value.manufactureEstimate, input.manufactureDate)) return null;

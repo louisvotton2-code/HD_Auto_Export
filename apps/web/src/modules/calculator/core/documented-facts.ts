@@ -28,8 +28,8 @@ export function invalidDocumentedFields(input: Record<string, unknown>) {
 /** Decision 74: a verified year with no month is July 1 on a personal EAEU declaration. */
 export function applyDocumentedYear(input: CalculationInput): CalculationInput {
   if (input.manufactureDate || input.manufactureDay !== undefined || !input.manufactureYear || !/^[1-9]\d{3}$/.test(input.manufactureYear)
-    || input.importerType !== 'individual' || !['KG', 'KZ', 'RU', 'AM'].includes(input.country)
-    || !['petrol', 'diesel', 'hev', 'phev'].includes(input.powertrain) || (input.country === 'KZ' && input.kzDeclaration && input.kzDeclaration !== 'personal'))
+    || input.importerType !== 'individual' || !['KG', 'KZ', 'RU', 'AM', 'BY'].includes(input.country)
+    || (input.country !== 'BY' && !['petrol', 'diesel', 'hev', 'phev'].includes(input.powertrain)) || (input.country === 'KZ' && input.kzDeclaration && input.kzDeclaration !== 'personal'))
     return input;
   return { ...input, manufactureDate: input.manufactureYear + '-07', manufactureDay: input.manufactureYear + '-07-01' };
 }

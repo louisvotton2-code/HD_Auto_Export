@@ -1,5 +1,6 @@
 import al from '../../../public/flags/al.svg?site-asset';
 import am from '../../../public/flags/am.svg?site-asset';
+import by from '../../../public/flags/by.svg?site-asset';
 import cn from '../../../public/flags/cn.svg?site-asset';
 import gb from '../../../public/flags/gb.svg?site-asset';
 import ge from '../../../public/flags/ge.svg?site-asset';
@@ -15,7 +16,7 @@ import styles from './country-flag.module.css';
 
 export type FlagCountryCode = DestinationCountryCode | 'CN' | 'GB';
 const flags: Record<FlagCountryCode, string> = {
-  AL: al, AM: am, CN: cn, GB: gb, GE: ge, KG: kg, KZ: kz, RU: ru, TJ: tj, TM: tm, UZ: uz,
+  AL: al, AM: am, BY: by, CN: cn, GB: gb, GE: ge, KG: kg, KZ: kz, RU: ru, TJ: tj, TM: tm, UZ: uz,
 };
 
 /** Local SVG set imported from flagcdn.com. Adjacent text supplies the accessible label. */

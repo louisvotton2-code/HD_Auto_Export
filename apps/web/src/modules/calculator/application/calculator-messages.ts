@@ -7,6 +7,7 @@ import { kgMethodMessages } from '../policies/kg/method-messages';
 import { alMethodMessages } from '../policies/al/method-messages';
 import { tjMethodMessages } from '../policies/tj/method-messages';
 import { tmMethodMessages } from '../policies/tm/method-messages';
+import { byMethodMessages } from '../policies/by/method-messages';
 import { feeDisplayMessages } from './fee-display-messages';
 import { stampMessages } from './stamp-messages';
 import { copyQuoteMessages } from './copy-messages';
@@ -23,6 +24,7 @@ export function getCalculatorMessages(locale: 'zh' | 'en' | 'ru') {
       AL: alMethodMessages[locale],
       TJ: tjMethodMessages[locale],
       TM: tmMethodMessages[locale],
+      BY: byMethodMessages[locale],
     },
     FeeDisplay: feeDisplayMessages[locale],
     ResultStamp: stampMessages[locale],

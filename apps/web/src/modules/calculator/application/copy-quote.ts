@@ -1,4 +1,4 @@
-import { usesAssessedPrice } from './page-input';
+import { usesAssessedPrice, showsEuroRate, usesEngineDisplacement } from './page-input';
 import { powerBasis } from './power-basis';
 import type { CountryRecord } from '../config/countries';
 import { needsTajikTariffInputs, TAJIK_TARIFF_FIELDS } from '../core/tajik-input';
@@ -42,9 +42,9 @@ export function getCopyQuoteFacts(
       value: { namespace: valueNamespace, key: value },
     });
   const electric = input.powertrain === 'bev';
-  if (country.needsPrice) literal(usesAssessedPrice(country.code, input.powertrain) ? 'tjCustomsValue' : 'price', `${input.price} ${input.currency}`);
+  if (country.needsPrice && input.price.trim()) literal(usesAssessedPrice(country.code, input.powertrain) ? 'tjCustomsValue' : 'price', `${input.price} ${input.currency}`);
   translated('powertrain', input.powertrain);
-  if (!electric && !(country.code === 'KG' && input.powertrain === 'erev'))
+  if (usesEngineDisplacement(country.code, input.powertrain))
     literal('displacement', input.displacementCc);
   if (country.needsPower) literal(powerBasis(input.powertrain), input.powerHp);
   if (country.needsManufactureDate) literal('manufactureDate', input.manufactureYear ?? input.manufactureDay ?? input.manufactureDate);
@@ -60,7 +60,7 @@ export function getCopyQuoteFacts(
   }
   if (country.needsPrice)
     literal('transactionRate', `${input.transactionRate} ${country.currency}/${input.currency}`);
-  if (country.needsEuroRate && !(electric && (country.code === 'RU' || country.code === 'TJ')))
+  if (showsEuroRate(country, input.powertrain) && !(electric && country.code === 'RU'))
     literal('euroRate', `${input.euroRate} ${country.currency}/EUR`);
   if (needsTajikTariffInputs(country.code, input.powertrain)) {
     for (const field of TAJIK_TARIFF_FIELDS) literal(field, `${input[field] ?? ''} ${field === 'tjExciseMinimum' ? 'EUR/cc' : '%'}`);

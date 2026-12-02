@@ -8,6 +8,8 @@ import { calculateAmReference, AM_REFERENCE_VERSION } from '../policies/am/refer
 import { calculateAlReference, AL_REFERENCE_VERSION } from '../policies/al/reference';
 import { calculateTjReference, TJ_REFERENCE_VERSION } from '../policies/tj/reference';
 import { calculateTmReference, TM_REFERENCE_VERSION } from '../policies/tm/reference';
+import { calculateByReference, BY_REFERENCE_VERSION, usesBelarusSeparateRates } from '../policies/by/reference';
+import { throughEaeuAnniversary } from '../policies/eaeu-personal';
 import { ageInMonths, parseCustomsDate, parseManufactureMonth } from './dates';
 import { Amount } from './decimal';
 import { COUNTRY_CURRENCIES } from './country-currencies';
@@ -29,6 +31,7 @@ const POLICIES = {
   AL: { version: AL_REFERENCE_VERSION, calculate: calculateAlReference },
   TJ: { version: TJ_REFERENCE_VERSION, calculate: calculateTjReference },
   TM: { version: TM_REFERENCE_VERSION, calculate: calculateTmReference },
+  BY: { version: BY_REFERENCE_VERSION, calculate: calculateByReference },
   GE: { version: GE_REFERENCE_VERSION, calculate: calculateGeReference },
 } satisfies Record<CountryCode, { version: string; calculate: (facts: ReferencePolicyFacts) => ReferencePolicyResult }>;
 
@@ -89,11 +92,19 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
   if (input.country !== 'AL' && tjManufactureYear === null) required.add('manufactureDate');
   const active = input.importerType === 'individual' || ['KG', 'KZ'].includes(input.country);
   const electric = input.powertrain === 'bev';
-  const seriesInKg = input.country === 'KG' && input.powertrain === 'erev';
+  const separateSeries = ['KG', 'BY'].includes(input.country) && input.powertrain === 'erev';
   const usesFreight = (FREIGHT_COUNTRIES.has(input.country)
     && !(input.country === 'KG' && input.importerType === 'individual')
     && input.country !== 'AM')
     || (input.country === 'KZ' && (electric || input.importerType === 'company' || input.kzDeclaration === 'goods'));
+  const manufactureText =
+    typeof input.manufactureDate === 'string' ? input.manufactureDate.trim() : '';
+  const customsText = typeof input.customsDate === 'string' ? input.customsDate.trim() : '';
+  const manufacture = input.country === 'AL' ? null : parseManufactureMonth(manufactureText);
+  const customs = parseCustomsDate(customsText);
+  const byUnifiedUsed = input.country === 'BY' && !usesBelarusSeparateRates(input.powertrain)
+    && manufacture !== null && customs !== null
+    && !throughEaeuAnniversary({ input, ageMonths: ageInMonths(manufacture, customs), ageYears: customs.year - manufacture.year }, 3);
   const numericFields = new Set<NumericField>();
   if (active) {
     if (input.country === 'GE' || input.country === 'TM') required.add('steering');
@@ -102,12 +113,13 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
       numericFields.add('price');
       numericFields.add('transactionRate');
     }
-    if (!electric && !seriesInKg) numericFields.add('displacementCc');
+    if (!electric && !separateSeries) numericFields.add('displacementCc');
     if (input.country === 'RU') {
       numericFields.add('powerHp');
       if (!electric) numericFields.add('euroRate');
     }
     if (input.country === 'KG' || (!electric && ['KZ', 'AM'].includes(input.country))) numericFields.add('euroRate');
+    if (input.country === 'BY' && !usesBelarusSeparateRates(input.powertrain)) numericFields.add('euroRate');
     if (needsTajikTariffInputs(input.country, input.powertrain)) {
       numericFields.add('euroRate');
       TAJIK_TARIFF_FIELDS.forEach(field => numericFields.add(field));
@@ -115,6 +127,7 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
     if (['UZ', 'TJ', 'TM'].includes(input.country)) numericFields.add('usdRate');
     if (input.country === 'UZ') required.add('condition');
     for (const field of numericFields) required.add(field);
+    if (byUnifiedUsed) required.delete('price');
     if (usesFreight || FREIGHT_COUNTRIES.has(input.country)) {
       // Unknown transport is an explicit estimate assumption, never a complete cost quote.
       for (const field of ['freight', 'insurance'] as const) {
@@ -161,11 +174,6 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
   for (const field of invalidDocumentedFields({ ...input })) result.fieldErrors[field] = 'invalid_option';
   if (input.country !== 'AL' && typeof input.manufactureDay === 'string' && input.customsDate && input.manufactureDay > input.customsDate)
     result.fieldErrors.manufactureDate = 'manufacture_after_customs';
-  const manufactureText =
-    typeof input.manufactureDate === 'string' ? input.manufactureDate.trim() : '';
-  const customsText = typeof input.customsDate === 'string' ? input.customsDate.trim() : '';
-  const manufacture = input.country === 'AL' ? null : parseManufactureMonth(manufactureText);
-  const customs = parseCustomsDate(customsText);
   if (
     input.country !== 'AL' &&
     ((manufactureText && !manufacture) ||
@@ -190,7 +198,7 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
   });
   if (input.importerType === 'company' && !['KG', 'KZ'].includes(input.country))
     return pending('company_rules_pending');
-  if (customs!.year !== 2026 && input.country !== 'TJ') return pending('rule_date_outside_reference');
+  if (customs!.year !== 2026 && input.country !== 'TJ' && input.country !== 'BY') return pending('rule_date_outside_reference');
 
   const policyFacts = {
     input: facts,
@@ -214,6 +222,6 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
     reason: 'reference_preview_only',
     total: result.lines
       .reduce((sum, line) => sum.add(line.amount), new Amount(0))
-      .toFixed(['GE', 'KG', 'TJ', 'TM'].includes(input.country) ? 2 : 0),
+      .toFixed(['GE', 'KG', 'TJ', 'TM', 'BY'].includes(input.country) ? 2 : 0),
   };
 }
