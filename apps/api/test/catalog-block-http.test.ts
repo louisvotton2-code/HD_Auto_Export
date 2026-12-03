@@ -82,14 +82,29 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     };
     assert.equal((await cards('Touring','10000')).length,1);
     assert.equal((await stats()).hits,1);
+    const preparedFiles=(await stats()).fileLoads;
+    assert.equal(preparedFiles,blockCount);
     await apply(2,'upsert','77000');
     assert.equal((await cards('ouring','10000')).length,0);
     assert.equal((await stats()).overlayHits,1);
+    await delay(1100);
+    for(const word of ['tour','ring','hatch']) assert.equal((await cards(word,'11000')).length,1);
+    await delay(100);
+    assert.equal((await stats()).fileLoads,preparedFiles,'reads of dirty vehicles do not reload unchanged files');
+    const fxBefore=await db.pool.query('SELECT as_of FROM public_fx_quote WHERE id=1');
+    await seedSyntheticFx(db,'b');
+    const fxAfter=await db.pool.query('SELECT as_of FROM public_fx_quote WHERE id=1');
+    assert.deepEqual(fxAfter.rows,fxBefore.rows,'these are genuine different prices with the same provider time');
+    assert.equal((await cards('synthetic','9700')).length,1);
+    await seedSyntheticFx(db,'a');
+    assert.equal((await cards('ynthetic','9700')).length,0);
+    await delay(100);
+    assert.equal((await stats()).fileLoads,preparedFiles,'price views cannot schedule file reads on a quote change');
     await apply(3,'withdraw','');
     assert.equal((await cards('HATCH','12000')).length,0);
     // A second change to the same bucket can exceed the one-step delta.
     // The resulting SQL fallback still returns the exact public snapshot.
-    assert.equal((await stats()).attempts,3);
+    assert.equal((await stats()).attempts,8);
   } finally {
     await app?.app.close();
     await db.close();
