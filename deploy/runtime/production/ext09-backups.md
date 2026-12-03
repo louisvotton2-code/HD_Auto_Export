@@ -10,6 +10,22 @@
 
 生产首次验证使用仅该次命令读取的自有数据配置及 `--retain-for-restore`。已有两份加密备份在验证期间继续保留。使用隔离 PostgreSQL 并加 `--finalize`，它会先校验密文，再记录与该恢复点绑定的明文组件恢复证明和清理临时文件。启动例行范围前核实成功证明，容量控制器读取同一份例行配置，按自有数据实测样本估算新恢复点，并继续计入旧备份当前占盘。若恢复全量备份范围，先让已发布的自有范围容量决定失效，再切换例行配置和容量脚本。
 
+## 恢复 0067 自录车源权限
+
+自有和全量归档都保留两张自录车源派生表的结构和数据。例行转储及恢复继续忽略对象所有者和 ACL。0067 的两个触发器函数和回填函数在新库创建时会恢复 PostgreSQL 默认执行权限，恢复端必须在放行应用连接前重新撤销 `PUBLIC EXECUTE`。
+
+首方隔离核验完成 post-data 后自动执行同一检查。有 0067 时向 `verify-first-party-restore.py` 提供 `--staff-catalog-restricted-role <受限角色>`。角色须已在隔离实例存在，与恢复对象所有者不同且不能成为该所有者。全新实例可显式使用内置的 `pg_read_all_data` 作为权限验证身份，无需创建账号。将签版 SQL 与核验脚本放在同一目录。本次校验结果写入新的恢复证明。完全无 0067 对象的旧账本可跳过。已有恢复证明仍按原口径读取。
+
+对实际首方或全量恢复，在新库保持隔离、加载完整 schema 与数据（首方还需加载补充记录）后，以恢复对象的实际所有者，通过原有可信连接运行同一份签版 SQL。数据库名必须是本次的新恢复目标。使用部门实际的受限角色或由已审恢复配置明确指定的等效角色。其余角色和 ACL 仍按原受审配置重建。历史 format=1 的 `runtime.py restore` 由运行入口执行同一检查，选项见[常规恢复说明](../README.md#历史隔离环境备份与恢复工具)。
+
+```sh
+psql -XAtq -v ON_ERROR_STOP=1 -d "$restore_database" \
+  -v restore_database="$restore_database" -v restricted_role="$restricted_role" \
+  -f deploy/runtime/production/restore-staff-catalog-acl.sql
+```
+
+0067 应返回 `verified`。旧账本且无 0067 对象时返回 `not-applicable`。账本、对象、所有者或角色不符时保持新库隔离，保留失败记录，按准确恢复配置处理后重验。成功仅证明这三个函数的执行权限和对象绑定。实际接流前仍核验后台发布及自录目录。
+
 ## 通用流程及整库归档
 
 前提：API 和 worker 均已部署 0026 物理删除保护；私有配置 mediaLeaseCommand 为实际 API 镜像执行 `node dist/backup-lease-cli.js` 的命令数组。程序追加 acquire/release 与唯一 reference。持久保护没有自动到期；中断后确认归档进程停止，再按该 reference 释放，不能批量清 lease。

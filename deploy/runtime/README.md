@@ -80,7 +80,9 @@ python3 deploy/runtime/runtime.py --env /absolute/private/restore.env --project 
 python3 deploy/runtime/runtime.py --env /absolute/private/restore.env --project hd-ops01-restore --compose-override deploy/runtime/compose.proxy.yaml --compose-override deploy/runtime/compose.media.yaml restore --backup /absolute/private/backups/ops01-20261108
 ```
 
-恢复拒绝已有PG或媒体数据、运行中目标服务、摘要不符、重复/越界/链接归档项；不自动清空或覆盖失败目标。先将dump单事务恢复至空库，再放回已校验媒体；失败目标保持隔离、不要对外切换。接着用该项目和env执行 `run --rm migrate`、`up -d --wait api web proxy`。重新登录并核对记录、发布/下架状态、图片字节hash、权限，执行容器重建后再验证。源环境和目标均保留至用户确认。
+恢复拒绝已有 PG 或媒体数据、运行中目标服务、摘要不符、重复或越界归档项及链接。脚本将 dump 单事务恢复至空库，按原对象所有者 `hd_app` 执行 0067 共享权限核验，再放回已校验媒体。早于 0067 的备份沿用原恢复命令。含 0067 的备份须在恢复命令末尾追加 `--staff-catalog-restricted-role pg_read_all_data`，或指定已有的受审受限角色。全新 PostgreSQL 目标可使用内置的 `pg_read_all_data` 检查函数执行权限，无需创建账号或向该角色授权。
+
+核验未通过时应用保持停止，保留失败目标供隔离诊断。通过后按恢复账本使用对应签版的迁移入口，再启动并验收 API、官网和网关。重新登录核对记录、发布和下架、图片哈希与实际应用账号权限。源环境和目标均保留至用户确认。
 
 ### 定期备份上线步骤
 

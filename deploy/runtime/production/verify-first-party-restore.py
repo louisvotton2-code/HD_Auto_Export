@@ -17,6 +17,7 @@ import tarfile
 from first_party_data import (
     BACKUP_SCHEMA_SQL, DICTIONARY_PROJECTION_TABLES, MARKET_PROJECTION_TABLES, NOTE_MEDIA_TABLE, SCOPE,
     VARIANT_PROJECTION_TABLES, analytics_restore_retention_sql, backup_schema, fingerprint_sql,
+    restore_staff_catalog_acl,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -138,7 +139,7 @@ def verify_empty_catalog_projections(read):
     verify_empty_supplier_projection(read, DICTIONARY_PROJECTION_MIGRATION, DICTIONARY_PROJECTION_TABLES, 'dictionary')
 
 
-def verify_database(point, container, user, manifest):
+def verify_database(point, container, user, manifest, *, staff_catalog_restricted_role=None):
     need(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', container)
          and re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}', user)
          and not any(os.getenv(name) for name in ('DOCKER_HOST', 'DOCKER_CONTEXT')),
@@ -166,6 +167,7 @@ def verify_database(point, container, user, manifest):
         with (point/'database.dump').open('rb') as dump:
             subprocess.run([*pg_restore, '--section', 'post-data'], stdin=dump, check=True,
                            capture_output=True, timeout=360)
+        staff_catalog_acl = restore_staff_catalog_acl(psql, database, staff_catalog_restricted_role)
         features = backup_schema(read(BACKUP_SCHEMA_SQL))
         retained = json.loads(read(fingerprint_sql(restored=True, **features)))
         need(retained == manifest['retainedData'], 'Restored data differs from the protected snapshot')
@@ -178,12 +180,13 @@ def verify_database(point, container, user, manifest):
         verify_empty_market_projection(read)
         verify_empty_catalog_projections(read)
         read(analytics_restore_retention_sql())
+        safety['staffCatalogAcl'] = staff_catalog_acl
         return retained, safety
     finally:
         read(f'DROP DATABASE {database}', target='postgres')
 
 
-def check(point, container, user, finalize=False):
+def check(point, container, user, finalize=False, *, staff_catalog_restricted_role=None):
     runtime = routine()
     lock_path = point.parent/'routine.lock'
     lock_context = (os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
@@ -222,13 +225,16 @@ def check(point, container, user, finalize=False):
                 captured_proof = json.loads(saved_proof.read_bytes())
         if captured_proof is None:
             verified_components(point, manifest, runtime)
-            retained, safety = verify_database(point, container, user, manifest)
+            retained, safety = verify_database(
+                point, container, user, manifest, staff_catalog_restricted_role=staff_catalog_restricted_role,
+            )
             media_count = verify_media(point/'media.tar.gz', manifest['media'], safety['media'])
             result = {'backupScope':SCOPE, 'input':'plaintext-components', 'allRetainedDataMatched':True,
                       'databaseSha256':manifest['files']['database.dump']['sha256'],
                       'manifestSha256':manifest_hash, 'retainedTables':len(retained),
                       'mediaOriginalsVerified':media_count, 'mediaReferencesVerified':len(safety['media']),
-                      'migrationLedger':safety['migrationLedger'], 'supplierWorkerDisabled':True,
+                      'migrationLedger':safety['migrationLedger'], 'staffCatalogAcl':safety['staffCatalogAcl'],
+                      'supplierWorkerDisabled':True,
                       'supplierRawDataExcluded':True, 'analyticsRetentionPruned':True,
                       'verifiedAt':datetime.now(timezone.utc).isoformat()}
         else:
@@ -252,9 +258,17 @@ def main():
     parser.add_argument('--container', required=True)
     parser.add_argument('--user', default='postgres')
     parser.add_argument('--finalize', action='store_true')
+    parser.add_argument('--staff-catalog-restricted-role',
+                        help='Existing execution-restricted PostgreSQL role required when 0067 is present')
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.point, args.container, args.user, args.finalize), sort_keys=True))
+        proof = check(args.point, args.container, args.user, args.finalize,
+                      staff_catalog_restricted_role=args.staff_catalog_restricted_role)
+        print(json.dumps(proof, sort_keys=True))
+    except subprocess.CalledProcessError as error:
+        if any(arg.startswith('--set=restore_database=') for arg in error.cmd):
+            raise SystemExit('0067 ACL recovery failed. Check the isolated target and required restricted role.') from None
+        raise SystemExit('First-party restore verification did not complete') from None
     except ValueError as error:
         if type(error) is ValueError:
             raise SystemExit(str(error)) from None

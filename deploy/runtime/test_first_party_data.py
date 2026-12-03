@@ -175,6 +175,41 @@ class FirstPartyCatalogProjections(unittest.TestCase):
                     restore.verify_empty_supplier_projection(lambda _sql: next(results), migration, tables, name)
 
 
+class StaffCatalogRestoreAcl(unittest.TestCase):
+    def test_recovery_helper_passes_exact_database_and_configured_restricted_role(self):
+        with patch.object(restore.subprocess, 'run', return_value=SimpleNamespace(stdout=b'verified\n')) as command:
+            self.assertEqual(restore.restore_staff_catalog_acl(['psql'], 'recovery_target', 'restricted_writer'),
+                             'verified')
+        args, options = command.call_args
+        self.assertEqual(args[0], ['psql', '-d', 'recovery_target', '--set=restore_database=recovery_target',
+                                  '--set=restricted_role=restricted_writer', '-f', '-'])
+        self.assertEqual(options['input'], (restore.HERE/'restore-staff-catalog-acl.sql').read_bytes())
+        self.assertTrue(options['check'])
+
+    def test_pre_0067_noop_and_unexpected_response(self):
+        for response, expected in [(b'not-applicable\n', 'not-applicable'), (b'unknown\n', None)]:
+            with self.subTest(response=response), patch.object(
+                restore.subprocess, 'run', return_value=SimpleNamespace(stdout=response),
+            ) as command:
+                if expected:
+                    self.assertEqual(restore.restore_staff_catalog_acl(['psql'], 'old_recovery', None), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Unexpected 0067'):
+                        restore.restore_staff_catalog_acl(['psql'], 'old_recovery', None)
+                self.assertIn('--set=restricted_role=', command.call_args.args[0])
+
+    def test_recovery_sql_binds_exact_migration_and_three_functions(self):
+        migration = restore.HERE.parents[2]/'apps/api/migrations/0067_staff_catalog_inputs.sql'
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        self.assertIn(hashlib.sha256(migration.read_bytes()).hexdigest(), sql)
+        for function in ('insert_staff_catalog_publication()', 'insert_staff_catalog_localization()',
+                         'fill_staff_catalog_inputs(uuid,integer)'):
+            self.assertIn('public.'+function, sql[sql.index('REVOKE EXECUTE'):])
+        self.assertIn("has_function_privilege(restricted,id,'EXECUTE')", sql)
+        self.assertIn('AND NOT later_entry THEN', sql)
+        self.assertIn("current_database() <> current_setting('hd.restore_database')", sql)
+
+
 class FirstPartyPixelSettings(unittest.TestCase):
     def test_supplier_settings_are_staged_and_staff_settings_remain_in_the_dump(self):
         options = data.dump_options()

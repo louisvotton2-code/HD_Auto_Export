@@ -1,7 +1,9 @@
 """PostgreSQL data scope for a recovery point containing the site's own records."""
 
+from functools import partial
 import json
 import os
+from pathlib import Path
 import re
 import resource
 import subprocess
@@ -188,6 +190,20 @@ def measurement_sql():
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE c.relkind IN ('r','m') AND n.nspname IN ('public','drizzle','pg_catalog')
           AND NOT (n.nspname='public' AND c.relname IN ({omitted}))"""
+
+
+def restore_staff_catalog_acl(psql, database, restricted_role, *, restore_owner=None, execute=None):
+    args = [*psql, '-d', database, '--set=restore_database='+database,
+            '--set=restricted_role='+(restricted_role or '')]
+    if restore_owner is not None:
+        args.append('--set=restore_owner='+restore_owner)
+    sql = (Path(__file__).resolve().parent/'restore-staff-catalog-acl.sql').read_bytes()
+    if execute is None:
+        execute = partial(subprocess.run, check=True)
+    result = execute([*args, '-f', '-'], input=sql, capture_output=True, timeout=30).stdout.strip()
+    if result not in (b'not-applicable', b'verified'):
+        raise ValueError('Unexpected 0067 ACL recovery result')
+    return result.decode('ascii')
 
 
 def analytics_restore_retention_sql():

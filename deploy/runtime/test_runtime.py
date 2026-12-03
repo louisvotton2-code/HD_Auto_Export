@@ -164,16 +164,66 @@ class RuntimeFailureTests(unittest.TestCase):
         with r.tarfile.open(self.backup/'media.tar','w'): pass
         (self.backup/'manifest.json').write_text(json.dumps({'format':1,'databaseSha256':r.digest(self.backup/'database.dump'),'mediaTarSha256':r.digest(self.backup/'media.tar'),'media':{}}))
         def empty(args, **kwargs):
-            return subprocess.CompletedProcess(args, 0, stdout='\n')
+            stdout = b'not-applicable\n' if '--set=restore_owner=hd_app' in args else '\n'
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
         with patch.object(r, 'run', side_effect=empty) as run:
             self.invoke('restore')
         calls = [(call.args[0], call.kwargs) for call in run.call_args_list]
         restore = next(index for index, (args, _) in enumerate(calls) if 'pg_restore' in args)
         args, kwargs = calls[restore + 1]
         self.assertIn('psql', args)
-        self.assertIn('ON_ERROR_STOP=1', args)
+        self.assertIn('--set=restore_owner=hd_app', args)
+        self.assertIn('--set=restricted_role=', args)
         self.assertEqual(args[args.index('-d') + 1], calls[restore][0][calls[restore][0].index('-d') + 1])
+        self.assertIn(b'$staff_restore$', kwargs['input'])
+        args, kwargs = calls[restore + 2]
+        self.assertIn('ON_ERROR_STOP=1', args)
         self.assertIn(b'$analytics_retention$', kwargs['input'])
+    def test_format_one_0067_acl_gate_requires_valid_result_before_media_and_start_hint(self):
+        self.backup.mkdir()
+        (self.backup/'database.dump').write_bytes(b'fixture')
+        name = '01234567-0123-4123-8123-012345678901.webp'
+        body = b'synthetic media'
+        with r.tarfile.open(self.backup/'media.tar', 'w') as tar:
+            entry = r.tarfile.TarInfo(name)
+            entry.size = len(body)
+            tar.addfile(entry, io.BytesIO(body))
+        (self.backup/'manifest.json').write_text(json.dumps({
+            'format': 1, 'databaseSha256': r.digest(self.backup/'database.dump'),
+            'mediaTarSha256': r.digest(self.backup/'media.tar'), 'media': {name: r.hashlib.sha256(body).hexdigest()},
+        }))
+
+        for role, response in [(None, None), ('absent_role', None),
+                               ('pg_read_all_data', b'unknown'), ('pg_read_all_data', b'verified\n')]:
+            with self.subTest(role=role, response=response):
+                def restore_result(args, **kwargs):
+                    self.calls.append((args, kwargs))
+                    if '--set=restore_owner=hd_app' in args:
+                        self.assertIn('--set=restricted_role='+(role or ''), args)
+                        self.assertIn('--set=restore_database=hd_auto', args)
+                        if response is None:
+                            raise subprocess.CalledProcessError(1, args)
+                        return subprocess.CompletedProcess(args, 0, stdout=response)
+                    return subprocess.CompletedProcess(args, 0, stdout='\n')
+
+                self.calls.clear()
+                output = io.StringIO()
+                options = ('--staff-catalog-restricted-role', role) if role else ()
+                with patch.object(r, 'run', side_effect=restore_result), patch.object(sys, 'stdout', output):
+                    if response == b'verified\n':
+                        self.invoke('restore', extra=options)
+                    else:
+                        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                            self.invoke('restore', extra=options)
+                self.assertEqual([args[-1] for args, _ in self.calls if 'up' in args], ['postgres'])
+                if response == b'verified\n':
+                    self.assertIn('0067 ACL verified', output.getvalue())
+                    self.assertEqual((self.root/'media'/name).read_bytes(), body)
+                else:
+                    self.assertNotIn('verify API/web/proxy', output.getvalue())
+                    self.assertFalse((self.root/'media'/name).exists())
+                    self.assertFalse(any(b'$analytics_retention$' in kwargs.get('input', b'') for _, kwargs in self.calls))
+
     def test_image_derivative_restore_and_link_rejection(self):
         self.backup.mkdir();(self.backup/'database.dump').write_bytes(b'fixture')
         names={f'01234567-0123-4123-8123-012345678901.{variant}.webp': bytes(variant,'ascii')
@@ -184,7 +234,9 @@ class RuntimeFailureTests(unittest.TestCase):
         manifest={'format':1,'databaseSha256':r.digest(self.backup/'database.dump'),'mediaTarSha256':r.digest(self.backup/'media.tar'),
                   'media':{name:r.hashlib.sha256(body).hexdigest() for name,body in names.items()}}
         (self.backup/'manifest.json').write_text(json.dumps(manifest))
-        def empty(args,**kw):return subprocess.CompletedProcess(args,0,stdout='\n')
+        def empty(args, **kw):
+            stdout = b'not-applicable\n' if '--set=restore_owner=hd_app' in args else '\n'
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
         with patch.object(r,'run',side_effect=empty):self.invoke('restore')
         for name,body in names.items():
             self.assertEqual((self.root/'media'/name).read_bytes(),body)
