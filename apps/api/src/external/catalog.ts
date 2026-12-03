@@ -252,7 +252,8 @@ function matches(query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=fal
   const conditions=(clauses:string[])=>clauses.length?` AND ${clauses.join(' AND ')}`:'';
   const structured=conditions(where), search=conditions(text);
   const makeOnly=Boolean(query.make)&&where.length===1&&text.length===0;
-  return {where:structured+search,structured,search,values,indexedHan,keywordScope,makeOnly};
+  const makeModelOnly=Boolean(query.make && query.model) && where.length===2 && text.length===0;
+  return {where:structured+search,structured,search,values,indexedHan,keywordScope,makeOnly,makeModelOnly};
 }
 
 // Fixed-width inverse microseconds and UUID preserve newest-first/id-ascending order.
@@ -671,7 +672,7 @@ const variantWinnerLabels = `SELECT label.listing_id,label.generation_label AS g
   ) extra ON true`;
 
 type OverviewFacetRow = CatalogFacetRow & {pending_make_winner?:string|null};
-export type SupplierFacetPhase = 'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_pending_labels'|'supplier_label_fallback';
+export type SupplierFacetPhase = 'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_variant_projection'|'supplier_pending_labels'|'supplier_label_fallback';
 
 async function resolvePendingOverviewLabels(tx:Queryable,rows:OverviewFacetRow[],locale:Locale,observe?: (phase:SupplierFacetPhase)=>void,
   beforeSupplement?:()=>Promise<void>) {
@@ -787,6 +788,23 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   const mode=!indexedHan&&(shortScoped||overview&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
+  if(projection==='variants' && !pairs && match.makeModelOnly) {
+    const ready=await tx.query<{generation:string}>(`SELECT generation FROM public.external_variant_scopes
+      WHERE make_id=$1 AND model_id=$2 AND phase='ready'`,[query.make,query.model]);
+    await beforeSupplement?.();
+    if(ready.rows[0]) {
+      observe?.('supplier_variant_projection');
+      const result=await tx.query<CatalogFacetRow>(`SELECT d.kind,d.id,$2::text AS make_id,$3::text AS model_id,
+        count(*)::int AS count,substring(min((m.label_order||d.name) COLLATE "C") FROM 55) AS name
+        FROM public.external_variant_members m CROSS JOIN LATERAL (VALUES
+          ('trim',m.trim_id,m.trim_names[$1::int]),('generation',m.generation_id,m.generation_names[$1::int])
+        ) d(kind,id,name)
+        WHERE m.make_id=$2 AND m.model_id=$3 AND m.generation=$4::uuid AND (m.locale_mask & (1 << ($1::int-1)))<>0
+          AND d.id IS NOT NULL GROUP BY d.kind,d.id`,
+        [['zh','en','ru'].indexOf(query.locale)+1,query.make,query.model,ready.rows[0].generation]);
+      return result.rows.map(row=>row.name && isPublicText(row.name)?row:{...row,name:fallbackExternalTitle(query.locale).text});
+    }
+  }
   const scope=pairs?` AND ${catalogModelScope(values,pairs,'f.make_id','f.model_id')}`:'';
   const where=match.where+scope;
   const matchingValues=[...values];

@@ -461,11 +461,12 @@ export async function buildApp(config:Config=readConfig(), options:{
         LEFT JOIN analytics_ad_creative_daily v ON false LIMIT 0`);
       if(config.publicSeoEnabled) await db.pool.query('SELECT 1 FROM seo_external_selection LIMIT 0');
       if(config.externalCatalog) {
-        const externalReady=await db.pool.query(`SELECT el.formal_primary,el.first_imported_at,j.received_seq,sb.hash,sb.compressed,ss.revision,state.revision,state.locale_counts,f.locale_mask,o.text_source_identities,fs.version,fs.detail_turn,fs.timing_started_at,obs.slot_at,ve.export_status,ev.source_revision,ev.overview,overview.row_count,overview.make_winner_labels,global_facets.row_count,keyword.ready,keyword_match.locale FROM external_catalog_state state
+        const externalReady=await db.pool.query(`SELECT el.formal_primary,el.first_imported_at,j.received_seq,sb.hash,sb.compressed,ss.revision,state.revision,state.locale_counts,f.locale_mask,o.text_source_identities,fs.version,fs.detail_turn,fs.timing_started_at,obs.slot_at,ve.export_status,ev.source_revision,ev.overview,overview.row_count,overview.make_winner_labels,global_facets.row_count,variants.phase,variant_member.trim_names,keyword.ready,keyword_match.locale FROM external_catalog_state state
           JOIN public_catalog_state s ON s.id=state.id
           LEFT JOIN external_catalog c ON false LEFT JOIN external_catalog_search x ON false LEFT JOIN external_catalog_filter f ON false
           LEFT JOIN external_catalog_overview_groups overview ON false
           LEFT JOIN external_catalog_global_facets global_facets ON false
+          LEFT JOIN external_variant_scopes variants ON false LEFT JOIN external_variant_members variant_member ON false
           LEFT JOIN external_catalog_keyword_match_state keyword ON false
           LEFT JOIN external_catalog_keyword_match keyword_match ON false
           LEFT JOIN external_media m ON false LEFT JOIN external_translation_trials t ON false
