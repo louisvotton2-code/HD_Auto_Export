@@ -10,7 +10,7 @@ type Message={id:number;action:'load';locale:BlockLocale;key:string}|
   {id:number;action:'loadOverview';meta:BlockMeta;token:string}|
   {id:number;action:'release';locale:BlockLocale}|
   {id:number;action:'releaseOverview';locale:BlockLocale;key:string|null}|
-  {id:number;action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:BlockQueryContext;expiresAt:number};
+  {id:number;action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:BlockQueryContext;expiresAt:number;executionMs?:number;abandoned?:Int32Array<SharedArrayBuffer>};
 const port=parentPort!;
 const {root,maxBytes,maxBuildBytes}=workerData as {root:string;maxBytes:number;maxBuildBytes:number};
 const store=new BlockCatalog({maxBytes,maxBuildBytes});
@@ -71,7 +71,9 @@ port.on('message',async(message:Message)=>{
       const installedFx=catalogBlockImageFx(file.bytes),result=store.putPackedFx(meta,installedFx,file.bytes);
       reply(result.status==='stored'?{...result,meta,factsToken:null,installedFxToken:file.token,installedFx,residentBytes:store.residentBytes}:result);
     } else {
-      const deadlineMs=message.expiresAt-performance.timeOrigin;
+      if(message.abandoned && Atomics.load(message.abandoned,0))return reply({status:'fallback',reason:'aborted'});
+      const deadlineMs=Math.min(message.expiresAt-performance.timeOrigin,
+        message.executionMs===undefined?Infinity:performance.now()+message.executionMs);
       reply(store.query(message.manifest,message.query,{...message.options,deadlineMs}));
     }
   } catch {

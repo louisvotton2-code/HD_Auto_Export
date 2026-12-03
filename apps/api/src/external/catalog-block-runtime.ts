@@ -466,8 +466,11 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
       }
       this.counters.changedIds+=overlay.ids.length;
     }
-    const ms=Math.floor(Math.min(200,remainingMs-(performance.now()-started)-400));
-    const result=await this.control.send({action:'query',manifest,query,options:{needle:stamp.needle,fx,offset,limit,overlay,overview}},ms,signal);
+    // Keep the final 400 ms for hydration or authoritative SQL. A queued
+    // calculator may use spare wall time, never an extra execution slice.
+    const foregroundUntil=started+remainingMs-400;
+    const ms=Math.floor(Math.min(200,foregroundUntil-performance.now()));
+    const result=await this.control.send({action:'query',manifest,query,options:{needle:stamp.needle,fx,offset,limit,overlay,overview}},ms,signal,foregroundUntil);
     if (overview && changed()) return this.changedCache();
     if (result.status==='hit') {
       this.counters.hits++;

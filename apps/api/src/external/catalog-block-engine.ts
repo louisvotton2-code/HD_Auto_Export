@@ -282,14 +282,23 @@ function matchBlock(b: Packed, q: PublicVehicleQuery, p: Plan) {
     }
   }
 
+  // Exact byte search throughout. The one-byte string uses the same offsets as the UTF-8 buffer.
+  const canSwitch = b.n >= 128 && b.text.length <= 128 * 1024;
+  let rawHits = 0, tailStart = 0, tail: string | undefined, literal = '';
   while (i < b.n) {
-    const hit = b.text.indexOf(p.needle, pos);
-    if (hit === -1) break;
+    const relative = tail === undefined ? b.text.indexOf(p.needle, pos) : tail.indexOf(literal, pos - tailStart);
+    if (relative < 0) break;
+    const hit = tail === undefined ? relative : relative + tailStart;
     while (i + 1 < b.n && b.off[i + 1]! <= hit) i++;
     if (matchesFacts(i)) {
       flags[i] = 1; count++;
     }
     pos = b.off[++i]!;
+    if (canSwitch && ++rawHits === 12 && i <= 72 && b.n - i >= 64) {
+      tailStart = pos;
+      tail = b.text.toString('latin1', pos);
+      literal = p.needle.toString('latin1');
+    }
   }
   return { flags, count };
 }
@@ -302,7 +311,11 @@ class OverviewCounts {
   private codes=new Uint32Array(200);
   add(block:Packed,matched:Uint8Array) {
     const lookup:(MakeWinner|undefined)[]=[];
-    for(let i=0;i<matched.length;i++){
+    // The verified newest rank already includes the UUID tie-break. Its first
+    // matching row per local make is the only candidate for the global winner.
+    const newest=block.order.newest;
+    for(let at=0;at<matched.length;at++){
+      const i=newest?newest[at]!:at;
       if(!matched[i])continue;
       const code=block.overview![i]!;
       this.codes[code]=this.codes[code]!+1;
@@ -321,10 +334,13 @@ class OverviewCounts {
           if(this.makes.size>=2048)return false;
           winner={count:0,newest:[block,i]};this.makes.set(name,winner);
         }
+        if(compare(block,i,winner.newest[0],winner.newest[1],'newest')<0)winner.newest=[block,i];
         lookup[make]=winner;
+      } else if(!newest && compare(block,i,winner.newest[0],winner.newest[1],'newest')<0){
+        // A transaction overlay may be packed with just its requested sort.
+        winner.newest=[block,i];
       }
       winner.count++;
-      if(compare(block,i,...winner.newest,'newest')<0)winner.newest=[block,i];
     }
     return true;
   }
@@ -369,8 +385,28 @@ function restoreMatches(source:Uint8Array,at:number,rows:number) {
 
 function mergeTop(existing: Selected[], b: Packed, flags: Uint8Array, p: Plan): Selected[] {
   if (!p.needed) return [];
-  const ids = b.order[p.sort]!, out: Selected[] = [];
+  const ids = b.order[p.sort]!;
   let i = 0, j = 0;
+  if (existing.length === p.needed) {
+    while (j < ids.length && !flags[ids[j]!]) j++;
+    const tail = existing[p.needed - 1]!;
+    // Both ranks include the UUID tie-break. When this bucket's best
+    // surviving match follows the page tail, it cannot enter the prefix.
+    if (j === ids.length || compare(tail[0], tail[1], b, ids[j]!, p.sort) <= 0) return existing;
+    // A competitive row can still follow most of the accumulated page. Copy
+    // that prefix once instead of comparing each row to the same bucket head.
+    const first = existing[0]!;
+    if (compare(first[0], first[1], b, ids[j]!, p.sort) <= 0) {
+      let hi = existing.length - 1;
+      i = 1;
+      while (i < hi) {
+        const mid = (i + hi) >>> 1, entry = existing[mid]!;
+        if (compare(entry[0], entry[1], b, ids[j]!, p.sort) <= 0) i = mid + 1;
+        else hi = mid;
+      }
+    }
+  }
+  const out: Selected[] = i ? existing.slice(0, i) : [];
   while (out.length < p.needed && (i < existing.length || j < ids.length)) {
     while (j < ids.length && !flags[ids[j]!]) j++;
     if (j === ids.length) {

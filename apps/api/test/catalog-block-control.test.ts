@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import test from 'node:test';
 import {Worker} from 'node:worker_threads';
-import {CatalogBlockControl} from '../src/external/catalog-block-control.js';
+import {CatalogBlockControl,type CatalogBlockRequest} from '../src/external/catalog-block-control.js';
 import type {BlockLocale,BlockMeta} from '../src/external/catalog-block-types.js';
 
 const fixture=`
@@ -179,4 +179,56 @@ test('a worker which stores a superseded attachment after its ACK is made unavai
     assert.equal(f.control.metrics().terminationReason,'stored-after-release');
     assert.equal(f.control.metrics().residentBytes,0);assert.deepEqual(f.invalidations,[undefined]);
   }finally{await f.control.close();}
+});
+
+
+test('only pending queries reserve foreground wait, capped before the SQL deadline and released on physical reply',async()=>{
+  type Posted={id:number;expiresAt:number;executionMs?:number;abandoned?:Int32Array<SharedArrayBuffer>};
+  const sent:Posted[]=[];
+  const worker=Object.assign(new EventEmitter(),{
+    threadId:1,
+    postMessage(message:Posted){sent.push(message);},
+    async terminate(){this.threadId=-1;return 0;}
+  });
+  const control=new CatalogBlockControl(worker as unknown as Worker,{hasHeadroom:()=>true,onInvalidate(){}});
+  const query:CatalogBlockRequest={
+    action:'query',manifest:{locale:'en',epoch:'a',policy:'p',blocks:[]},
+    query:{locale:'en',page:1,pageSize:1,catalog:'curated'},options:{needle:'sample',fx:null,offset:0,limit:1}
+  };
+  const hit={status:'hit',ids:[],total:0};
+  const fallback={status:'fallback',reason:'capacity'};
+  const ack=(i:number,result:object)=>worker.emit('message',{id:sent[i]!.id,result});
+  try {
+    const file=control.send({action:'load',locale:'ru',key:'000'},5000);
+    const hard=performance.now()+5000;
+    const first=control.send(query,1000,undefined,hard);
+    assert.equal(sent[1]!.executionMs,undefined); // The pending file grants no queue allowance.
+    const abort=new AbortController();
+    const next=control.send(query,1000,abort.signal,hard);
+    assert.equal(sent[2]!.executionMs,1000);
+    assert.ok(sent[2]!.expiresAt<=sent[1]!.expiresAt+1000.01);
+    assert.ok(sent[2]!.expiresAt>sent[1]!.expiresAt);
+    const short=performance.now()+500;
+    const overview=control.send({...query,options:{...query.options,overview:true}},1000,undefined,short);
+    assert.equal(sent[3]!.expiresAt,performance.timeOrigin+short);
+    assert.deepEqual(await control.send(query,1000,undefined,hard),fallback);
+    abort.abort();
+    assert.deepEqual(await next,{status:'fallback',reason:'aborted'});
+    assert.equal(Atomics.load(sent[2]!.abandoned!,0),1);
+    assert.equal(control.pendingCount,4);
+    ack(1,hit);ack(2,hit);ack(3,hit);ack(0,fallback);
+    assert.deepEqual(await Promise.all([first,overview,file]),[hit,hit,fallback]);
+    assert.equal(control.pendingCount,0);
+
+    const after=control.send(query,1000,undefined,hard);
+    const ticket=control.send({...query,options:{...query.options,prefix:true,captureMatches:true}},1000);
+    assert.equal(sent[4]!.executionMs,undefined);
+    assert.equal(sent[5]!.executionMs,undefined); // A speculative ticket gets its original attempt budget.
+    assert.ok(sent[5]!.expiresAt-sent[4]!.expiresAt<500);
+    const expired=control.send(query,1000,undefined,performance.now()-1);
+    assert.deepEqual(await expired,{status:'fallback',reason:'deadline'});
+    assert.equal(sent.length,6);
+    ack(4,hit);ack(5,hit);
+    assert.deepEqual(await Promise.all([after,ticket]),[hit,hit]);
+  } finally {await control.close();}
 });
