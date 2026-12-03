@@ -3,6 +3,9 @@ import type { PublicMedia } from '@hd/contracts/public';
 const storageKey = 'hd-auto:external-photo-failures:v1';
 const maxReports = 128;
 const reportTtlMs = 10 * 60 * 1000;
+// The edge allows a burst of five. Keep a single tab within that budget across navigations.
+const maxAttemptsPerMinute = 5;
+const reportWindowMs = 60_000;
 const reported = new Map<string, number>();
 
 function isRecent(at: unknown, now: number): at is number {
@@ -23,6 +26,16 @@ function readSessionReports(now: number): Map<string, number> {
   }
 }
 
+function hasReportBudget(sessionReports: ReadonlyMap<string, number>, now: number) {
+  const recent = new Set<string>();
+  for (const attempts of [sessionReports, reported]) {
+    for (const [key, at] of attempts) {
+      if (at <= now && now - at < reportWindowMs) recent.add(key);
+    }
+  }
+  return recent.size < maxAttemptsPerMinute;
+}
+
 /** A local placeholder renders immediately. The worker signal is advisory and never retried here. */
 export function reportExternalPhotoFailure(image: Pick<PublicMedia, 'id' | 'remote'>) {
   if (!image.remote) return;
@@ -34,6 +47,7 @@ export function reportExternalPhotoFailure(image: Pick<PublicMedia, 'id' | 'remo
   // Catalog cards open a new document to read live detail. Both documents share this tab's attempts.
   const sessionReports = readSessionReports(now);
   const prior = sessionReports.get(key);
+  if (prior === undefined && !hasReportBudget(sessionReports, now)) return;
   reported.delete(key);
   reported.set(key, prior ?? now);
   if (reported.size > maxReports) {
