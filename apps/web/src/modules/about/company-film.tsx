@@ -2,6 +2,7 @@
 
 import Image from 'next/image';
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Icon } from '@/shared/ui/icon';
 import type { AboutVideo } from './about-video-list';
 import type { getAboutContent } from './content';
@@ -93,10 +94,11 @@ export function CompanyFilm({ main, shorts, heading, copy }: CompanyFilmProps) {
   function playMain() {
     const player = mainVideo.current;
     if (!player || player.hasAttribute('src')) return;
-    setPlayback('loading');
-    player.src = main.videoUrl;
+    // Show the pending state before assigning src while keeping playback in this gesture.
+    flushSync(() => setPlayback('loading'));
     const attempt = window.setTimeout(() => resetMain('failed'), filmStartTimeoutMs);
     deadline.current = attempt;
+    player.src = main.videoUrl;
     // Run inside the click to preserve Safari's transient playback activation.
     void player.play().catch((error: unknown) => {
       if (deadline.current !== attempt || (error instanceof DOMException && error.name === 'AbortError')) return;
@@ -166,7 +168,7 @@ export function CompanyFilm({ main, shorts, heading, copy }: CompanyFilmProps) {
             />
             {open && (
               <div className={styles.playerBar}>
-                <span>{loading ? copy.loadingFilm : main.title}</span>
+                <span>{loading && floating ? copy.loadingFilm : main.title}</span>
                 <button type="button" onClick={closeMain} aria-label={copy.closeClip}>
                   <Icon name="close" size={19} />
                   <span>{copy.closeClip}</span>
@@ -196,6 +198,7 @@ export function CompanyFilm({ main, shorts, heading, copy }: CompanyFilmProps) {
             </div>
             <div className={styles.coverCopy}>
               <h1 id="about-title">{heading}</h1>
+              <span className="sr-only" aria-live="polite">{loading ? copy.loadingFilm : ''}</span>
               {!playing && (
                 <>
                   <button
@@ -203,12 +206,16 @@ export function CompanyFilm({ main, shorts, heading, copy }: CompanyFilmProps) {
                     type="button"
                     className={styles.mainPlay}
                     aria-disabled={loading || undefined}
+                    aria-busy={loading || undefined}
                     onClick={playMain}
                   >
                     <span className={styles.playGlyph}>
                       {loading ? <span className={styles.playSpinner} aria-hidden="true" /> : <Icon name="play" size={18} />}
                     </span>
-                    <span aria-live="polite">{loading ? copy.loadingFilm : copy.playFilm}</span>
+                    <span className={styles.playLabels}>
+                      <span data-inactive={loading}>{copy.playFilm}</span>
+                      <span data-inactive={!loading}>{copy.loadingFilm}</span>
+                    </span>
                     <time dateTime={`PT${main.durationSeconds}S`}>{formatFilmDuration(main.durationSeconds)}</time>
                   </button>
                   <noscript>

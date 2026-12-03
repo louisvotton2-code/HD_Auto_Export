@@ -40,7 +40,7 @@ export type AboutVideo = Omit<AboutVideoEntry, 'titles' | 'descriptions'> & { ti
 const main: AboutVideoEntry = {
   id: 'company-film',
   titles: { zh: '公司实拍', en: 'Company film', ru: 'Фильм о компании' },
-  durationSeconds: 224.667,
+  durationSeconds: 224.723,
   videoUrl: companyFilmUrl,
   coverUrl: companyCoverUrl,
 };

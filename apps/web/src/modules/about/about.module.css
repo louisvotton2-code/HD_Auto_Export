@@ -79,6 +79,12 @@
   color: var(--cream);
   pointer-events: auto;
 }
+.mainPlayer[data-ready='false'][data-floating='false'] .playerBar {
+  position: absolute;
+  inset: 0 0 auto;
+  border-top: 0;
+  border-bottom: 1px solid #e9bb8b33;
+}
 .playerBar > span {
   overflow: hidden;
   font-size: .86rem;
@@ -179,14 +185,21 @@
   height: 18px;
   place-items: center;
 }
-.mainPlay[aria-disabled='true'] { cursor: progress; }
+.mainPlay[aria-busy='true'] {
+  cursor: progress;
+  background: #ffe2bc;
+  border-color: #f4c18f;
+}
+.playLabels { display: inline-grid; }
+.playLabels > span { grid-area: 1 / 1; }
+.playLabels > span[data-inactive='true'] { visibility: hidden; }
 .playSpinner {
-  width: 15px;
-  height: 15px;
-  border: 2px solid #bda691;
-  border-top-color: currentColor;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #bd926d;
+  border-top-color: #452b15;
   border-radius: 50%;
-  animation: wait-for-film .75s linear infinite;
+  animation: wait-for-film .65s linear infinite;
 }
 @keyframes wait-for-film { to { transform: rotate(360deg); } }
 .mainPlay time {
@@ -219,7 +232,7 @@
 }
 
 @media (hover: hover) {
-  .mainPlay:hover { background: #f3cc9d; border-color: #f3cc9d; }
+  .mainPlay:not([aria-busy='true']):hover { background: #f3cc9d; border-color: #f3cc9d; }
 }
 
 .journey h2, .contact h2 {
