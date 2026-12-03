@@ -70,7 +70,7 @@ test('verified literal counts preserve public catalog pages, facts and identity 
   }
 
   const original = new InventoryService(db,true);
-  const candidateService = new InventoryService(db,true,undefined,false,true);
+  const candidateService = new InventoryService(db,true,undefined,false,true,undefined,true);
   const compare = async (input: PublicVehicleQuery, total: number) => {
     const before = await original.listPublic(input,'literal-source');
     const after = await candidateService.listPublic(input,'literal-groups');

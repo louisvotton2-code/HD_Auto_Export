@@ -1,0 +1,412 @@
+// Synchronous, bounded supplier candidate calculator; run in a dedicated worker.
+// Input consists solely of facts returned by the verified public language projection.
+import { performance } from 'node:perf_hooks';
+
+import type { PublicVehicleQuery } from '@hd/contracts/public';
+import type {
+  BlockBudget, BlockFallback, BlockFx, BlockHeader, BlockLocale, BlockManifest,
+  BlockMeta, BlockPutResult, BlockQueryContext, BlockQueryResult, BlockRef, BlockSourceRow
+} from './catalog-block-types.js';
+export type * from './catalog-block-types.js';
+
+const locales: readonly BlockLocale[] = ['zh', 'en', 'ru'];
+const maxRows = 1024, maxBlocks = 4096, maxDocBytes = 8192;
+const maxCents = 9_999_999_999_999_999n;
+const noAmount = -1n;
+const nullInt = -1;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const decimal = /^(0|[1-9][0-9]{0,13})(?:[.]([0-9]{1,2}))?$/;
+const sorts = ['newest', 'mileage_asc', 'year_desc', 'cny_asc', 'cny_desc', 'usd_asc', 'usd_desc'] as const;
+type Order = (typeof sorts)[number];
+type FxRate = { tag: string | null; n?: bigint; d?: bigint };
+type Estimate = { bytes: number; buildBytes: number; textBytes: number; dimensionBytes: number; vocabulary: Map<string, number> };
+type Packed = {
+  key: string; version: string; epoch: string; policy: string; n: number; first?: string; last?: string;
+  bytes: number; payloadBytes: number; fx: string | null; names: Buffer; nameOffsets: Uint32Array; text: Buffer; off: Uint32Array; ids: Buffer;
+  stamp: BigInt64Array; cny: BigInt64Array; usd: BigInt64Array; miles: Int32Array; year: Int32Array;
+  make: Uint16Array; model: Uint16Array; order: Partial<Record<Order, Uint16Array>>;
+};
+type Plan = {
+  needle: Buffer; make?: Buffer; model?: Buffer; sort: Order; useFx: boolean; tag?: string | null; usd: boolean; needPrice: boolean;
+  min: bigint | null; max: bigint | null; offset: number; limit: number; needed: number
+};
+type Selected = [Packed, number];
+type Usage = { blocks: number; rows: number; bytes: number; payloadBytes: number };
+const loneSurrogate = /[\uD800-\uDFFF]/u;
+const inputs = new Set(['locale', 'catalog', 'view', 'projection', 'page', 'pageSize', 'q', 'sort', 'make', 'model',
+  'mileageMin', 'mileageMax', 'yearMin', 'yearMax', 'priceView', 'priceCurrency', 'priceMin', 'priceMax', 'exportStatus']);
+const deny = (reason: string): BlockFallback => ({ status: 'fallback', reason });
+const isSafe = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const label = (s: string) => typeof s === 'string' && s.length > 0 && s.length <= 160 && !s.includes('\0') && !loneSurrogate.test(s);
+const time = (n: number) => Number.isFinite(n) && n > performance.now();
+
+function cents(value: string): bigint | null {
+  if (typeof value !== 'string' || value.length > 17) return null;
+  const m = decimal.exec(value);
+  return m ? BigInt(m[1]!) * 100n + BigInt((m[2] ?? '').padEnd(2, '0')) : null;
+}
+function rate(fx: BlockFx): FxRate | null {
+  if (fx === null) return { tag: null };
+  if (!fx || !label(fx.version) || typeof fx.rateCnyPerUsd !== 'string' || fx.rateCnyPerUsd.length > 64 ||
+    !/^[0-9]+(?:[.][0-9]+)?$/.test(fx.rateCnyPerUsd)) return null;
+  const [a, b = ''] = fx.rateCnyPerUsd.split('.');
+  const n = BigInt(a! + b);
+  return n > 0n ? { tag: JSON.stringify([fx.version, fx.rateCnyPerUsd]), n, d: 10n ** BigInt(b.length) } : null;
+}
+function minorUsd(source: bigint, fx: FxRate): bigint {
+  if (source === noAmount || !fx.n || !fx.d) return noAmount;
+  const v = (2n * source * fx.d + fx.n) / (2n * fx.n);
+  return v <= maxCents ? v : noAmount;
+}
+function intOrNull(n: number | null): number | undefined {
+  if (n === null) return nullInt;
+  return Number.isInteger(n) && n >= 0 && n <= 2147483647 ? n : undefined;
+}
+function decodeUs(s: string): bigint | null {
+  if (typeof s !== 'string' || !/^-?(?:0|[1-9][0-9]{0,17})$/.test(s)) return null;
+  const n = BigInt(s);
+  return n >= -62135596800000000n && n <= 253402300799999999n ? n : null;
+}
+const keyOf = (locale: BlockLocale, key: string) => locale + '\0' + key;
+function header(m: BlockHeader) {
+  return m && locales.includes(m.locale) && label(m.epoch) && label(m.policy);
+}
+function blockRef(ref: BlockRef) {
+  return ref && label(ref.key) && label(ref.version) && isSafe(ref.rows) && ref.rows <= maxRows;
+}
+function dimensionId(map: Map<string, number>, name: string | null): number {
+  if (name === null) return 0;
+  const old = map.get(name);
+  if (old !== undefined) return old;
+  const value = map.size + 1;
+  map.set(name, value);
+  return value;
+}
+function estimate(rows: readonly BlockSourceRow[]): Estimate | null {
+  if (!Array.isArray(rows) || rows.length > maxRows) return null;
+  let textBytes = 0, tempStrings = 0, previous = '';
+  const vocabulary = new Map<string, number>();
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || !uuid.test(row.id) || row.id <= previous ||
+      typeof row.searchDocument !== 'string' || row.searchDocument.length > maxDocBytes ||
+      row.searchDocument.includes('\0') || loneSurrogate.test(row.searchDocument) ||
+      intOrNull(row.modelYear) === undefined || intOrNull(row.mileageKm) === undefined ||
+      (row.priceCny !== null && cents(row.priceCny) === null) || decodeUs(row.publishedUs) === null) return null;
+    previous = row.id;
+    const len = Buffer.byteLength(row.searchDocument);
+    if (len > maxDocBytes) return null;
+    textBytes += len + 1;
+    tempStrings += len * 2 + 640;
+    for (const value of [row.makeId, row.modelId]) {
+      if (value !== null && !label(value)) return null;
+      dimensionId(vocabulary, value);
+    }
+  }
+  // Per row: UUID 16, timestamp 8, cents 16, year/mileage 8, offsets 4,
+  // two dimension IDs 4, and up to seven Uint16 order entries 14.
+  let dimensionBytes = 1;
+  for (const s of vocabulary.keys()) dimensionBytes += Buffer.byteLength(s) + 1;
+  const bytes = textBytes + 70 * rows.length + 4 + dimensionBytes + 4 * vocabulary.size + 8192;
+  // Includes the supplied raw row objects, packed output, and sort/build scratch.
+  const buildBytes = bytes + tempStrings + rows.length * 48 + vocabulary.size * 256 + 2 * dimensionBytes + 8192;
+  return { bytes, buildBytes, textBytes, dimensionBytes, vocabulary };
+}
+function compareValue(a: bigint | number, b: bigint | number, desc: boolean, missing: bigint | number | null) {
+  if (a === b) return 0;
+  if (a === missing) return 1;
+  if (b === missing) return -1;
+  return a < b ? (desc ? 1 : -1) : (desc ? -1 : 1);
+}
+function value(block: Packed, index: number, sort: Order): number | bigint {
+  if (sort === 'newest') return block.stamp[index]!;
+  if (sort === 'mileage_asc') return block.miles[index]!;
+  if (sort === 'year_desc') return block.year[index]!;
+  return sort.startsWith('usd_') ? block.usd[index]! : block.cny[index]!;
+}
+function compare(a: Packed, i: number, b: Packed, j: number, sort: Order) {
+  const missing = sort === 'newest' ? null : (sort === 'year_desc' || sort === 'mileage_asc' ? nullInt : noAmount);
+  const desc = sort === 'newest' || sort.endsWith('_desc');
+  const cmp = compareValue(value(a, i, sort), value(b, j, sort), desc, missing);
+  if (cmp) return cmp;
+  // Source rows are checked to be in UUID order while packing.
+  if (a === b) return i - j;
+  return a.ids.compare(b.ids, 16 * j, 16 * j + 16, 16 * i, 16 * i + 16);
+}
+function formatId(b: Packed, i: number) {
+  const s = b.ids.toString('hex', 16 * i, 16 * i + 16);
+  return s.slice(0, 8) + '-' + s.slice(8, 12) + '-' + s.slice(12, 16) + '-' + s.slice(16, 20) + '-' + s.slice(20);
+}
+function pack(m: BlockMeta, rows: readonly BlockSourceRow[], fx: FxRate, p: Estimate, orders: readonly Order[] = sorts): Packed {
+  const n = rows.length;
+  const b: Packed = {
+    key: m.key, version: m.version, epoch: m.epoch, policy: m.policy, n, first: rows[0]?.id, last: rows[n - 1]?.id,
+    bytes: p.bytes, payloadBytes: 0, fx: fx.tag,
+    names: Buffer.alloc(p.dimensionBytes), nameOffsets: new Uint32Array(p.vocabulary.size),
+    text: Buffer.alloc(p.textBytes), off: new Uint32Array(n + 1), ids: Buffer.alloc(16 * n),
+    stamp: new BigInt64Array(n), cny: new BigInt64Array(n), usd: new BigInt64Array(n), miles: new Int32Array(n),
+    year: new Int32Array(n), make: new Uint16Array(n), model: new Uint16Array(n), order: {}
+  };
+  // NUL cannot occur in PG text. The temporary Map is discarded after encoding.
+  let prefix = 0;
+  for (const [name, ordinal] of p.vocabulary) {
+    b.nameOffsets[ordinal-1] = prefix;
+    prefix += b.names.write(name, prefix+1) + 1;
+  }
+  let pos = 0;
+  for (let i = 0; i < n; i++) {
+    const row = rows[i]!;
+    b.off[i] = pos;
+    pos += b.text.write(row.searchDocument, pos) + 1;
+    b.ids.write(row.id.replaceAll('-', ''), 16 * i, 16, 'hex');
+    b.stamp[i] = decodeUs(row.publishedUs)!;
+    b.cny[i] = row.priceCny === null ? noAmount : cents(row.priceCny)!;
+    b.usd[i] = minorUsd(b.cny[i]!, fx);
+    b.year[i] = intOrNull(row.modelYear)!;
+    b.miles[i] = intOrNull(row.mileageKm)!;
+    b.make[i] = row.makeId === null ? 0 : p.vocabulary.get(row.makeId)!;
+    b.model[i] = row.modelId === null ? 0 : p.vocabulary.get(row.modelId)!;
+  }
+  b.off[n] = pos;
+  for (const sort of orders) {
+    if (sort.startsWith('usd_') && !fx.n) continue;
+    const order = Uint16Array.from({ length: n }, (_, i) => i);
+    order.sort((i, j) => compare(b, i, b, j, sort));
+    b.order[sort] = order;
+  }
+  const arrays = [b.text, b.off, b.ids, b.stamp, b.cny, b.usd, b.miles, b.year,
+    b.names, b.nameOffsets, b.make, b.model, ...Object.values(b.order)];
+  b.payloadBytes = arrays.reduce((sum, array) => sum + array.byteLength, 0);
+  // Array storage is measured, including dimension strings. The extra bound covers JS metadata.
+  b.bytes = b.payloadBytes + 8192;
+  return b;
+}
+function plan(q: PublicVehicleQuery, ctx: BlockQueryContext): Plan | null {
+  if (!q || !ctx || Object.keys(q).some(k => !inputs.has(k)) || !locales.includes(q.locale) ||
+    q.catalog !== 'curated' || q.view !== 'localized' || q.projection !== 'card' ||
+    !Number.isInteger(q.page) || !Number.isInteger(q.pageSize) || q.page < 1 ||
+    q.pageSize < 1 || q.pageSize > 48 || (q.page - 1) * q.pageSize > 48 ||
+    !isSafe(ctx.offset) || ctx.offset > 48 || !isSafe(ctx.limit) || ctx.limit > q.pageSize ||
+    typeof q.q !== 'string' || !q.q.trim() || q.q.includes('\n') || q.q.includes('\0') ||
+    loneSurrogate.test(q.q) || /^[hH][xX][0-9]+$/.test(q.q) ||
+    typeof ctx.needle !== 'string' || !ctx.needle || ctx.needle.length > 512 ||
+    loneSurrogate.test(ctx.needle) || /[\n\0]/.test(ctx.needle) ||
+    (q.exportStatus !== undefined && q.exportStatus !== 'all') ||
+    (q.priceView !== undefined && q.priceView !== 'usd') || (q.make !== undefined && !label(q.make)) ||
+    (q.model !== undefined && !label(q.model))) return null;
+  for (const k of ['yearMin', 'yearMax', 'mileageMin', 'mileageMax'] as const) {
+    if (q[k] !== undefined && intOrNull(q[k]) === undefined) return null;
+    if (q[k] === null) return null;
+  }
+  const sort = q.sort ?? 'newest';
+  if (!['newest', 'price_asc', 'price_desc', 'mileage_asc', 'year_desc'].includes(sort)) return null;
+  const usd = q.priceView === 'usd';
+  const needPrice = q.priceMin !== undefined || q.priceMax !== undefined;
+  if (needPrice && q.priceCurrency !== (usd ? 'USD' : 'CNY')) return null;
+  const min = q.priceMin === undefined ? null : cents(q.priceMin), max = q.priceMax === undefined ? null : cents(q.priceMax);
+  if ((q.priceMin !== undefined && min === null) || (q.priceMax !== undefined && max === null)) return null;
+  const useFx = usd && (sort.startsWith('price_') || needPrice);
+  const fx = useFx ? rate(ctx.fx) : null;
+  if (useFx && !fx?.n) return null;
+  let order: Order;
+  if (sort === 'price_asc') order = usd ? 'usd_asc' : 'cny_asc';
+  else if (sort === 'price_desc') order = usd ? 'usd_desc' : 'cny_desc';
+  else order = sort;
+  return {
+    needle: Buffer.from(ctx.needle), sort: order, useFx, tag: fx?.tag,
+    make: q.make === undefined ? undefined : Buffer.from('\0'+q.make+'\0'),
+    model: q.model === undefined ? undefined : Buffer.from('\0'+q.model+'\0'),
+    usd, needPrice, min, max, offset: ctx.offset, limit: ctx.limit, needed: ctx.offset + ctx.limit
+  };
+}
+function inRange(n: number, lo?: number, hi?: number) {
+  return (lo === undefined || n >= lo) && (hi === undefined || (n !== nullInt && n <= hi));
+}
+/** Present query IDs use one small byte dictionary per block, never retained JS row strings. */
+function dimension(block: Packed, encoded?: Buffer): number | null | undefined {
+  if (encoded === undefined) return null;
+  const at = block.names.indexOf(encoded);
+  if (at < 0) return undefined;
+  let lo = 0, hi = block.nameOffsets.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1, offset = block.nameOffsets[mid]!;
+    if (offset === at) return mid + 1;
+    if (offset < at) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return undefined;
+}
+function matchBlock(b: Packed, q: PublicVehicleQuery, p: Plan) {
+  const flags = new Uint8Array(b.n);
+  let count = 0, i = 0, pos = 0;
+  const make = dimension(b,p.make), model = dimension(b,p.model);
+  if (make === undefined || model === undefined) return { flags, count };
+  const prices = p.usd ? b.usd : b.cny;
+  while (i < b.n) {
+    const hit = b.text.indexOf(p.needle, pos);
+    if (hit === -1) break;
+    while (i + 1 < b.n && b.off[i + 1]! <= hit) i++;
+    if ((make === null || make === b.make[i]) && (model === null || model === b.model[i]) &&
+      inRange(b.year[i]!, q.yearMin, q.yearMax) && inRange(b.miles[i]!, q.mileageMin, q.mileageMax) &&
+      (!p.needPrice || (prices[i] !== noAmount && (p.min === null || prices[i]! >= p.min) && (p.max === null || prices[i]! <= p.max)))) {
+      flags[i] = 1; count++;
+    }
+    pos = b.off[++i]!;
+  }
+  return { flags, count };
+}
+function mergeTop(existing: Selected[], b: Packed, flags: Uint8Array, p: Plan): Selected[] {
+  if (!p.needed) return [];
+  const ids = b.order[p.sort]!, out: Selected[] = [];
+  let i = 0, j = 0;
+  while (out.length < p.needed && (i < existing.length || j < ids.length)) {
+    while (j < ids.length && !flags[ids[j]!]) j++;
+    if (j === ids.length) {
+      out.push(...existing.slice(i, i + p.needed - out.length));
+      break;
+    }
+    if (i < existing.length && compare(existing[i]![0], existing[i]![1], b, ids[j]!, p.sort) <= 0) out.push(existing[i++]!);
+    else out.push([b, ids[j++]!]);
+  }
+  return out;
+}
+
+type Overlay = { removed: Map<Packed, number[]>; current?: Packed };
+
+/** Locate changed IDs in ordered UUID ranges, then binary-search only the corresponding block. */
+function affectedRows(blocks: Packed[], ids: string[]): Map<Packed, number[]> {
+  const removed = new Map<Packed, number[]>();
+  let block = 0;
+  for (const id of ids.sort()) {
+    while (block < blocks.length && (!blocks[block]!.last || blocks[block]!.last! < id)) block++;
+    const owner = blocks[block];
+    if (!owner || id < owner.first!) continue;
+    const bytes = Buffer.from(id.replaceAll('-', ''), 'hex');
+    let lo = 0, hi = owner.n-1;
+    while (lo <= hi) {
+      const mid = (lo+hi) >>> 1;
+      const cmp = owner.ids.compare(bytes, 0, 16, 16*mid, 16*mid+16);
+      if (cmp < 0) lo = mid+1;
+      else if (cmp > 0) hi = mid-1;
+      else {
+        const rows = removed.get(owner);
+        if (rows) rows.push(mid);
+        else removed.set(owner, [mid]);
+        break;
+      }
+    }
+  }
+  return removed;
+}
+
+function prepareOverlay(blocks: Packed[], manifest: BlockManifest, ctx: BlockQueryContext, p: Plan, maxBuild: number): Overlay | null {
+  const source = ctx.overlay;
+  if (!source || !Array.isArray(source.ids) || !Array.isArray(source.rows) ||
+      source.ids.length > 128 || source.rows.length > source.ids.length) return null;
+  const ids = new Set<string>();
+  for (const id of source.ids) {
+    if (typeof id !== 'string' || !uuid.test(id) || ids.has(id)) return null;
+    ids.add(id);
+  }
+  if (source.rows.some(row => !row || !ids.has(row.id))) return null;
+  const removed = affectedRows(blocks, [...ids]);
+  if (!source.rows.length) return { removed };
+  const size = estimate(source.rows);
+  if (!size || size.buildBytes > maxBuild || !time(ctx.deadlineMs)) return null;
+  const conversion = rate(p.useFx ? ctx.fx : null);
+  if (!conversion) return null;
+  const meta = { ...manifest, key: 'transaction', version: 'ephemeral', rows: source.rows.length };
+  return { removed, current: pack(meta, source.rows, conversion, size, [p.sort]) };
+}
+
+/** maxBytes includes conservatively charged metadata. maxBuildBytes covers ONE actively building block. */
+export class BlockCatalog {
+  #blocks = new Map<string, Packed>();
+  #bytes = 0;
+  readonly #max: number;
+  readonly #build: number;
+  constructor({ maxBytes = 0, maxBuildBytes = 0 }: BlockBudget = {}) {
+    if (!isSafe(maxBytes) || !isSafe(maxBuildBytes)) throw new TypeError('Invalid memory budget');
+    this.#max = maxBytes;
+    this.#build = maxBuildBytes;
+  }
+  put(meta: BlockMeta, rows: readonly BlockSourceRow[], fx: BlockFx = null): BlockPutResult {
+    if (!this.#max || !this.#build) return deny('disabled');
+    if (!header(meta) || !blockRef(meta) || !Array.isArray(rows) || meta.rows !== rows.length) return deny('invalid-block');
+    const r = rate(fx);
+    if (!r) return deny('invalid-fx');
+    const key = keyOf(meta.locale, meta.key), previous = this.#blocks.get(key);
+    if (!previous && this.#blocks.size >= maxBlocks) return deny('block-limit');
+    if (previous && previous.version === meta.version && previous.epoch === meta.epoch &&
+        previous.policy === meta.policy && previous.fx === r.tag) {
+      return previous.n === meta.rows ? { status: 'stored', bytes: previous.bytes } : deny('invalid-block');
+    }
+    const size = estimate(rows);
+    if (!size) return deny('invalid-row');
+    // Conservatively require both resident generations of this one block to fit during replacement.
+    if (this.#bytes + size.bytes > this.#max || size.buildBytes > this.#build) return deny('memory-budget');
+    const block = pack(meta, rows, r, size);
+    this.#blocks.set(key, block);
+    this.#bytes += block.bytes - (previous?.bytes ?? 0);
+    return { status: 'stored', bytes: block.bytes };
+  }
+  remove(locale: BlockLocale, key: string) {
+    const id = keyOf(locale, key), b = this.#blocks.get(id);
+    if (!b) return false;
+    this.#bytes -= b.bytes; return this.#blocks.delete(id);
+  }
+  clear() { this.#blocks.clear(); this.#bytes = 0; }
+  footprint() {
+    const empty = (): Usage => ({ blocks: 0, rows: 0, bytes: 0, payloadBytes: 0 });
+    const byLocale = { zh: empty(), en: empty(), ru: empty() };
+    for (const [key, b] of this.#blocks) {
+      const lang = byLocale[key.slice(0, 2) as BlockLocale];
+      lang.blocks++;
+      lang.rows += b.n;
+      lang.bytes += b.bytes;
+      lang.payloadBytes += b.payloadBytes;
+    }
+    return { residentBytes: this.#bytes, maxBytes: this.#max, maxBuildBytes: this.#build, blocks: this.#blocks.size, byLocale };
+  }
+  query(manifest: BlockManifest, q: PublicVehicleQuery, ctx: BlockQueryContext): BlockQueryResult {
+    if (!this.#max) return deny('disabled');
+    if (!time(ctx?.deadlineMs)) return deny('deadline');
+    const p = plan(q, ctx);
+    if (!p) return deny('unsupported');
+    if (!header(manifest) || manifest.locale !== q.locale || !Array.isArray(manifest.blocks) ||
+      !manifest.blocks.length || manifest.blocks.length > maxBlocks) return deny('manifest');
+    let loaded = 0;
+    for (const key of this.#blocks.keys()) if (key.startsWith(manifest.locale + '\0')) loaded++;
+    if (loaded !== manifest.blocks.length) return deny('cold');
+    const checked: Packed[] = [], seen = new Set<string>();
+    let last = '';
+    for (const ref of manifest.blocks) {
+      if (!blockRef(ref) || seen.has(ref.key)) return deny('manifest');
+      seen.add(ref.key);
+      const b = this.#blocks.get(keyOf(manifest.locale, ref.key));
+      if (!b || b.epoch !== manifest.epoch || b.policy !== manifest.policy ||
+          b.version !== ref.version || b.n !== ref.rows) return deny('version');
+      if (p.useFx && p.tag !== b.fx) return deny('fx-version');
+      if (b.first && b.first <= last) return deny('uuid-ranges');
+      if (b.last) last = b.last;
+      checked.push(b);
+    }
+    const overlay = ctx.overlay === undefined ? undefined : prepareOverlay(checked,manifest,ctx,p,this.#build);
+    if (overlay === null) return deny('overlay');
+    if (overlay?.current) checked.push(overlay.current);
+    let total = 0, top: Selected[] = [];
+    for (const block of checked) {
+      if (!time(ctx.deadlineMs)) return deny('deadline');
+      const matched = matchBlock(block,q,p);
+      for (const index of overlay?.removed.get(block) ?? []) {
+        if (matched.flags[index]) {
+          matched.flags[index] = 0;
+          matched.count--;
+        }
+      }
+      total += matched.count;
+      if (matched.count) top = mergeTop(top,block,matched.flags,p);
+    }
+    if (!time(ctx.deadlineMs)) return deny('deadline');
+    return { status: 'hit', total, ids: top.slice(p.offset, p.offset + p.limit).map(([b, i]) => formatId(b, i)) };
+  }
+}

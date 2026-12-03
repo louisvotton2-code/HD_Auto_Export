@@ -436,3 +436,22 @@ COMMIT;
 维护账号可运行 `node dist/external/literal-groups-maintenance.js status --locale en` 查看阶段、游标、源行数、组数、字节数和停用原因。同一语种用一个 UUID 执行 `start --locale en --generation <uuid>`，再逐次执行 `step --locale en --generation <uuid> --batch-size 128`。每次只处理 1–512 项，独立事务受 200 ms 锁等待和 1.2 秒语句限制。暂停后使用原 UUID 和已提交的游标继续。每个语种分别累计、正向核对并反向核对，原词及其品牌车型须逐字相同才计入同组。常规价格和库存可见性仍在读请求所在的数据库快照内核对。
 
 每个语种最多 50,000 组，键逻辑大小累计 32 MiB，单键最多 8 KiB；每组平均至少代表四条源记录才允许读取。阈值约束的是逻辑数据；磁盘、索引及 WAL 另按实际采样。可用 `disable --locale en --generation <uuid>` 立即停用，再按批执行 `clean --locale en --generation <uuid> --batch-size 128` 至状态为空。API 只需已就绪视图的读取权限。首方备份保留 DDL 并排除 `external_literal_group_state` 和 `external_literal_groups` 的数据。全量恢复应核验源投影与该语言状态后决定启用。
+
+### 目录搜索块与同步
+
+0069 为已发布供应商车的浅分页关键词查询提供可选读模型。公开 API 的字段、筛选、分页和汇率约定沿用原接口。已装 0067 或 0068 的库可按准确账本运行 `node dist/db/migrate.js --apply-catalog-read-blocks`。0067 可以直接升至 0069。旧实验 0068 的分组读取由 `PUBLIC_LITERAL_GROUPS` 单独控制，默认关闭。
+
+维护命令为 `node dist/external/catalog-block-maintenance.js`。生产由运维在磁盘、I/O 和备份租约允许的时段运行。使用本地专属数据目录，维护进程挂载可写，API 挂载只读。准备目录时配置绝对路径 `PUBLIC_CATALOG_BLOCK_ROOT` 和最低保留字节数 `CATALOG_BLOCK_MIN_FREE_BYTES`。目录文件按语言和 UUID 范围划分，共 1024 块。每块只含公开检索字段、排序用事实、来源版本和校验值。
+
+| 操作 | 参数 |
+| --- | --- |
+| 读取状态和当前代号 | `status` |
+| 开启变更记录 | `enable --expected-epoch <当前UUID>` |
+| 查看或生成指定范围 | `plan` 或 `refresh`，后接 `--expected-epoch <UUID> --locale en --start-bucket 0 --count 32` |
+| 退回原查询 | `disable --expected-epoch <当前UUID>` |
+
+每次推进 1–32 个桶。遇到容量、锁或语句时限，按回执 `nextBucket` 恢复。关闭和重新开启会换代。API 对较新语种资料、改价、撤回按当前只读事务核验；可证明同一代的最多 64 个变化桶和 128 个身份时，仅重查相应身份并合并计数、顺序和编号。超过预算、版本跨越、文件损坏或内存不足时使用原查询。更新文件通过原子替换交付。紧急隐藏继续使用现行缓存屏障。
+
+启用读取还需配置 `PUBLIC_CATALOG_BLOCK_MAX_MIB` 和 `PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB`。前者限制每个 API 进程的分块用量。后者须从宿主可用内存扣除两个 API 的实测基础峰值及其他在途负载与保留量，再填可专用于本功能的余额。启动前验证两槽各自的块预算及 64 MiB 进程余量；运行中同时核验进程 RSS 和可用内存。请以完整 API 与实际输入测准，单块数据字节数无法推算进程峰值。隔离容量模式的既有 `/health/catalog-cache` 额外显示 `readBlocks` 的载入数、预算拒绝语言、尝试、命中、变化桶与身份、局部合并及回原查询次数。原 4 个回源名额、数据库连接数和请求截止时间继续生效。
+
+API 运行账号只需执行 `catalog_block_manifest(text)`、`read_catalog_block_delta(text,uuid,jsonb)` 及原有公开来源读取权限。维护账号另需访问状态和版本、按桶读页和受控切换函数。首方备份保留两张派生状态表的结构，排除表数据及可重建分块文件。恢复后在接流前切换至新的关闭代号并重新准备文件。首方恢复若状态表为空，可先运行 `disable --expected-epoch absent`。旧 API 仍可按原公开查询运行。

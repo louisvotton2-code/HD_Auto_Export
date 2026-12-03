@@ -24,7 +24,8 @@ const variantScopesMigrationAt = 1794182400065; // 0065
 const dictionaryPostingsMigrationAt = 1794182400066; // 0066
 const staffCatalogMigrationAt = 1794182400067; // 0067
 const literalGroupsMigrationAt = 1794182400068; // 0068
-const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups'] as const;
+const catalogReadBlocksMigrationAt = 1794182400069; // 0069
+const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups', '--apply-catalog-read-blocks'] as const;
 type MigrationMode = typeof migrationModes[number];
 
 async function applyExplicitMigration(db: Database, mode: MigrationMode) {
@@ -48,10 +49,11 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const dictionaryPostings = files.find(entry => entry.folderMillis === dictionaryPostingsMigrationAt);
   const staffCatalog = files.find(entry => entry.folderMillis === staffCatalogMigrationAt);
   const literalGroups = files.find(entry => entry.folderMillis === literalGroupsMigrationAt);
+  const readBlocks = files.find(entry => entry.folderMillis === catalogReadBlocksMigrationAt);
   if (!hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
     !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover ||
-    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog || !literalGroups) {
-    throw new Error('Expected the known migration sequence through 0068.');
+    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog || !literalGroups || !readBlocks) {
+    throw new Error('Expected the known migration sequence through 0069.');
   }
   const pending = [...before, ...later];
   const pendingWithKeywordMatch = [...pending, keywordMatch];
@@ -94,9 +96,24 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     const expansionApplied = matches(pendingWithFormalExpansion) || matches(completedWithFormalExpansion);
     const marketIndexesApplied = matches(pendingWithMarketIndexes) || matches(completedWithMarketIndexes);
-    const literalGroupsApplied = matches(pendingWithLiteralGroups) || matches(completeWithLiteralGroups);
-    const staffCatalogApplied = matches(pendingWithStaff) || matches(completeWithStaff) || literalGroupsApplied;
+    // The release can move directly from 0067 to 0069. Existing test
+    // databases that applied the independent 0068 keep their original ledger.
+    const pendingWithBoth = matches([...pendingWithLiteralGroups, readBlocks]);
+    const completedWithBoth = matches([...completeWithLiteralGroups, readBlocks]);
+    const pendingReadBlocks = pendingWithBoth || matches([...pendingWithStaff, readBlocks]);
+    const completedReadBlocks = completedWithBoth || matches([...completeWithStaff, readBlocks]);
+    const readBlocksApplied = pendingReadBlocks || completedReadBlocks;
+    const literalGroupsApplied = matches(pendingWithLiteralGroups) || matches(completeWithLiteralGroups) ||
+      pendingWithBoth || completedWithBoth;
+    const staffCatalogApplied = matches(pendingWithStaff) || matches(completeWithStaff) || literalGroupsApplied || readBlocksApplied;
+    if (mode === '--apply-catalog-read-blocks') {
+      if (readBlocksApplied) return;
+      if (!staffCatalogApplied) throw new Error('Expected the exact 0067 or 0068 ledger with 0050 pending or complete.');
+      await applyLedgerEntry(tx, readBlocks);
+      return;
+    }
     if (mode === '--apply-literal-groups') {
+      if (readBlocksApplied && !literalGroupsApplied) throw new Error('0068 was intentionally omitted before 0069.');
       if (literalGroupsApplied) return;
       if (!staffCatalogApplied) throw new Error('Expected the exact 0067 ledger with 0050 pending or complete.');
       await applyLedgerEntry(tx, literalGroups);
@@ -207,7 +224,7 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     if (mode === '--defer-han-pair-index') {
       const at0049 = matches(before);
-      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings) && !matches(pendingWithInternalNoteMedia) && !matches(pendingWithAdSources) && !matches(pendingWithAdCreative) && !matches(pendingWithVariantScopes) && !matches(pendingWithDictionary) && !matches(pendingWithStaff) && !matches(pendingWithLiteralGroups)) {
+      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings) && !matches(pendingWithInternalNoteMedia) && !matches(pendingWithAdSources) && !matches(pendingWithAdCreative) && !matches(pendingWithVariantScopes) && !matches(pendingWithDictionary) && !matches(pendingWithStaff) && !matches(pendingWithLiteralGroups) && !pendingReadBlocks) {
         throw new Error('Expected the exact 0049 ledger or the single pending 0050 entry.');
       }
       const index = await tx.query<{ exists: boolean }>(
@@ -224,8 +241,8 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
       return;
     }
 
-    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings) || matches(pendingWithInternalNoteMedia) || matches(pendingWithAdSources) || matches(pendingWithAdCreative) || matches(pendingWithVariantScopes) || matches(pendingWithDictionary) || matches(pendingWithStaff) || matches(pendingWithLiteralGroups);
-    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings) && !matches(completedWithInternalNoteMedia) && !matches(completedWithAdSources) && !matches(completedWithAdCreative) && !matches(completedWithVariantScopes) && !matches(completeWithDictionary) && !matches(completeWithStaff) && !matches(completeWithLiteralGroups)) {
+    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings) || matches(pendingWithInternalNoteMedia) || matches(pendingWithAdSources) || matches(pendingWithAdCreative) || matches(pendingWithVariantScopes) || matches(pendingWithDictionary) || matches(pendingWithStaff) || matches(pendingWithLiteralGroups) || pendingReadBlocks;
+    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings) && !matches(completedWithInternalNoteMedia) && !matches(completedWithAdSources) && !matches(completedWithAdCreative) && !matches(completedWithVariantScopes) && !matches(completeWithDictionary) && !matches(completeWithStaff) && !matches(completeWithLiteralGroups) && !completedReadBlocks) {
       throw new Error('Expected the exact pending or completed 0050 ledger.');
     }
     await tx.query("SET LOCAL hd.require_prebuilt_search_zh_han_pairs_index='on'");
@@ -251,9 +268,11 @@ export async function migrateDatabase(db: Database, mode?: MigrationMode) {
     const ledger = await client.query<{ exists: boolean }>(
       "SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS exists");
     if (ledger.rows[0]?.exists) {
-      const gap = await client.query<{ pending: boolean }>(`SELECT
-        coalesce(max(created_at) > $1, false) AND count(*) FILTER (WHERE created_at=$1)=0 AS pending
-        FROM drizzle.__drizzle_migrations`, [hanPairMigrationAt]);
+      const gap = await client.query<{ pending: boolean; at_staff_catalog: boolean }>(`SELECT
+        coalesce(max(created_at) > $1, false) AND count(*) FILTER (WHERE created_at=$1)=0 AS pending,
+        coalesce(max(created_at)=$2,false) AS at_staff_catalog
+        FROM drizzle.__drizzle_migrations`, [hanPairMigrationAt, staffCatalogMigrationAt]);
+      if (gap.rows[0]?.at_staff_catalog) throw new Error('Apply 0069 using --apply-catalog-read-blocks to keep 0068 unregistered.');
       if (gap.rows[0]?.pending) {
         throw new Error('Migration 0050 is pending. Apply later migrations in their explicit modes or prebuild and complete 0050 first.');
       }

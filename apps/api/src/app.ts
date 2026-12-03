@@ -10,6 +10,7 @@ import { z } from 'zod';
 import * as pub from '@hd/contracts/public';
 import * as adm from '@hd/contracts/admin';
 import { readConfig, type Config } from './config.js';
+import { CatalogBlockRuntime } from './external/catalog-block-runtime.js';
 import { classifyCapacityFailure, createDatabase, type PublicFailureDiagnostic } from './db/index.js';
 import { LoginAccountLimiter } from './login-account-limiter.js';
 import { createAuth, authHeaders, requireStaff, requireTrustedOrigin, staffSignInCredential } from './auth.js';
@@ -136,7 +137,8 @@ export async function buildApp(config:Config=readConfig(), options:{
   const staffManagement=new StaffManagement(db,auth);
   const loginAccounts=new LoginAccountLimiter(config.authSecret);
   const mediaStore=new LocalMediaStore(config.mediaRoot);
-  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled,config.publicKeywordTermPostings);
+  const catalogBlocks=await CatalogBlockRuntime.open(config.externalCatalog ? config.catalogBlocks : undefined,db);
+  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled,config.publicKeywordTermPostings,catalogBlocks,config.publicLiteralGroups);
   const marketPrices=new MarketPriceService(db,config.externalCatalog,inventory);
   const sales=new SalesVehicleService(db,config.externalCatalog,config.salesIntegration.siteOrigin);
   const salesGate=salesAccess(config.salesIntegration.tokens);
@@ -322,7 +324,7 @@ export async function buildApp(config:Config=readConfig(), options:{
     return reply.code(problem.status).send({error:{code:problem.code,message:problem.message,...(problem.fields?{fields:problem.fields}:{}),retryable:problem.retryable},meta:{requestId:request.id}});
   });
   app.setNotFoundHandler((request,reply)=>reply.code(404).send({error:{code:'NOT_FOUND',message:'Resource is not available.',retryable:false},meta:{requestId:request.id}}));
-  app.addHook('onClose',async()=>{try{await fullSyncHints.close();await catalogCache.close();}finally{await db.close();}});
+  app.addHook('onClose',async()=>{try{await catalogBlocks?.close();await fullSyncHints.close();await catalogCache.close();}finally{await db.close();}});
   const actor=(request:{id:string}):Actor=>({id:staff.get(request)!.id,requestId:request.id});
   const response=<T>(data:T,request:{id:string})=>({data,meta:{requestId:request.id}});
   app.get(marketPricesPath, { config:{rateLimit:{max:30}}, schema:schema('public','getMarketPrices',{
@@ -435,7 +437,8 @@ export async function buildApp(config:Config=readConfig(), options:{
   });
 
   app.get('/health/live',{schema:schema('health','liveness',{response:{200:z.object({status:z.literal('ok')})}})},async()=>({status:'ok' as const}));
-  if(config.externalScale) app.get('/health/catalog-cache',{schema:{hide:true}},async()=>({enabled:config.publicCache.enabled,metrics:catalogCache.metrics()}));
+  if(config.externalScale) app.get('/health/catalog-cache',{schema:{hide:true}},async()=>({enabled:config.publicCache.enabled,metrics:catalogCache.metrics(),
+    ...(catalogBlocks?{readBlocks:catalogBlocks.metrics()}:{})}));
   app.get('/health/serving',{schema:{hide:true}},async()=>serving.status());
   app.get('/health/ready',{schema:schema('health','readiness',{response:{200:z.object({status:z.literal('ready')}),503:z.object({status:z.literal('unavailable')})}})},async(_request,reply)=>{
     try {

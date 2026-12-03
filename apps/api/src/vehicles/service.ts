@@ -27,6 +27,7 @@ import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
 import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
 import { literalCountCoversFacts, readLiteralCoverage } from '../external/catalog-literal-coverage.js';
+import { lockCatalogBlockSources, readCatalogBlockPage, supportsCatalogBlockPage, type CatalogBlockReader } from '../external/catalog-block-page.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -447,7 +448,7 @@ async function observeCatalogRevision(tx:PoolClient,priceView:'usd'|undefined,ca
 }
 export type HomeModelFilterPhase = 'database'|'revision'|'home_scope'|'staff_facets'|'supplier_facets'|SupplierFacetPhase|'result';
 type FilterReadBudget = {deadline:number; signal?:AbortSignal; onBackend?:(pid:number)=>void};
-export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
+export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_blocks'|'supplier_block_cards'|'supplier_block_fallback'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
 // These short indexed catalog queries should spend their budget on data, not LLVM compilation.
 // The catalog's origin queue already limits concurrent reads. Keep each read
 // within one database worker so cold aggregate queries do not multiply that load.
@@ -528,7 +529,7 @@ export class InventoryService {
     return cards;
   }
 
-  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false) {}
+  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false, private catalogBlocks?:CatalogBlockReader, private publicLiteralGroups=false) {}
 
   async getTranslationBundle(id:string,actor:Actor) {
     return this.db.transaction(async tx=>{
@@ -984,6 +985,11 @@ export class InventoryService {
     return this.db.transaction(async connection=>{
       if(budget)remainingFilterTime(budget);
       await connection.query(catalogReadTransaction);
+      // A bounded client's timeout probe is itself a SELECT. Lock before
+      // constructing the first snapshot, including revision and FX reads.
+      const blockReader=this.externalCatalog && this.catalogBlocks && budget && supportsCatalogBlockPage(query) &&
+        await lockCatalogBlockSources(connection,remainingFilterTime(budget)) ? this.catalogBlocks : undefined;
+      if(budget)remainingFilterTime(budget);
       const tx=budget?boundedReadClient(connection,budget):connection;
       phase?.('revision');
       const observedRevision=captureRevision?await observeCatalogRevision(tx,query.priceView,captureRevision):null;
@@ -1005,29 +1011,6 @@ export class InventoryService {
         ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset,matchFrom) : null;
       const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${matchFrom}${where}`,params)).rows[0]!.total;
       const sort=query.sort??'newest',numeric=numericSort(sort);
-      if(includeExternal)phase?.('supplier_capabilities');
-      const indexedHan=includeExternal&&await preferIndexedHanPair(tx,query);
-      const countMode=includeExternal&&!indexedHan?await externalKeywordMatchMode(tx,query,'count'):'legacy';
-      // An exact count is independent of offset, cursor and sort. The ordered
-      // memberships contain publication time, but no mileage or price values.
-      const term=this.publicKeywordTermPostings&&includeExternal
-        ? await readRegisteredKeywordTerm(tx,query,countMode) : undefined;
-      const coverage=includeExternal && this.publicKeywordTermPostings && term?.total===undefined
-        ? await readLiteralCoverage(tx,query) : undefined;
-      // If every supplier in the actual language and make/model scope matches,
-      // structured filters can use their original indexes without a text join.
-      const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
-      const supplierQuery=coversScope?{...query,q:undefined}:query;
-      const sourceMode=coversScope?'legacy':countMode;
-      const supplierHan=!coversScope && indexedHan;
-      const supplierTerm=coversScope?undefined:term;
-      const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
-      const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
-      let externalTotal=checkedCount??supplierTerm?.total;
-      if(includeExternal&&!countWithSearchPage&&externalTotal===undefined) {
-        phase?.('supplier_count');
-        externalTotal=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
-      }
       if(!staffPage)phase?.('staff_page');
       const time=Date.now();
       const usdPriceOrder=fx!==undefined&&sort.startsWith('price_');
@@ -1067,19 +1050,70 @@ export class InventoryService {
       }
       const items:Array<PublicVehicle|PublicVehicleCard>=staff.map(row=>query.projection==='card'?toCard(row,query.locale,query.view,query.priceView,quote):toPublic(row,query.locale,query.view,query.priceView,quote));
       const anchors:Array<{stream:'staff'|'external';after:CatalogAnchor}>=staff.map(row=>({stream:'staff',after:{id:row.id,publishedAt:row.cursor_published_at,...(numeric?{sortValue:row.cursor_sort_value??null}:{})}}));
-      if(includeExternal&&externalTotal!==0&&items.length<limit) {
-        phase?.('supplier_page');
-        const external=await listExternalPage(tx,supplierQuery,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
-          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
-        items.push(...external.items);anchors.push(...external.anchors.map(after=>({stream:'external' as const,after})));
-        externalTotal=external.total??externalTotal;
-      }
-      if(includeExternal&&externalTotal===undefined) {
-        phase?.('supplier_count');
-        externalTotal=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+      let externalTotal=0;
+      if(includeExternal) {
+        const supplierOffset=cursor?0:Math.max(0,offset-staffTotal);
+        const supplierLimit=limit-items.length;
+        let blockPage:Awaited<ReturnType<typeof readCatalogBlockPage>>;
+        if(blockReader && budget && (query.priceView!=='usd' || quote?.rates.CNY)) {
+          phase?.('supplier_blocks');
+          // A failed optional SQL read (e.g. an unavailable manifest) aborts a
+          // PostgreSQL transaction until rolled back. Preserve this snapshot and
+          // the original deadline when returning to the authoritative read.
+          remainingFilterTime(budget);
+          await connection.query('SAVEPOINT catalog_blocks_read');
+          try {
+            blockPage=await readCatalogBlockPage(blockReader,{
+              tx,query,quote,offset:supplierOffset,limit:supplierLimit,remainingMs:remainingFilterTime(budget),signal:budget.signal,
+            },time,()=>phase?.('supplier_block_cards'));
+          } catch {
+            await connection.query('ROLLBACK TO SAVEPOINT catalog_blocks_read');
+          }
+          await connection.query('RELEASE SAVEPOINT catalog_blocks_read');
+          remainingFilterTime(budget);
+          if(!blockPage)phase?.('supplier_block_fallback');
+        }
+        if(blockPage) {
+          externalTotal=blockPage.total;
+          items.push(...blockPage.items);
+          anchors.push(...blockPage.anchors.map(after=>({stream:'external' as const,after})));
+        } else {
+          phase?.('supplier_capabilities');
+          const indexedHan=await preferIndexedHanPair(tx,query);
+          const countMode=indexedHan?'legacy':await externalKeywordMatchMode(tx,query,'count');
+          const term=this.publicKeywordTermPostings?await readRegisteredKeywordTerm(tx,query,countMode):undefined;
+          const coverage=this.publicLiteralGroups && term?.total===undefined?await readLiteralCoverage(tx,query):undefined;
+          // Only full language membership proves that a universal literal can
+          // be dropped before applying the remaining structured filters.
+          const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
+          const supplierQuery=coversScope?{...query,q:undefined}:query;
+          const sourceMode=coversScope?'legacy':countMode;
+          const supplierHan=!coversScope && indexedHan;
+          const supplierTerm=coversScope?undefined:term;
+          const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
+          const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
+          let knownCount=checkedCount??supplierTerm?.total;
+          if(!countWithSearchPage && knownCount===undefined) {
+            phase?.('supplier_count');
+            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+          }
+          if(knownCount!==0 && supplierLimit>0) {
+            phase?.('supplier_page');
+            const page=await listExternalPage(tx,supplierQuery,supplierLimit,supplierOffset,time,
+              cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
+            items.push(...page.items);
+            anchors.push(...page.anchors.map(after=>({stream:'external' as const,after})));
+            knownCount=page.total??knownCount;
+          }
+          if(knownCount===undefined) {
+            phase?.('supplier_count');
+            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+          }
+          externalTotal=knownCount;
+        }
       }
       phase?.('result');
-      const total=staffTotal+(externalTotal??0);
+      const total=staffTotal+externalTotal;
       const page=cursor?.page??query.page,hasMore=cursorMode?items.length>query.pageSize:offset+items.length<total;
       items.splice(query.pageSize);anchors.splice(query.pageSize);
       await attachVersionedMediaUrls(tx,items.flatMap(vehicle=>vehicle.source.kind==='manual'?vehicle.images:[]));
