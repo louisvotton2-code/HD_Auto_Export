@@ -10,7 +10,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import type { PoolClient } from 'pg';
 import { createDatabase, type Database } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { countExternal, preferIndexedHanPair } from '../src/external/catalog.js';
+import { countExternal, externalKeywordMatchMode, preferIndexedHanPair } from '../src/external/catalog.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
 import { scopedKeywordIndexDefinitions, scopedKeywordIndexesReady } from '../src/external/keyword-scope-indexes.js';
@@ -296,6 +296,40 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       assert.equal((await list()).meta.total, 2);
       assert.ok(statements.every(sql => !sql.includes('FROM public.external_catalog_keyword_match_zh f')));
       await db.pool.query('ALTER INDEX external_catalog_search_zh_han_pairs_idx RENAME TO han_pair_test_index');
+
+      // Generate real publications in a transaction, including their search and
+      // visibility projections. All statistical routing and exact reads share it.
+      const rollback = new Error('finish synthetic routing sample');
+      await assert.rejects(db.transaction(async tx => {
+        const phrase = '统计路由100%_';
+        for(let n=0;n<32;n++) {
+          const { listingId } = await apply(tx,100+n,1,'99000');
+          await tx.query("UPDATE external_catalog_search SET title_text=$2 WHERE listing_id=$1 AND locale='zh'",
+            [listingId,phrase+n]);
+        }
+        await tx.query('ANALYZE public.external_catalog_keyword_match_zh (make_id,search_document)');
+        const query = listingQuery('zh',{q:phrase});
+        const make = makeExternalCandidateFixture().facts.make!.id;
+        for(const scope of [{},{make}]) {
+          const selected={...query,...scope};
+          assert.equal(await externalKeywordMatchMode(tx,selected,'count'),'chinese-projection');
+          assert.equal(await countExternal(tx,selected,null,false,'chinese-projection'),32);
+          assert.equal(await countExternal(tx,selected,null,false,'legacy'),32);
+        }
+        for(const extra of [{make:'uncommon-fake'},{model:'rare-model'},{mileageMin:1},{q:'无命中稀词'},
+          {q:phrase+'\nother'}])assert.equal(await externalKeywordMatchMode(tx,{...query,...extra},'count'),'legacy');
+        const reader='hd_catalog_reader_'+randomBytes(8).toString('hex');
+        await tx.query(`CREATE ROLE "${reader}" NOLOGIN`);
+        await tx.query(`GRANT SELECT ON external_catalog_filter,external_catalog_search TO "${reader}"`);
+        await tx.query(`SET LOCAL ROLE "${reader}"`);
+        for (const locale of ['zh','en','ru'] as const) {
+          const limited={...query,locale};
+          assert.equal(await externalKeywordMatchMode(tx,limited,'count'),'legacy');
+          assert.equal(await countExternal(tx,limited,null,false,'legacy'),locale==='zh'?32:0);
+        }
+        await tx.query('RESET ROLE');
+        throw rollback;
+      }),e=>e===rollback);
 
       const tuple = async () => (await db.pool.query('SELECT xmin::text AS version FROM external_catalog_keyword_match_zh WHERE listing_id=$1', [ids[0]])).rows[0]!.version;
       const originalTuple = await tuple();

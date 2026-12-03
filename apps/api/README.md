@@ -373,7 +373,7 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 
 `PUBLIC_KEYWORD_TERM_POSTINGS` 默认关闭。0061 迁移创建空的词条与成员表，接受已核对的 0060 账本，兼容 0050 延期与完成。带延期的环境使用 `pnpm --filter @hd/api db:migrate --apply-keyword-term-postings`。应用启动不会建表、注册词或回填。
 
-确认现有 0054／0060 对应投影就绪后，由有迁移者权限的受控数据库作业注册词条并留存词条编号。一次最多登记 24 个。英文和俄文使用满足现有最短长度规则的字面词，中文 0060 路径使用两个汉字。只有普通三语目录、无额外筛选、按最新排序、浅页卡片列表可以读取已验证词条。未登记词、深页、游标、结构化筛选和其他投影继续使用原查询。员工车的顺序、展示币种和浏览缓存有效期沿用原规则。
+确认现有 0054／0060 对应投影就绪后，由有迁移者权限的受控数据库作业注册词条并留存词条编号。一次最多登记 24 个。英文和俄文使用满足现有最短长度规则的字面词，中文 0060 路径使用两个汉字。公开目录在没有额外筛选时可复用已验证词条的精确总数，支持不同排序、深页和游标。按最新发布排序可同时使用有序成员取页；价格、里程等排序继续使用对应事实排序。英俄词条搭配价格或里程区间时，计数将成员关联到当前可见车辆事实再应用全部条件。未登记词、无读取权限或未就绪的投影沿用可用的精确字面查询。员工车的顺序、展示币种和浏览缓存有效期沿用原规则。
 
 | 操作 | SQL |
 | --- | --- |
@@ -414,3 +414,17 @@ COMMIT;
 **通用词典。** 从同版仓库根运行 `pnpm --filter @hd/api exec node --import tsx ../../scripts/catalog/export-search-dictionary.ts`，将标准输出保存为拼写 JSON。每个语言使用独立的世代 UUID。API 编译产物中的 `dist/external/dictionary-postings-maintenance.js` 提供 `start --locale en --generation <uuid> --dictionary <absolute-path>`、`step --locale en --generation <uuid> --batch-size 32` 和 `status --locale en`；俄语使用 `ru`。经原文本校验的真实字面匹配才入表。启用依赖现有 `PUBLIC_KEYWORD_TERM_POSTINGS` 和相应语言源投影已就绪。可观察 `external_dictionary_state.phase/after_id/disabled_reason`，核对词典外、结构化条件、缺失权限及未就绪时的原查询。生成文件只包含词条，车辆资料留在数据库。
 
 **回退及备份。** 款型同代调用 `disable` 再分批 `cleanup`；词典同代使用 `disable` 再分批 `clean`。原位维护只能按行清理，以便已开始的读取仍能完成。更换词库须先清完旧代成员，然后以新 UUID 重新构建。五张派生表分别为 `external_variant_scopes`、`external_variant_members`、`external_dictionary_state`、`external_dictionary_terms` 和 `external_dictionary_members`。首方备份恢复需保留 DDL，排除上述表数据；全备恢复应核查就绪标志、计数和权限。增加写入和容量由被实际收录的车型、词条与数据分布决定，按签版同窗测量后再启用。
+
+### 自录车目录筛选
+
+0067 只保存自录发布修订中的目录字段。库存状态、撤车和发布时间始终取当前车辆行；卡片内容取当前发布快照。已配置旧 0050 延期的环境通过 `db:migrate --apply-staff-catalog` 应用迁移。新发布、稍后写入的发布翻译与各自的目录字段在同一事务保存；原公开接口可在缺少精简记录时读取对应修订。只读数据库账号需对 `staff_catalog_publications` 和 `staff_catalog_localizations` 有 SELECT 权限才能使用精简查询。
+
+历史自录车可按车辆主键分批准备。维护账号每批独立执行下列事务，首批传 NULL，再传上一批已提交的 `next_vehicle`，遇到 `examined = 0` 结束。允许的每批大小为 1–128。超时可用原游标重试。保留首方备份中的两张表及其外键，已填充行不会在重试时重复写入；应用回退后旧版本仍可使用原发布记录。
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '200ms';
+SET LOCAL statement_timeout = '1200ms';
+SELECT * FROM public.fill_staff_catalog_inputs(NULL::uuid, 32);
+COMMIT;
+```

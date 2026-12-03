@@ -167,24 +167,50 @@ function needsExternalFilterRecord(query:CatalogMatchQuery) {
     ||Boolean(query.exportStatus&&query.exportStatus!=='all');
 }
 
-export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery):Promise<KeywordMatchMode> {
+export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery,operation?:'count'):Promise<KeywordMatchMode> {
   if(query.locale==='zh') {
-    // Structured scopes can already use selective indexes on the source.
-    if(!isChineseHanPair(query)||matches(query).structured)return 'legacy';
+    if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
+    const filters=matches({...query,q:undefined});
+    const pair=isChineseHanPair(query)&&!filters.structured;
+    // The original text index is useful for rare terms. Only scan the compact
+    // Chinese projection for additional count shapes when the planner's own
+    // document statistics show a broad literal. Statistics select a path,
+    // never a result; both paths compute every match in this transaction.
+    if(!pair&&(operation!=='count'||(filters.structured&&!filters.makeOnly)))return 'legacy';
     // Preserve the authoritative read path while this independently verified
     // projection is absent, being rebuilt, or disabled.
     const state=await tx.query<{present:boolean}>(`SELECT
-      to_regclass('public.external_catalog_keyword_match_zh_state') IS NOT NULL AS present`);
+      has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh_state'),'SELECT')
+      AND has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh'),'SELECT') AS present`);
     if(!state.rows[0]?.present)return 'legacy';
+    if(!pair) {
+      const makeSample=query.make?` AND EXISTS (SELECT FROM pg_catalog.pg_stats makes
+          CROSS JOIN LATERAL unnest(makes.most_common_vals::text::text[],makes.most_common_freqs) present(id,frequency)
+          WHERE makes.schemaname='public' AND makes.tablename='external_catalog_keyword_match_zh'
+            AND makes.attname='make_id' AND NOT makes.inherited AND present.id=$2::text AND present.frequency>=0.04)`:'';
+      const broad=await tx.query<{ready:boolean}>(`SELECT ready AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_stats s CROSS JOIN LATERAL (
+            SELECT count(*) AS sample_count,count(*) FILTER (WHERE strpos(doc,lower($1::text))>0) AS hits
+            FROM unnest((s.histogram_bounds::text::text[])[1:128]) samples(doc)
+          ) picked WHERE s.schemaname='public' AND s.tablename='external_catalog_keyword_match_zh'
+            AND s.attname='search_document' AND NOT s.inherited AND picked.sample_count>=20 AND picked.hits*8>=picked.sample_count
+        )${makeSample} AS ready FROM public.external_catalog_keyword_match_zh_state WHERE id=1`,query.make?[query.q,query.make]:[query.q]);
+      return broad.rows[0]?.ready===true?'chinese-projection':'legacy';
+    }
     const result=await tx.query<{ready:boolean}>('SELECT ready FROM public.external_catalog_keyword_match_zh_state WHERE id=1');
     return result.rows[0]?.ready===true?'chinese-projection':'legacy';
   }
   if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
   const scoped=isScopedShortKeywordSearch(query);
   if(!scoped&&(!hasThreeSearchCharacters(query.q)||needsExternalFilterRecord(query)))return 'legacy';
+  const privileges=await tx.query<{readable:boolean;child:boolean}>(`SELECT
+    has_table_privilege(to_regclass('public.external_catalog_keyword_match_state'),'SELECT')
+    AND has_table_privilege(to_regclass('public.external_catalog_keyword_match'),'SELECT') AS readable,
+    has_table_privilege(to_regclass($1),'SELECT') AS child`,['public.external_catalog_keyword_match_'+query.locale]);
+  if(!privileges.rows[0]?.readable)return 'legacy';
   const result=await tx.query<{ready:boolean}>('SELECT ready FROM external_catalog_keyword_match_state WHERE id=1');
   if(result.rows[0]?.ready!==true)return 'legacy';
-  return scoped&&await scopedKeywordIndexesReady(tx,query.locale)?'scoped-cover':'projection';
+  return scoped&&privileges.rows[0].child&&await scopedKeywordIndexesReady(tx,query.locale)?'scoped-cover':'projection';
 }
 // Keep this range the same as external_catalog_han_pairs in migration 0050.
 const isChineseHanPair = (query:CatalogMatchQuery) => query.locale==='zh' && /^[\u3400-\u4dbf\u4e00-\u9fff]{2}$/u.test(query.q??'');
@@ -516,11 +542,16 @@ export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
     && (query.page-1)*query.pageSize<=48;
 }
 
-type RegisteredKeywordTerm = { id: number; total: number; dictionary?: true };
+type RegisteredKeywordTerm = { id: number; total?: number; dictionary?: true };
 export async function readRegisteredKeywordTerm(tx:Queryable,query:PublicVehicleQuery,mode:KeywordMatchMode):
 Promise<RegisteredKeywordTerm|undefined> {
-  if ((mode!=='projection'&&mode!=='chinese-projection')||!isShallowNumberedCardPage(query)||!query.q||
-    query.q.includes('\n')||externalInquiryNumber(query.q)||matches(query).structured) return undefined;
+  if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return undefined;
+  const factRange=query.locale!=='zh'&&hasThreeSearchCharacters(query.q)&&
+    (query.mileageMin!==undefined||query.mileageMax!==undefined||query.priceMin!==undefined||query.priceMax!==undefined)&&
+    (!query.exportStatus||query.exportStatus==='all');
+  if(!factRange&&((mode!=='projection'&&mode!=='chinese-projection')||matches(query).structured))return undefined;
+  // Both ready views require the underlying locale projection to be active.
+  // A term with additional fact ranges has no precomputed filtered total.
   const {rows:[status]}=await tx.query<{id:number|null;total:number|null;dictionary:boolean}>(`SELECT existing.id,existing.total,
     has_table_privilege(to_regclass('public.external_dictionary_terms_ready'),'SELECT')
     AND has_table_privilege(to_regclass('public.external_dictionary_members'),'SELECT') AS dictionary
@@ -528,11 +559,12 @@ Promise<RegisteredKeywordTerm|undefined> {
       SELECT term_id AS id,member_count::int AS total FROM public.external_keyword_terms_ready
       WHERE locale=$1 AND literal=lower($2)
     ) existing ON true`,[query.locale,query.q]);
-  if (status?.id!=null && status.total!=null) return {id:status.id,total:status.total};
-  if (!status?.dictionary || mode!=='projection') return undefined;
+  if (status?.id!=null && status.total!=null) return factRange?{id:status.id}:{id:status.id,total:status.total};
+  if (!status?.dictionary || (!factRange && mode!=='projection')) return undefined;
   const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count AS total
     FROM public.external_dictionary_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
-  return term ? {...term,dictionary:true} : undefined;
+  if(!term)return undefined;
+  return factRange?{id:term.id,dictionary:true}:{...term,dictionary:true};
 }
 
 export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
@@ -543,7 +575,17 @@ export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=f
       && (indexedHan||mode==='chinese-projection'||hasThreeSearchCharacters(query.q)));
 }
 
-export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=false,mode:KeywordMatchMode='legacy'): Promise<number> {
+export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm): Promise<number> {
+  if(term) {
+    const {structured,values}=matches({...query,q:undefined},quote);
+    const members=term.dictionary?'public.external_dictionary_members':'public.external_keyword_term_members';
+    const language=term.dictionary?' AND m.locale=$1::text':'';
+    const termId=values.push(term.id);
+    const result=await tx.query<{total:number}>(`SELECT count(*)::int AS total FROM ${members} m
+      JOIN external_catalog_filter f ON f.listing_id=m.listing_id
+      ${filterVisible}${structured} AND m.term_id=$${termId}::integer${language}`,values);
+    return result.rows[0]!.total;
+  }
   const match=matches(query,quote,indexedHan),{where,values}=match;
   if (!where) {
     // Count the same active locale masks in the caller's catalog snapshot.
@@ -656,14 +698,17 @@ type FacetLabelKind = typeof facetLabelKinds[number];
 function externalFacetLabel(kind:FacetLabelKind) {
   const label=`label.${kind}_label`;
   if(kind==='generation')return label;
-  return `CASE WHEN coalesce(overrides.data->'facts' ? '${kind}',false)
-    OR labels.localized->$1::text->'display'->'${kind}'->>'provenance'='human' THEN ${label}
-    ELSE coalesce(extra.data->'names'->'${kind}'->>'text',${label}) END`;
+  const alternative=`extra.data->'names'->'${kind}'->>'text'`;
+  // Only a competing source spelling needs the wider publication or override.
+  // The search row's FK already proves that its publication is present.
+  return `CASE WHEN ${alternative} IS NULL OR (${alternative}) COLLATE "C" = ${label} COLLATE "C" THEN ${label}
+    WHEN (SELECT o.data->'facts' ? '${kind}' FROM external_listing_overrides o WHERE o.listing_id=label.listing_id)
+      OR (SELECT c.localized->label.locale->'display'->'${kind}'->>'provenance'='human'
+          FROM external_catalog c WHERE c.listing_id=label.listing_id) THEN ${label}
+    ELSE ${alternative} END`;
 }
 
-const facetLabelJoins = `JOIN external_catalog labels ON labels.listing_id=label.listing_id
-  LEFT JOIN external_listing_overrides overrides ON overrides.listing_id=label.listing_id
-  LEFT JOIN external_vehicle_extras extra ON extra.listing_id=label.listing_id AND extra.locale=label.locale`;
+const facetLabelJoins = 'LEFT JOIN external_vehicle_extras extra ON extra.listing_id=label.listing_id AND extra.locale=label.locale';
 
 // The search row already references the catalog. Only a competing trim name
 // needs the wider publication and override lookups to decide which one wins.
@@ -749,24 +794,32 @@ function externalOverviewGroups(withModels:boolean) {
 
 // The global counters avoid scanning every visible listing. Resolve the names
 // from live winner rows to retain staff overrides and locale label precedence.
-function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
+function globalOverviewStatement(groups:string, withModels:boolean, scope='', singleModel=false) {
   const modelMasks=withModels?`, model_masks AS MATERIALIZED (
     SELECT make_id,model_id,bit_or(1 << locale_mask) AS mask_bits
     FROM atoms WHERE make_id IS NOT NULL AND model_id IS NOT NULL GROUP BY make_id,model_id
   )`:'';
-  const modelWinners=withModels?`UNION ALL
-    SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
-    JOIN model_masks masks ON masks.make_id=g.make_id AND masks.model_id=g.id
-    CROSS JOIN LATERAL (
+  const perModelWinner=(make:string,model:string,presentMask:string)=>`CROSS JOIN LATERAL (
       SELECT candidate.listing_id FROM unnest(${visibleLocaleMasks}) AS visible(mask)
       CROSS JOIN LATERAL (
         SELECT f.listing_id,f.published_at FROM external_catalog_filter f
         WHERE f.active AND f.locale_mask<>0 AND f.make_id IS NOT NULL AND f.model_id IS NOT NULL
-          AND f.make_id=g.make_id AND f.model_id=g.id AND f.locale_mask=visible.mask
+          AND f.make_id=${make} AND f.model_id=${model} AND f.locale_mask=visible.mask
         ${filterOrdered} LIMIT 1
-      ) candidate WHERE (masks.mask_bits & (1 << visible.mask))<>0
+      ) candidate${presentMask}
       ORDER BY candidate.published_at DESC,candidate.listing_id LIMIT 1
-    ) winner WHERE g.kind='model'`:'';
+    ) winner`;
+  const modelWinners=withModels?`UNION ALL
+    SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
+    JOIN model_masks masks ON masks.make_id=g.make_id AND masks.model_id=g.id
+    ${perModelWinner('g.make_id','g.id',' WHERE (masks.mask_bits & (1 << visible.mask))<>0')} WHERE g.kind='model'`:'';
+  // Keep the make label within the selected model, using one ordered lookup
+  // per visible language mask even if few vehicles in this brand match it.
+  const makeWinner=singleModel?perModelWinner('g.id','$3::text',''):`CROSS JOIN LATERAL (
+      SELECT f.listing_id FROM external_catalog_filter f
+      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
+      ${filterOrdered} LIMIT 1
+    ) winner`;
   return `WITH atoms AS MATERIALIZED (
     SELECT f.dimensions[1] AS make_id,f.dimensions[2] AS model_id,f.dimensions[3] AS powertrain,
       f.dimensions[4] AS drivetrain,f.dimensions[5]::integer AS model_year,f.has_trim AS has_trims,
@@ -774,11 +827,7 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
     FROM external_catalog_global_facets f ${groupVisible}${scope}
   )${groups}${modelMasks}, winners AS MATERIALIZED (
     SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
-    CROSS JOIN LATERAL (
-      SELECT f.listing_id FROM external_catalog_filter f
-      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
-      ${filterOrdered} LIMIT 1
-    ) winner WHERE g.kind='make'
+    ${makeWinner} WHERE g.kind='make'
     ${modelWinners}
   ), winner_labels AS MATERIALIZED (
     SELECT winner.kind,winner.id,winner.make_id,
@@ -796,7 +845,9 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   const overview=isFacetOverview(projection);
   const shortScoped=isScopedShortKeywordSearch(query);
   const indexedHan=await preferIndexedHanPair(tx,query);
-  const mode=!indexedHan&&(shortScoped||overview&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
+  // The verified keyword projection carries every dictionary dimension and
+  // its authoritative label order. Full facets additionally need live prices.
+  const mode=!indexedHan&&(shortScoped||projection!==undefined&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
   if(projection==='variants' && !pairs && match.makeModelOnly) {
@@ -844,7 +895,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   // exact counts. Overview keeps only overview dimensions in the grouping; variant
   // IDs contribute to availability without producing per-variant dictionaries.
   const useRollup=!pairs&&projection==='overview'&&canUseExternalPowerYearGroups(query);
-  const useGlobal=overview&&!pairs&&!where;
+  const useGlobal=overview&&!pairs&&(!where||match.makeOnly||match.makeModelOnly);
   const useGlobalHomeModels=projection==='home-models'&&pairs!==undefined&&!match.where;
   const useGlobalBrandModels=projection==='models'&&!pairs&&match.makeOnly;
   const useGlobalFacets=useGlobal||useGlobalHomeModels||useGlobalBrandModels;
@@ -852,7 +903,10 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   // last. Constrain the existing (locale_mask, dimensions) index by brand.
   const globalScope=useGlobalHomeModels
     ?` AND ${catalogModelScope([query.locale],pairs,'f.dimensions[1]','f.dimensions[2]')}`:
-    useGlobalBrandModels?` AND f.dimensions >= ARRAY[$2::text]
+    match.makeModelOnly?` AND f.dimensions >= ARRAY[$2::text,$3::text]
+      AND f.dimensions <= ARRAY[$2::text,$3::text,NULL,NULL,NULL]
+      AND f.dimensions[1]=$2::text AND f.dimensions[2]=$3::text`:
+    match.makeOnly?` AND f.dimensions >= ARRAY[$2::text]
       AND f.dimensions <= ARRAY[$2::text,NULL,NULL,NULL,NULL] AND f.dimensions[1]=$2::text`:'';
   const atoms=useRollup?`atoms AS MATERIALIZED (
     SELECT f.make_id,f.powertrain,f.drivetrain,f.model_year,f.trim_count>0 AS has_trims,
@@ -872,7 +926,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   if(useGlobalFacets)observe?.('supplier_global_rollup');
   // Select the name from the same atom that supplies the ordered winning ID.
   // Tied keys identify the same vehicle, so a filled copy of that name is safe.
-  const statement=useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope):
+  const statement=useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope,match.makeModelOnly):
     useRollup?`WITH ${atoms}${groups}, winner_labels AS (
     SELECT DISTINCT ON (make_id) make_id,make_name,
       CASE WHEN label_pending THEN substring(label_order FROM 19 FOR 36)::uuid END AS pending_make_winner
@@ -904,9 +958,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
       CROSS JOIN LATERAL (
         SELECT ${name} AS name ${filterFrom(query,'external_catalog_filter',!shortScoped)}${shortScoped?scopedSearchJoin(query,mode!=='legacy'):''}
         JOIN external_catalog_search label ON label.listing_id=f.listing_id AND label.locale=$1::text
-        JOIN external_catalog labels ON labels.listing_id=f.listing_id
-        LEFT JOIN external_listing_overrides overrides ON overrides.listing_id=f.listing_id
-        LEFT JOIN external_vehicle_extras extra ON extra.listing_id=f.listing_id AND extra.locale=$1::text
+        ${facetLabelJoins}
         ${filterVisible}${where} AND ${name} IS NOT NULL AND CASE missing.kind
           WHEN 'make' THEN f.make_id=missing.id
           WHEN 'model' THEN f.make_id=missing.make_id AND f.model_id=missing.id

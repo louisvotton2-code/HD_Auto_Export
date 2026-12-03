@@ -10,9 +10,9 @@ import { buildApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { createDatabase, type PublicFailureDiagnostic } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { readRegisteredKeywordTerm } from '../src/external/catalog.js';
+import { externalFacets, readRegisteredKeywordTerm } from '../src/external/catalog.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
-import { PublicVehicleQuerySchema } from '@hd/contracts/public';
+import { PublicFilterQuerySchema, PublicVehicleQuerySchema } from '@hd/contracts/public';
 import { applyFormalCandidate, ExternalStore } from '../src/external/store.js';
 
 async function createBrowseFixture(t:TestContext,useFence=false,useTerms=false) {
@@ -224,6 +224,28 @@ test('a real PostgreSQL connection limit fails a warm browse read safely and rec
   }
 });
 
+test('filtered model and variant dictionaries remain identical when compact substring matching becomes ready',async t=>{
+  const {db,supplier}=await createBrowseFixture(t);
+  const {rows:[identity]}=await db.pool.query<{make:string;model:string}>(
+    'SELECT make_id AS make,model_id AS model FROM external_catalog_filter WHERE listing_id=$1',[supplier]);
+  assert.ok(identity?.make && identity.model);
+  const options={locale:'en',view:'localized',catalog:'curated',q:'supplier fixt',make:identity.make};
+  const read=async(projection:'models'|'variants')=>(await externalFacets(db.pool,
+    PublicFilterQuerySchema.parse({...options,projection,model:projection==='variants'?identity.model:undefined})))
+    .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const beforeModels=await read('models'),beforeVariants=await read('variants');
+  assert.ok(beforeModels.some(row=>row.id===identity.model&&row.count===1));
+  for(const action of ['start','backfill','verify','activate'] as const)await advanceKeywordMatch(db,action,8);
+  assert.deepEqual(await read('models'),beforeModels);
+  assert.deepEqual(await read('variants'),beforeVariants);
+  await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+  assert.deepEqual(await read('models'),[]);
+  assert.deepEqual(await read('variants'),[]);
+  await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[supplier]);
+  assert.deepEqual(await read('models'),beforeModels);
+  assert.deepEqual(await read('variants'),beforeVariants);
+});
+
 test('verified keyword postings serve the exact start of the public list and follow source changes',async t=>{
   const {db,call,manual,supplier,source}=await createBrowseFixture(t,false,true);
   const q='Browse supplier fixture';
@@ -258,9 +280,27 @@ test('verified keyword postings serve the exact start of the public list and fol
   assert.equal(await status(),undefined);
   assert.equal(await step(),'ready');
   assert.deepEqual(await status(),{id:term,total:1});
-  for(const variant of [{q:'not-registered'},{make:'toyota'},{page:4},{sort:'price_asc'},{priceMin:'1',priceCurrency:'USD',priceView:'usd'}]){
+  for(const variant of [{q:'not-registered'},{make:'toyota'}]){
     const query=PublicVehicleQuerySchema.parse({...input,...variant});
     assert.equal(await readRegisteredKeywordTerm(db.pool,query,'projection'),undefined);
+  }
+  for(const suffix of ['&sort=price_asc','&sort=mileage_asc','&sort=year_desc','&pagination=cursor']){
+    const sorted=await call(route+suffix);
+    assert.equal(sorted.statusCode,200,sorted.body);
+    assert.equal(sorted.json().meta.total,1);
+    assert.deepEqual(sorted.json().data.items.map((item:{id:string})=>item.id),[source]);
+  }
+  const late=await call(route.replace('page=1','page=4'));
+  assert.equal(late.statusCode,200,late.body);
+  assert.equal(late.json().meta.total,1);
+  assert.deepEqual(late.json().data.items,[]);
+  const range=PublicVehicleQuerySchema.parse({...input,priceMin:'1',priceCurrency:'CNY'});
+  assert.deepEqual(await readRegisteredKeywordTerm(db.pool,range,'legacy'),{id:term});
+  for(const [suffix,expected] of [['&priceCurrency=CNY&priceMin=1',1],['&priceCurrency=CNY&priceMax=1',0]] as const){
+    const priced=await call(route+suffix);
+    assert.equal(priced.statusCode,200,priced.body);
+    assert.equal(priced.json().meta.total,expected);
+    assert.deepEqual(priced.json().data.items.map((item:{id:string})=>item.id),expected?[source]:[]);
   }
   const fetched=await call(route);
   assert.equal(fetched.statusCode,200,fetched.body);
