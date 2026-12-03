@@ -122,9 +122,10 @@ class FirstPartyCatalogProjections(unittest.TestCase):
         (1794182400065, ('external_variant_scopes', 'external_variant_members'), 'variant'),
         (1794182400066, ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members'),
          'dictionary'),
+        (1794182400068, ('external_literal_group_state', 'external_literal_groups'), 'literal group'),
     )
 
-    def test_first_party_omits_only_data_and_full_retains_all_five_tables(self):
+    def test_first_party_omits_only_data_and_full_retains_all_projection_tables(self):
         options = data.dump_options()
         full = data.dump_options(data.FULL_SCOPE)
         schema_gate = data._validate_supplier_tables_sql()
@@ -140,8 +141,8 @@ class FirstPartyCatalogProjections(unittest.TestCase):
                     self.assertIn(f"'{table}'", measurement)
                     self.assertNotIn(table, supplement)
 
-    def test_restore_accepts_0064_0065_and_empty_0066(self):
-        for applied in (0, 1, 2):
+    def test_restore_accepts_legacy_snapshots_and_empty_projections(self):
+        for applied in range(len(self.PROJECTIONS) + 1):
             with self.subTest(applied=applied):
                 expected = []
                 for index, (migration, tables, _) in enumerate(self.PROJECTIONS):
