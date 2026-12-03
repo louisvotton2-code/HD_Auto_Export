@@ -345,3 +345,38 @@ test('joint scope accounts for a withdrawal, reprice and incoming identity at th
     fallback(store.query({ ...manifest, blocks: [{ ...ref, version: 'prior' }] }, q, { ...ctx, overlay }), 'version');
   }
 });
+
+test('page tail compares the best surviving match in each bucket using the complete public rank',()=>{
+  const store=open(), blocks:BlockRef[]=[];
+  const rows=Array.from({length:320},(_,i)=>({...source[i]!,searchDocument:i%19?'all':'all rare',
+    publishedUs:'9007199254741000',priceCny:i%4?'70.01':'70.00'}));
+  // USD prices round to ties. Late buckets can be skipped only after the
+  // UUID tie-break and after excluded/withdrawn identities lose their flags.
+  for(let n=0;n<rows.length;n+=20){
+    const chunk=rows.slice(n,n+20),ref={key:String(n),version:'1',rows:chunk.length};
+    assert.equal(store.put({...header,...ref},chunk,fx).status,'stored');blocks.push(ref);
+  }
+  const manifest={...header,blocks},withdrawn=rows[0]!,changed={...rows[299]!,priceCny:'0.01',publishedUs:'9007199254741001'};
+  const overlay={ids:[withdrawn.id,changed.id],rows:[changed]};
+  const current=rows.filter(row=>!overlay.ids.includes(row.id)).concat(changed);
+  for(const qText of ['all','rare'])for(const sort of ['newest','price_asc','price_desc'] as const){
+    const q=publicQuery({q:qText,page:2,sort,priceView:'usd'}),ctx=context(q);
+    for(const [change,expected] of [[undefined,rows],[overlay,current]] as const){
+      const options={...ctx,overlay:change};
+      assert.deepEqual(store.query(manifest,q,options),ordinary(expected,q,ctx));
+      const prefix={...options,prefix:true as const,offset:0,limit:48};
+      assert.deepEqual(store.query(manifest,q,prefix),ordinary(expected,q,prefix));
+    }
+  }
+});
+
+test('dense byte searches preserve literal UTF-8 and row boundaries on either side of the density switch',()=>{
+  const store=open();
+  const docs=(i:number)=>i%8===0?'separate ß token':i%6===0?'合成\n样本 é ё':('合成样本 ё 🙂 é í '+(i===200?'a'.repeat(4000):'')+'needle');
+  const rows=Array.from({length:346},(_,i)=>({...source[i]!,searchDocument:docs(i)})),ref={key:'000',version:'proof',rows:rows.length};
+  assert.equal(store.put({...header,...ref},rows,fx).status,'stored');
+  for(const needle of ['合成样本','ё','🙂','é','é','needle','ß','a'.repeat(90),'needle合成']){
+    const q=publicQuery({q:needle,page:2,sort:'price_asc',priceView:'usd'}),ctx=context(q);
+    assert.deepEqual(store.query({...header,blocks:[ref]},q,ctx),ordinary(rows,q,ctx));
+  }
+});

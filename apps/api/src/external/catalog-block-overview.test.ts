@@ -69,3 +69,29 @@ test('independent axes stay exact across thousands of model groups, legacy files
   assert.equal(overviewByte({make:'a',model:'x',trim:undefined,generation:null,drivetrain:'awd',powertrain:'bev'}),undefined);
   assert.equal(overviewByte({make:'a',model:'x',trim:'a',generation:null,drivetrain:'future',powertrain:'bev'}),undefined);
 });
+
+test('overview selects the newest matching make row across blocks and overlays with a different rank',()=>{
+  const store=new BlockCatalog({maxBytes:8*1048576,maxBuildBytes:4*1048576});
+  const head={epoch:'rank',locale:'ru',policy:'catalog-literal-v1'} as const;
+  const refs=['000','001'].map(key=>({key,version:'1',rows:3}));
+  function row(i:number,us:bigint):BlockSourceRow {
+    return {...source(i),makeId:'make',modelId:'model',priceCny:String(100-i),
+      publishedUs:String(us),searchDocument:i===3?'other':'найдено',overviewByte:0};
+  }
+  const base=9007199254741000n;
+  const rows=[row(0,base),row(1,base+1n),row(2,base+1n),row(3,base+4n),row(4,base+1n),row(5,base)];
+  for(const [i,ref] of refs.entries())assert.equal(store.put({...head,...ref},rows.slice(i*3,i*3+3)).status,'stored');
+  const q:PublicVehicleQuery={view:'localized',projection:'card',locale:'ru',catalog:'curated',q:'найдено',page:1,pageSize:1,sort:'price_asc'};
+  const ctx={needle:q.q!,overview:true as const,fx:null,offset:0,limit:0,deadlineMs:performance.now()+1000};
+  function winner(r:ReturnType<typeof store.query>,id:number,n:number,priceTime:bigint){
+    assert.ok(r.status==='hit'&&r.overview);
+    assert.equal(r.total,n);
+    assert.deepEqual(r.overview.makes,[{id:'make',count:n,winner:uuid(id),publishedUs:String(priceTime)}]);
+  }
+  winner(store.query({...head,blocks:refs},q,ctx),1,5,base+1n);
+  // The transient rows have only price rank. ID 6's timestamp wins even
+  // though its price ranks after ID 7. Withdrawn ID 1 stops contributing.
+  winner(store.query({...head,blocks:refs},q,{...ctx,overlay:{
+    ids:[uuid(1),uuid(6),uuid(7)],rows:[row(6,base+3n),row(7,base+2n)]
+  }}),6,6,base+3n);
+});
