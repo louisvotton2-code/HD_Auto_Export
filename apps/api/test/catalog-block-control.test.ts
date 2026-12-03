@@ -15,7 +15,9 @@ const fixture=`
   const store=(m)=>{
     const meta=m.meta??{locale:m.locale,key:m.key,epoch:'e',policy:'p',version:'v',rows:1};
     blocks.set(meta.locale+meta.key,Buffer.alloc(4096,0xd1));
-    reply(m.id,{status:'stored',meta,residentBytes:residentBytes()});
+    const fx=m.action==='loadFx';
+    reply(m.id,{status:'stored',meta,factsToken:fx?null:'1/2/4096/4',
+      installedFxToken:fx?'1/3/4096/4':null,residentBytes:residentBytes()});
   };
   const confirm=(m)=>{
     for(const k of blocks.keys())if(k.startsWith(m.locale))blocks.delete(k);

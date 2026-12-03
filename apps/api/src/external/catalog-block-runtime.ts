@@ -5,7 +5,7 @@ import { lstat, opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { FxQuote } from './fx.js';
-import { blockCount, blockKey, blockPolicy, blockVersion, decodeBlockRow, type CatalogBlockRow } from './catalog-block-files.js';
+import { blockCount, blockFileToken, blockKey, blockPolicy, blockVersion, decodeBlockRow, type CatalogBlockRow } from './catalog-block-files.js';
 import type { CatalogBlockRead, CatalogBlockReader, CatalogBlockSelection } from './catalog-block-page.js';
 import type { BlockFx, BlockLocale, BlockManifest, BlockMeta } from './catalog-block-types.js';
 
@@ -14,6 +14,10 @@ const reserve = 64 * MiB;
 const maxRss = 640 * MiB - reserve;
 const locales: BlockLocale[] = ['zh','en','ru'];
 const validName = /^[0-3][0-9a-f]{2}\.(facts|usd)$/;
+const retryDelayMs = 30_000;
+const retryBatchMs = 5_000;
+const retryBatchSize = 8;
+const missing = (error:unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 type ManifestRow = {epoch:string; policy:number; global_versions:(string|null)[]; locale_versions:(string|null)[]; needle:string};
 export type CatalogBlockConfig = {root:string; maxBytes:number; locales:BlockLocale[]};
 const fxFor = (quote: FxQuote | null):BlockFx =>
@@ -28,9 +32,13 @@ function headroom(added:number) {
 export class CatalogBlockRuntime implements CatalogBlockReader {
   private control?:CatalogBlockControl;
   private queues=new Set<string>();
-  private fileTokens=new Map<string,{facts:string;usd:string}>();
+  private fileTokens=new Map<string,{facts:string;usd:string|null}>();
+  private fileRetries=new Map<string,{signature:string;due:number}>();
+  private retryTimer?:NodeJS.Timeout;
+  private nextRetryBatch=0;
   private auditBucket=0;
   private stamps = new Map<BlockLocale,Map<string,BlockMeta>>(locales.map(locale=>[locale,new Map()]));
+  private stampRevision: Record<BlockLocale,number> = {zh:0,en:0,ru:0};
   private watchers=new Map<BlockLocale,FSWatcher>();
   private scanning=false;
   private loading=false;
@@ -61,11 +69,55 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
   }
 
   private enqueue(locale:BlockLocale,key:string) {
-    if(this.saturated.has(locale))return;
+    if(!this.control?.active || this.saturated.has(locale))return;
     this.queues.add(locale+'/'+key);
     if (!this.loading && !this.idleTimer && this.control?.active) {
       this.idleTimer=setTimeout(()=>{this.idleTimer=undefined;void this.drain();},5).unref();
     }
+  }
+
+  private retryFile(address:string, signature:string) {
+    if (!this.control?.active || this.fileRetries.get(address)?.signature === signature) return;
+    // One entry per known bucket, in due-time order. An atomic file replacement
+    // can be tried immediately by the watcher even during the previous backoff.
+    this.fileRetries.delete(address);
+    this.fileRetries.set(address,{signature,due:performance.now()+retryDelayMs});
+    this.scheduleRetries();
+  }
+
+  private scheduleRetries() {
+    const first = this.fileRetries.values().next().value;
+    if (this.retryTimer || !this.control?.active || !first) return;
+    const delay = Math.max(first.due,this.nextRetryBatch) - performance.now();
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer=undefined;
+      this.retryDueFiles();
+    },Math.max(1, Math.ceil(delay))).unref();
+  }
+
+  private retryDueFiles(now=performance.now()) {
+    if (!this.control?.active) return;
+    if (now>=this.nextRetryBatch) {
+      let count=0;
+      for (const [address,retry] of this.fileRetries) {
+        if (retry.due>now || count===retryBatchSize) break;
+        this.fileRetries.delete(address);
+        this.enqueue(address.slice(0,2) as BlockLocale,address.slice(3));
+        count++;
+      }
+      if (count) this.nextRetryBatch=now+retryBatchMs;
+    }
+    this.scheduleRetries();
+  }
+
+  private watchDirectory(locale:BlockLocale, directory:string) {
+    if (this.watchers.has(locale)) return;
+    const watcher=watch(directory,{persistent:false},(_event,name)=>{
+      if (name && validName.test(name)) this.enqueue(locale,name.slice(0,3));
+    });
+    const lost=()=>{watcher.close();this.watchers.delete(locale);};
+    watcher.on('error',lost);
+    this.watchers.set(locale,watcher);
   }
 
   private async discover() {
@@ -76,15 +128,9 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
         if (!this.control?.active) break;
         if(this.saturated.has(locale))continue;
         const directory=join(this.config.root,locale);
+        try {this.watchDirectory(locale,directory);}
+        catch { /* Missing OS watch capacity still permits the periodic directory read. */ }
         try {
-          if (!this.watchers.has(locale)) {
-            const watcher=watch(directory,{persistent:false},(_event,name)=>{
-              if (name && validName.test(name)) this.enqueue(locale,name.slice(0,3));
-            });
-            const lost=()=>{watcher.close();this.watchers.delete(locale);};
-            watcher.on('error',lost);
-            this.watchers.set(locale,watcher);
-          }
           const dir=await opendir(directory);
           let count=0;
           for await (const item of dir) {
@@ -124,36 +170,69 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
         const token=async(file:string)=>{
           const info=await lstat(join(this.config.root,locale,key+'.'+file),{bigint:true});
           if(!info.isFile())throw Error('Invalid read block');
-          return [info.dev,info.ino,info.size,info.mtimeNs].join('/');
+          return blockFileToken(info);
         };
-        let facts:string,usd:string;
-        try {
-          facts=await token('facts');
-          usd=await token('usd').catch(()=> 'unavailable');
-        } catch { continue; }
+        const revision=this.stampRevision[locale];
+        let facts:string;
+        try { facts=await token('facts'); }
+        catch(error) {
+          if(missing(error))this.fileRetries.delete(address);
+          else if(this.control?.active && this.stampRevision[locale]===revision)this.retryFile(address,'facts-stat');
+          continue;
+        }
+        const usd=await token('usd').catch((error:unknown)=>missing(error)?null:undefined);
+        if(!this.control?.active || this.stampRevision[locale]!==revision)continue;
+        const signature=facts+' '+(usd===undefined?'unknown':usd??'missing');
+        if(this.fileRetries.get(address)?.signature===signature)continue;
+        this.fileRetries.delete(address);
         const previous=this.fileTokens.get(address),meta=this.stamps.get(locale)!.get(key);
-        if(previous?.facts===facts && previous.usd===usd)continue;
+        const onlyFx=previous?.facts===facts && meta;
+        if(onlyFx) {
+          if(!meta.rows || usd===null || previous.usd===usd)continue;
+          if(usd===undefined) {
+            this.retryFile(address,signature);
+            continue;
+          }
+        }
         this.counters.fileLoads++;
-        const onlyFx=previous?.facts===facts && usd!=='unavailable' && meta;
         if(onlyFx)this.counters.fxLoads++;
         const result=await this.control.send(onlyFx
           ? {action:'loadFx',meta} : {action:'load',locale,key},2000);
+        if(!this.control?.active || this.stampRevision[locale]!==revision)continue;
         if (result.status==='stored') {
-          this.fileTokens.set(address,{facts,usd});
-          this.stamps.get(locale)!.set(key,result.meta);
-        }
-        if (result.status==='fallback' && result.reason==='memory-budget') {
+          const installedFacts=result.factsToken??previous?.facts;
+          if(!installedFacts){this.retryFile(address,signature);continue;}
+          this.fileTokens.set(address,{facts:installedFacts,usd:result.installedFxToken});
+          this.rememberStamp(result.meta);
+          if(installedFacts!==facts || (result.meta.rows>0 && usd!==null && result.installedFxToken!==usd))
+            this.retryFile(address,signature);
+        } else if (result.status==='fallback' && result.reason==='memory-budget') {
           // An incomplete language cannot answer any query. Return its quota
           // to the other languages instead of retaining a partial replica.
           this.saturated.add(locale);
           await this.control.releaseLocale(locale);
-        }
+        } else this.retryFile(address,signature);
       }
     } finally {
       this.loading=false;
       if (this.control?.active && this.queues.size && !this.idleTimer)
         this.idleTimer=setTimeout(()=>{this.idleTimer=undefined;void this.drain();},100).unref();
     }
+  }
+
+  private rememberStamp(meta:BlockMeta) {
+    const stamps = this.stamps.get(meta.locale)!;
+    const prior = stamps.get(meta.key);
+    if (!prior || prior.epoch !== meta.epoch || prior.policy !== meta.policy ||
+        prior.version !== meta.version || prior.rows !== meta.rows) {
+      stamps.set(meta.key, meta);
+      this.stampRevision[meta.locale]++;
+    }
+  }
+
+  private changedCache() {
+    this.counters.fallback++;
+    return {fallback:'changed-cache'};
   }
 
   async selectSupplier({tx,query,quote,offset,limit,remainingMs,signal}:CatalogBlockRead):Promise<CatalogBlockSelection> {
@@ -165,8 +244,12 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
     }
     const started=performance.now();
     const fx=fxFor(quote);
+    // The transaction pins the database snapshot. The local replica may be
+    // replaced or evicted while either proof query awaits its response.
+    const revision = this.stampRevision[query.locale];
     const {rows:[stamp]}=await tx.query<ManifestRow>(
       'SELECT m.*,lower($2::text) AS needle FROM public.catalog_block_manifest($1) m',[query.locale,query.q]);
+    if (this.stampRevision[query.locale] !== revision) return this.changedCache();
     if (!stamp || stamp.policy!==1 || stamp.global_versions.length!==blockCount || stamp.locale_versions.length!==blockCount) {
       this.counters.fallback++;
       return {fallback:'tracking-unavailable'};
@@ -176,7 +259,8 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
     let wrongEpoch=false;
     for (let bucket=0;bucket<blockCount;bucket++) {
       const key=blockKey(bucket);
-      const loaded=current.get(key)!;
+      const loaded=current.get(key);
+      if (!loaded) return this.changedCache();
       refs.push({key,version:loaded.version,rows:loaded.rows});
       if (loaded.version!==blockVersion(stamp.global_versions[bucket]!,stamp.locale_versions[bucket]!) ||
           loaded.epoch!==stamp.epoch) {
@@ -194,6 +278,7 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
       }
       const {rows:[changes]}=await tx.query<{usable:boolean;ids:string[];rows:CatalogBlockRow[]}>(
         'SELECT * FROM public.read_catalog_block_delta($1,$2,$3::jsonb)',[query.locale,stamp.epoch,JSON.stringify(dirty)]);
+      if (this.stampRevision[query.locale] !== revision) return this.changedCache();
       if (!changes?.usable || !Array.isArray(changes.ids) || changes.ids.length>128 ||
           !Array.isArray(changes.rows) || changes.rows.length>changes.ids.length) {
         this.counters.fallback++; return {fallback:'incomplete-delta'};
@@ -213,16 +298,20 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
   }
 
   metrics() {
-    return {...this.counters,control:this.control?.metrics(),saturated:[...this.saturated],loaded:Object.fromEntries(
+    return {...this.counters,processRssBytes:process.memoryUsage.rss(),fileRetries:this.fileRetries.size,
+      control:this.control?.metrics(),saturated:[...this.saturated],loaded:Object.fromEntries(
       [...this.stamps].map(([locale,blocks])=>[locale,blocks.size]))};
   }
 
   private invalidate(locale?:BlockLocale) {
     for(const lang of locale?[locale]:locales) {
+      this.stampRevision[lang]++;
       this.stamps.get(lang)!.clear();
       for(const key of this.fileTokens.keys()) if(key.startsWith(lang+'/'))this.fileTokens.delete(key);
+      for(const key of this.fileRetries.keys()) if(key.startsWith(lang+'/'))this.fileRetries.delete(key);
       for(const key of this.queues) if(key.startsWith(lang+'/'))this.queues.delete(key);
     }
+    if(!this.fileRetries.size) { clearTimeout(this.retryTimer);this.retryTimer=undefined; }
     if(locale)return;
     clearTimeout(this.idleTimer);
     clearInterval(this.interval);
