@@ -7,7 +7,7 @@ import { PublicCatalogUnavailableError } from '../external/public-cache.js';
 import type { InventoryService } from '../vehicles/service.js';
 import { projectUsdPrice, usdSourceRange } from '../vehicles/usd-price.js';
 import { prepareModelRows, summarizeModel, type MarketCohort, type ModelSnapshot } from './snapshot.js';
-import { aggregateMarket, hasMarketFilters, marketScopeKey, readComparableRows, readMarketProjectionGeneration, shouldAggregateMarket, type MarketRowPhase } from './queries.js';
+import { aggregateMarket, hasMarketFilters, marketScopeKey, readComparableRows, readMarketProjectionGeneration, readProjectedModel, shouldAggregateMarket, type MarketRowPhase } from './queries.js';
 
 type MarketData = MarketPriceResponse['data'];
 type Cohort = MarketCohort;
@@ -171,15 +171,22 @@ export class MarketPriceService {
         expiresAt: Math.min(started + cacheTtlMs, quote ? performance.now() + Date.parse(quote.expiresAt) - Date.now() : Infinity),
         quoteVersion: quote?.version ?? null,
       };
+      if (projectionGeneration) {
+        phase?.('market_fetch');
+        const sample = await readProjectedModel(reader, scope, quote, projectionGeneration);
+        phase?.('market_summarize');
+        if (sample.rows) return { rows: prepareModelRows(sample.rows), asOf: sample.asOf, ...expiration };
+        return { cohort: sample.cohort, ...expiration };
+      }
       phase?.('market_scope_probe');
-      if (await shouldAggregateMarket(reader, scope, this.externalCatalog, quote, projectionGeneration)) {
+      if (await shouldAggregateMarket(reader, scope, this.externalCatalog, quote)) {
         phase?.('market_aggregate');
-        const cohort = await aggregateMarket(reader, scope, this.externalCatalog, quote, projectionGeneration);
+        const cohort = await aggregateMarket(reader, scope, this.externalCatalog, quote);
         return { cohort, ...expiration };
       }
       phase?.('market_read_rows');
       const [clock] = (await reader.query<{ as_of: Date }>('SELECT transaction_timestamp() AS as_of')).rows;
-      const rows = await readComparableRows(reader, scope, this.externalCatalog, quote, undefined, phase, projectionGeneration);
+      const rows = await readComparableRows(reader, scope, this.externalCatalog, quote, undefined, phase);
       phase?.('market_summarize');
       return { asOf: clock!.as_of, rows: prepareModelRows(rows), ...expiration };
     }).then(sample => {

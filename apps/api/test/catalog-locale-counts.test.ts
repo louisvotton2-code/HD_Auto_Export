@@ -10,7 +10,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import type { PoolClient } from 'pg';
 import { createDatabase, type Database } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { countExternal, externalKeywordMatchMode, externalListReadPlan, listExternalPage, preferIndexedHanPair } from '../src/external/catalog.js';
+import { countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, listExternalPage, preferIndexedHanPair } from '../src/external/catalog.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
 import { scopedKeywordIndexDefinitions, scopedKeywordIndexesReady } from '../src/external/keyword-scope-indexes.js';
@@ -552,8 +552,34 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       for (const [index, full] of fullQueries.entries()) {
         statements.length = 0;
         assert.deepEqual(await service.filters(full), fullBefore[index]);
-        assert.ok(statements.some(sql => sql.includes('FROM external_catalog_keyword_match s JOIN external_catalog_filter f')));
+        assert.ok(statements.some(sql => sql.includes('FROM external_catalog_keyword_match f')));
       }
+    });
+    await t.test('full text facets count missing and non-convertible source prices exactly', async () => {
+      const undo = new Error('restore fixture prices');
+      const quote = { source:'synthetic' as const, version:randomUUID(), asOf:new Date().toISOString(),
+        expiresAt:new Date(Date.now()+86400000).toISOString(), rates:{ CNY:'0.5', USD:'1' } };
+      await assert.rejects(db.transaction(async tx => {
+        const count = async (priceView: 'usd' | undefined, fx: typeof quote | null) => {
+          const input = PublicFilterQuerySchema.parse({ ...filters, priceView, projection:undefined });
+          const rows = await externalFacets(tx,input,fx);
+          assert.equal(rows.find(row => row.kind==='total')?.count,2);
+          const priced = rows.filter(row => row.kind==='currency');
+          return priced.map(row => [row.id,row.count]);
+        };
+        await tx.query(`UPDATE external_catalog_filter SET price_cny=CASE listing_id
+          WHEN $1 THEN 49999999999999.99 ELSE 50000000000000.00 END WHERE listing_id=ANY($2::uuid[])`,[ids[0],ids]);
+        assert.deepEqual(await count(undefined,null),[['CNY',2]]);
+        assert.deepEqual(await count('usd',quote),[['USD',1]]);
+        assert.deepEqual(await count('usd',null),[]);
+        await tx.query('UPDATE external_catalog_filter SET price_cny=NULL WHERE listing_id=$1',[ids[0]]);
+        assert.deepEqual(await count(undefined,null),[['CNY',1]]);
+        assert.deepEqual(await count('usd',quote),[]);
+        // A positive source cent that rounds to USD 0.00 is still a quotation.
+        await tx.query('UPDATE external_catalog_filter SET price_cny=0.01 WHERE listing_id=$1',[ids[0]]);
+        assert.deepEqual(await count('usd',{...quote,rates:{CNY:'3',USD:'1'}}),[['USD',2]]);
+        throw undo;
+      }), error => error===undo);
     });
     await t.test('unregistered numeric pages use exact totals and public USD rounding within the same read',async()=>{
       const now=Date.now();
@@ -590,7 +616,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
         throw rollback;
       }),e=>e===rollback);
     });
-    await t.test('newest literal pages use only a complete ordered prefix and see withdrawal and relist',async()=>{
+    await t.test('newest literal pages use only a complete ordered prefix and see withdrawal and relist',async t=>{
       const rollback=new Error('restore newest supplier fixtures');
       await assert.rejects(db.transaction(async tx=>{
         const phrase='Unlisted 100%_ sample';
@@ -651,6 +677,44 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
         const outside=await compare('en',phrase,2,2,false,undefined,true);
         assert.equal(outside.total,32);assert.equal(outside.anchors.length,2);
         assert.ok(outside.anchors.every(anchor=>!newer.includes(anchor.id)));
+        await t.test('USD page proof rejects tied cents when the next raw price has a smaller UUID',async()=>{
+          const cohort=[...newer,id].sort(),word='USD prefix round trip';
+          const quote={source:'synthetic' as const,version:randomUUID(),asOf:new Date(time).toISOString(),
+            expiresAt:new Date(time+86400000).toISOString(),rates:{CNY:'7',USD:'1'}};
+          await tx.query("UPDATE external_catalog_search SET title_text=$2||listing_id::text WHERE listing_id=ANY($1::uuid[]) AND locale='en'",[cohort,word]);
+          await tx.query('ANALYZE public.external_catalog_keyword_match_en (search_document)');
+          const page=async(sort:'price_asc'|'price_desc',fx:typeof quote|null,complete:boolean|null)=>{
+            const input=listingQuery('en',{q:word,pageSize:1,priceView:'usd',sort,
+              ...(fx?{priceMin:'9.99',priceMax:'10.10',priceCurrency:'USD'}:{})});
+            let evidence:{size:number;proved:boolean;edge:string}|undefined;
+            const traced={query:async(sql:string,params?:unknown[])=>{
+              if(!sql.includes('price_proof AS MATERIALIZED'))return tx.query(sql,params);
+              const inspected=sql.replace('SELECT page.*, totals.total FROM totals',
+                `SELECT page.*, totals.total,(SELECT count(*)::int FROM price_prefix) AS size,
+                  (SELECT complete FROM price_proof) AS proved,(SELECT edge::text FROM price_edge) AS edge FROM totals`);
+              const result=await tx.query(inspected,params);evidence=result.rows[0];return result;
+            }} as PoolClient;
+            const mode=await externalKeywordMatchMode(tx,input,'count');
+            const actual=await listExternalPage(traced,input,1,0,time,undefined,fx,true,undefined,false,mode);
+            const original=await listExternalPage(tx,input,1,0,time,undefined,fx,false,undefined,false,'legacy');
+            assert.deepEqual(actual.anchors,original.anchors);assert.deepEqual(actual.items,original.items);
+            assert.equal(actual.total,385);assert.equal(await countExternal(tx,input,fx),385);
+            if(complete===null)assert.equal(evidence,undefined);
+            else {assert.equal(evidence?.size,385);assert.equal(evidence?.proved,complete);
+              if(!complete)assert.equal(Number(evidence?.edge),10);}
+            return actual.anchors[0]!;
+          };
+          for(const sort of ['price_asc','price_desc'] as const){
+            // The smallest UUID sits beyond the other 384 in raw currency order.
+            const [edge,body]=sort==='price_asc'?['70.03','70.01']:['70.01','70.03'];
+            await tx.query('UPDATE external_catalog SET price_cny=CASE WHEN listing_id=$1 THEN $3::numeric ELSE $4::numeric END WHERE listing_id=ANY($2::uuid[])',[cohort[0],cohort,edge,body]);
+            assert.equal((await page(sort,quote,false)).id,cohort[0]);
+          }
+          await tx.query('UPDATE external_catalog SET price_cny=70.12 WHERE listing_id=$1',[cohort[0]]);
+          assert.equal((await page('price_asc',quote,true)).id,cohort[1]);
+          const unavailable=await page('price_desc',null,null);
+          assert.equal(unavailable.id,cohort[0]);assert.equal(unavailable.sortValue,null);
+        });
         throw rollback;
       }),e=>e===rollback);
     });

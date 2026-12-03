@@ -238,6 +238,8 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   const applyAdSources = (target = db) => migrateDatabase(target, '--apply-ad-sources');
   const dictionaryEntry = { created_at: String(files[66]!.folderMillis), hash: files[66]!.hash };
   const staffCatalogEntry = { created_at: String(files[67]!.folderMillis), hash: files[67]!.hash };
+  const literalGroupEntry = { created_at: String(files[68]!.folderMillis), hash: files[68]!.hash };
+  const applyLiteralGroups = (target = db) => migrateDatabase(target, '--apply-literal-groups');
   const applyStaffCatalog = (target = db) => migrateDatabase(target, '--apply-staff-catalog');
   const applyDictionary = (target = db) => migrateDatabase(target, '--apply-dictionary-postings');
   const variantScopeEntry = { created_at: String(files[65]!.folderMillis), hash: files[65]!.hash };
@@ -281,8 +283,12 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await assert.rejects(applyStaffCatalog(), /exact 0066 ledger/);
   await Promise.all([applyDictionary(), runMigrationCli('--apply-dictionary-postings')]);
   assert.deepEqual(await ledger('id'), [...pendingThroughCreative, variantScopeEntry, dictionaryEntry]);
+  await assert.rejects(applyLiteralGroups(), /exact 0067 ledger/);
   await Promise.all([applyStaffCatalog(), runMigrationCli('--apply-staff-catalog')]);
   assert.deepEqual(await ledger('id'), [...pendingThroughCreative, variantScopeEntry, dictionaryEntry, staffCatalogEntry]);
+  await Promise.all([applyLiteralGroups(), runMigrationCli('--apply-literal-groups')]);
+  assert.deepEqual(await ledger('id'), [...pendingThroughCreative, variantScopeEntry, dictionaryEntry, staffCatalogEntry, literalGroupEntry]);
+  assert.equal((await db.pool.query('SELECT 1 FROM public.external_literal_group_scopes_ready')).rowCount,0);
   assert.equal((await db.pool.query('SELECT 1 FROM external_dictionary_terms_ready')).rowCount, 0);
   await applyAdSources();
   await applyNoteMedia();
@@ -293,19 +299,19 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughCreative, variantScopeEntry, dictionaryEntry, staffCatalogEntry, history[50]];
+  const completedById = [...pendingThroughCreative, variantScopeEntry, dictionaryEntry, staffCatalogEntry, literalGroupEntry, history[50]];
 
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, literalGroupEntry]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyDeltaPolicy();
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, literalGroupEntry]);
   await applyTermPostings();
   await applyAdSources();
   await applyAdCreative();
@@ -371,6 +377,9 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     await applyStaffCatalog(completedDb);
     await applyStaffCatalog(completedDb);
     assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry]);
+    await applyLiteralGroups(completedDb);
+    await applyLiteralGroups(completedDb);
+    assert.deepEqual((await completedLedger()).rows, [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, literalGroupEntry]);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM analytics_ad_creative_daily')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM vehicle_internal_note_media')).rowCount, 0);
     assert.equal((await completedDb.pool.query('SELECT 1 FROM external_keyword_terms')).rowCount, 0);
