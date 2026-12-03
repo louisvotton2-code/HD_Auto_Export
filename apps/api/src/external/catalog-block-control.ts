@@ -7,16 +7,19 @@ export type CatalogBlockRequest =
   | {action:'load';locale:BlockLocale;key:string}
   | {action:'loadFx';meta:BlockMeta}
   | {action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:Omit<BlockQueryContext,'deadlineMs'>};
-export type CatalogBlockReply = BlockQueryResult | {status:'stored';meta:BlockMeta;residentBytes:number};
+export type CatalogBlockReply = BlockQueryResult | {
+  status:'stored';meta:BlockMeta;residentBytes:number;factsToken:string|null;installedFxToken:string|null
+};
 type ReleaseAck = {status:'released';locale:BlockLocale;remainingBlocks:0;residentBytes:number};
 type Stopped = {status:'terminated';reason:string;exitCode:number|null} | {status:'termination-failed';reason:string};
 export type CatalogBlockRelease = ReleaseAck | Stopped;
 type Options = {hasHeadroom:()=>boolean;onInvalidate:(locale?:BlockLocale)=>void;releaseTimeoutMs?:number};
-type Task = {locale:BlockLocale;key?:string;respond:(value:CatalogBlockReply)=>void};
+type Task = {action:CatalogBlockRequest['action'];locale:BlockLocale;key?:string;respond:(value:CatalogBlockReply)=>void};
 type Release = {id:number;locale:BlockLocale;done:Promise<CatalogBlockRelease>;resolve:(value:CatalogBlockRelease)=>void;timer:NodeJS.Timeout};
 
 const fail=(reason:string)=>({status:'fallback' as const,reason});
 const bytes=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
+const token=(value:unknown):value is string=>typeof value==='string' && value.length<=100 && /^-?\d+(\/-?\d+){3}$/.test(value);
 
 /** Admission belongs to the caller's four ordinary slots. Eviction is an
  * independent acknowledged operation, including when all those slots expire. */
@@ -77,7 +80,7 @@ export class CatalogBlockControl {
       const timer=setTimeout(()=>respond(fail('deadline')),ms);
       signal?.addEventListener('abort',abort,{once:true});
       const key=body.action==='query'?undefined:body.action==='loadFx'?body.meta.key:body.key;
-      this.tasks.set(id,{locale,key,respond});
+      this.tasks.set(id,{action:body.action,locale,key,respond});
       try {this.worker.postMessage({...body,id,expiresAt:performance.timeOrigin+performance.now()+ms});}
       catch {this.tasks.delete(id);respond(fail('transfer'));}
     });
@@ -139,7 +142,9 @@ export class CatalogBlockControl {
     this.account(message.residentBytes);
     const valid=result?.status==='fallback' && typeof result.reason==='string'
       || result?.status==='hit' && task.key===undefined && Array.isArray(result.ids) && bytes(result.total)
-      || result?.status==='stored' && result.meta?.locale===task.locale && result.meta.key===task.key && bytes(result.residentBytes);
+      || result?.status==='stored' && result.meta?.locale===task.locale && result.meta.key===task.key && bytes(result.residentBytes)
+        && (task.action==='load' && token(result.factsToken) && (result.installedFxToken===null || token(result.installedFxToken))
+          || task.action==='loadFx' && result.factsToken===null && token(result.installedFxToken));
     if(!valid||!result){
       void this.shutdown('invalid-worker-reply');return;
     }

@@ -455,4 +455,6 @@ COMMIT;
 
 启用读取还需配置 `PUBLIC_CATALOG_BLOCK_MAX_MIB` 和 `PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB`。前者限制每个 API 进程的分块用量。后者须从宿主可用内存扣除两个 API 的实测基础峰值及其他在途负载与保留量，再填可专用于本功能的余额。`PUBLIC_CATALOG_BLOCK_HOST_SLOTS` 默认 2。仅在另一槽运行无分块旧版或已关闭分块且已核实独占余量时设为 1。按实际部署可用 `PUBLIC_CATALOG_BLOCK_LOCALES=zh,en,ru` 限定载入语种。启动前验证各槽的块预算及 64 MiB 进程余量，运行中核验 RSS 和可用内存。内存拒绝后，管理指令须得到实际释放回执；无法确认时终止计算线程，并通过原 SQL 服务。请以完整 API 与实际输入测准，单块数据字节数无法推算进程峰值。隔离容量模式的既有 `/health/catalog-cache` 额外显示 `readBlocks` 的载入数、预算拒绝语言、尝试、命中、变化桶与身份、局部合并及回原查询次数。原 4 个回源名额、数据库连接数和请求截止时间继续生效。
 
+美元附件临时不可读时，已核验的车辆事实仍可用于人民币查询。后台按桶合并失败记录，至少等待 30 秒后重试同一份文件，每 5 秒最多安排 8 桶。页内读取的数据库快照若遇到同语言目录内容在内存中被替换或释放，会在原事务内重新走 SQL。内部指标 `readBlocks.fileRetries` 为待重试桶数，`control.residentBytes` 为线程保留块字节数，`processRssBytes` 为整个 API 进程当前驻留字节数。
+
 API 运行账号只需执行 `catalog_block_manifest(text)`、`read_catalog_block_delta(text,uuid,jsonb)` 及原有公开来源读取权限。维护账号另需访问状态和版本、按桶读页和受控切换函数。首方备份保留两张派生状态表的结构，排除表数据及可重建分块文件。恢复后在接流前切换至新的关闭代号并重新准备文件。首方恢复若状态表为空，可先运行 `disable --expected-epoch absent`。旧 API 仍可按原公开查询运行。

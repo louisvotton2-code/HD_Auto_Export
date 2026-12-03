@@ -3,7 +3,7 @@ import {performance} from 'node:perf_hooks';
 import type {PublicVehicleQuery} from '@hd/contracts/public';
 import {BlockCatalog,catalogBlockImageFx} from './catalog-block-engine.js';
 import type {BlockLocale,BlockManifest,BlockMeta,BlockQueryContext} from './catalog-block-types.js';
-import {blockCount,blockKey,readCatalogBlockFx,readCatalogBlockImages} from './catalog-block-files.js';
+import {blockCount,blockKey,readCatalogBlockFxFile,readCatalogBlockImages} from './catalog-block-files.js';
 
 type Message={id:number;action:'load';locale:BlockLocale;key:string}|
   {id:number;action:'loadFx';meta:BlockMeta}|
@@ -25,24 +25,26 @@ port.on('message',async(message:Message)=>{
         remainingBlocks:usage.byLocale[message.locale].blocks});
     } else if(message.action==='load') {
       const before=generation[message.locale];
-      const {meta,facts,fx}=await readCatalogBlockImages(root,message.locale,message.key);
+      const {meta,facts,factsToken,fx,fxToken}=await readCatalogBlockImages(root,message.locale,message.key);
       if(before!==generation[message.locale])return reply({status:'fallback',reason:'released'});
       // A partially published FX replacement can only disable dollar sorting.
       // Install the independent facts even when the attachment is unusable.
-      let result=store.putPacked(meta,facts);
-      if(result.status==='stored' && fx) {
+      const result=store.putPacked(meta,facts);
+      let installedFxToken:string|null=null;
+      if(result.status==='stored' && fx && fxToken) {
         try {
           const dollars=store.putPackedFx(meta,catalogBlockImageFx(fx),fx);
-          if(dollars.status==='fallback' && dollars.reason==='memory-budget')result=dollars;
+          if(dollars.status==='stored')installedFxToken=fxToken;
+          if(dollars.status==='fallback' && dollars.reason==='memory-budget')return reply(dollars);
         } catch { /* The transaction's FX tag will force the SQL price path. */ }
       }
-      reply(result.status==='stored'?{...result,meta,residentBytes:store.residentBytes}:result);
+      reply(result.status==='stored'?{...result,meta,factsToken,installedFxToken,residentBytes:store.residentBytes}:result);
     } else if(message.action==='loadFx') {
       const {meta}=message,before=generation[meta.locale];
-      const bytes=await readCatalogBlockFx(root,meta.locale,meta.key);
-      if(!bytes||before!==generation[meta.locale])return reply({status:'fallback',reason:'attachment-unavailable'});
-      const result=store.putPackedFx(meta,catalogBlockImageFx(bytes),bytes);
-      reply(result.status==='stored'?{...result,meta,residentBytes:store.residentBytes}:result);
+      const file=await readCatalogBlockFxFile(root,meta.locale,meta.key);
+      if(!file||before!==generation[meta.locale])return reply({status:'fallback',reason:'attachment-unavailable'});
+      const result=store.putPackedFx(meta,catalogBlockImageFx(file.bytes),file.bytes);
+      reply(result.status==='stored'?{...result,meta,factsToken:null,installedFxToken:file.token,residentBytes:store.residentBytes}:result);
     } else {
       const deadlineMs=message.expiresAt-performance.timeOrigin;
       reply(store.query(message.manifest,message.query,{...message.options,deadlineMs}));

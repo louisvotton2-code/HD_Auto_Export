@@ -1,5 +1,5 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {constants} from 'node:fs';
+import {constants, type BigIntStats} from 'node:fs';
 import {mkdir, open, rename, unlink} from 'node:fs/promises';
 import path from 'node:path';
 import type {PoolClient, QueryResult} from 'pg';
@@ -33,26 +33,28 @@ export function decodeBlockRow(input:CatalogBlockRow):BlockSourceRow {
 }
 
 // The writer owns this directory. The API consumes only its read-only mount.
-async function readSizedFile(name:string):Promise<Buffer>{
+export const blockFileToken = (stat:BigIntStats) => [stat.dev,stat.ino,stat.size,stat.mtimeNs].join('/');
+async function readSizedFile(name:string) {
   const handle=await open(name,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
-    const info=await handle.stat();
-    if(!info.isFile()||info.size<1||info.size>maxBlockFileBytes)throw Error('Invalid public block size');
+    const info=await handle.stat({bigint:true});
+    const size=Number(info.size);
+    if(!info.isFile()||size<1||size>maxBlockFileBytes)throw Error('Invalid public block size');
     // Typed arrays in the packed image require an aligned, independently owned buffer.
-    const bytes=Buffer.allocUnsafeSlow(info.size);
+    const bytes=Buffer.allocUnsafeSlow(size);
     let at=0;
     while(at<bytes.length){
       const {bytesRead}=await handle.read(bytes,at,bytes.length-at,at);
       if(!bytesRead)throw Error('Incomplete public block');
       at+=bytesRead;
     }
-    return bytes;
+    return {bytes,token:blockFileToken(info)};
   }finally{await handle.close();}
 }
 
 /** Signed JSON format, retained only for bounded migration of existing files. */
 export async function readBlockFile(root:string,locale:BlockLocale,key:string):Promise<BlockFile>{
-  const bytes=await readSizedFile(location(root,locale,key));
+  const {bytes}=await readSizedFile(location(root,locale,key));
   if(bytes.length<=65)throw Error('Invalid public block size');
   const payload=bytes.subarray(65);
   if(bytes[64]!==10||sha(payload)!==bytes.toString('ascii',0,64))throw Error('Public block checksum mismatch');
@@ -82,18 +84,22 @@ export async function writeBlockFile(root:string,file:BlockFile){
   await replaceFile(location(root,file.meta.locale,file.meta.key),Buffer.concat([Buffer.from(sha(bytes)+'\n'),bytes]));
 }
 
-export async function readCatalogBlockFx(root:string,locale:BlockLocale,key:string):Promise<Buffer|undefined>{
+export async function readCatalogBlockFxFile(root:string,locale:BlockLocale,key:string){
   const name=location(root,locale,key,'usd');
   try{return await readSizedFile(name);}
   catch{return undefined;}
 }
 
+export async function readCatalogBlockFx(root:string,locale:BlockLocale,key:string):Promise<Buffer|undefined>{
+  return (await readCatalogBlockFxFile(root,locale,key))?.bytes;
+}
+
 export async function readCatalogBlockImages(root:string,locale:BlockLocale,key:string,includeFx=true){
-  const facts=await readSizedFile(location(root,locale,key,'facts'));
+  const {bytes:facts,token:factsToken}=await readSizedFile(location(root,locale,key,'facts'));
   const meta=catalogBlockImageMeta(facts,{locale,key});
   if(meta.policy!==blockPolicy)throw Error('Unsupported public block policy');
-  const fx=includeFx?await readCatalogBlockFx(root,locale,key):undefined;
-  return {meta,facts,fx};
+  const fx=includeFx?await readCatalogBlockFxFile(root,locale,key):undefined;
+  return {meta,facts,factsToken,fx:fx?.bytes,fxToken:fx?.token};
 }
 
 export async function writeCatalogBlockFx(root:string,meta:BlockMeta,facts:Buffer,fx:NonNullable<BlockFx>){
