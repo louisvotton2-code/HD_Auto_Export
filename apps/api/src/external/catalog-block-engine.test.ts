@@ -284,3 +284,64 @@ test('an empty bucket needs no dollar sidecar; unseen identities use the transac
   assert.equal(store.putPackedFx(now,freshFx,encodeCatalogBlockFx(now,facts,freshFx)).status,'stored');
   assert.deepEqual(store.query(next,q,ctx),ordinary([row],q,ctx));
 });
+
+test('joint make and model preserve exact literal totals at sparse, threshold and dense block sizes', () => {
+  for (const [size, eligible] of [[31, 3], [32, 4], [128, 0], [128, 15], [128, 16], [128, 17], [128, 120]] as const) {
+    const rows = source.slice(0, size).map((row, i) => {
+      // Include the last identity in each nonempty scope. A dense fallback must still search the entire block.
+      const member = eligible > 0 && (i < eligible - 1 || i === size - 1);
+      return {
+        ...row,
+        makeId: member || i % 2 === 0 ? 'make-one' : 'make-other',
+        modelId: member || i % 2 !== 0 ? 'model-one' : 'model-other',
+        searchDocument: 'hitch ext-' + row.id + '\n' + (i % 3 ? 'ababa' : 'машина') + '\nother brand cross-text 宝马 rail',
+      };
+    });
+    const meta = { ...header, key: '001', version: 'current', rows: rows.length };
+    const store = open(), manifest = { ...header, blocks: [meta] };
+    const facts = encodeCatalogBlock(meta, rows);
+    assert.equal(store.putPacked(meta, facts, fx, encodeCatalogBlockFx(meta, facts, fx)).status, 'stored');
+    const scope = { make: 'make-one', model: 'model-one' };
+    const check = (change: Partial<PublicVehicleQuery>) => {
+      const q = publicQuery({ ...scope, ...change }), ctx = context(q);
+      const expected = ordinary(rows, q, ctx);
+      assert.deepEqual(store.query(manifest, q, ctx), expected);
+      return expected;
+    };
+    assert.equal(check({ q: 'CROSS-TEXT' }).total, eligible);
+    assert.equal(check({ q: 'railhitch' }).total, 0);
+    for (const q of ['aba', 'машина', '宝马', rows[size - 1]!.id])
+      check({ q, sort: 'price_desc', priceView: 'usd' });
+    for (const page of [1, 2, 3])
+      check({ q: 'cross-text', page, pageSize: 4, sort: 'price_asc', priceView: 'usd' });
+    check({ q: 'cross-text', priceView: 'usd', priceCurrency: 'USD', priceMin: '0.00', priceMax: '0.28' });
+    check({ q: 'aba', yearMin: 2018, yearMax: 2023, mileageMax: 22, sort: 'mileage_asc' });
+    const invalid = { ...publicQuery(scope), q: 'rail\nhitch' };
+    fallback(store.query(manifest, invalid, context(invalid)), 'unsupported');
+  }
+});
+
+test('joint scope accounts for a withdrawal, reprice and incoming identity at the query transaction', () => {
+  const rows = source.slice(0, 128).map((r, i) => ({
+    ...r, makeId: 'make-one', modelId: i % 16 === 0 ? 'model-one' : 'model-other',
+    priceCny: '70.00', searchDocument: 'car',
+  }));
+  const ref = { ...header, key: '200', version: 'v1', rows: rows.length };
+  const store = open(), manifest = { ...header, blocks: [ref] };
+  const facts = encodeCatalogBlock(ref, rows);
+  assert.equal(store.putPacked(ref, facts, fx, encodeCatalogBlockFx(ref, facts, fx)).status, 'stored');
+  const removed = rows[0]!, repriced = { ...rows[16]!, priceCny: '0.06' };
+  const moved = { ...rows[19]!, modelId: 'model-one', priceCny: '0.07' };
+  const reappeared = { ...rows[0]!, id: id(9999), priceCny: null };
+  const overlay = { ids: [removed.id, repriced.id, moved.id, reappeared.id], rows: [repriced, moved, reappeared] };
+  const current = [...rows.filter(row => !overlay.ids.includes(row.id)), ...overlay.rows];
+  for (const page of [1, 2, 3]) {
+    const q = publicQuery({ make: 'make-one', model: 'model-one', sort: 'price_asc', priceView: 'usd', page, pageSize: 4 });
+    const ctx = context(q);
+    assert.deepEqual(store.query(manifest, q, { ...ctx, overlay }), ordinary(current, q, ctx));
+    assert.deepEqual(store.query(manifest, q, ctx), ordinary(rows, q, ctx));
+    fallback(store.query(manifest, q, { ...ctx, deadlineMs: 0, overlay }), 'deadline');
+    fallback(store.query(manifest, q, { ...ctx, fx: { ...fx, version: 'changed' }, overlay }), 'fx-version');
+    fallback(store.query({ ...manifest, blocks: [{ ...ref, version: 'prior' }] }, q, { ...ctx, overlay }), 'version');
+  }
+});

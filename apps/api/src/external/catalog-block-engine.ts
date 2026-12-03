@@ -246,13 +246,42 @@ function matchBlock(b: Packed, q: PublicVehicleQuery, p: Plan) {
   const make = dimension(b,p.make), model = dimension(b,p.model);
   if (make === undefined || model === undefined) return { flags, count };
   const prices = p.usd ? b.usd : b.cny;
+  const matchesFacts = (row: number) =>
+    (make === null || make === b.make[row]) && (model === null || model === b.model[row]) &&
+    inRange(b.year[row]!, q.yearMin, q.yearMax) && inRange(b.miles[row]!, q.mileageMin, q.mileageMax) &&
+    (!p.needPrice || (prices[row] !== noAmount && (p.min === null || prices[row]! >= p.min) && (p.max === null || prices[row]! <= p.max)));
+
+  if (make !== null && model !== null && b.n >= 32) {
+    // Try the compact facts first. Above one eighth of the block, the sequential text scan is cheaper.
+    const candidates = new Uint16Array(Math.floor(b.n / 8));
+    let size = 0;
+    let overflow = false;
+    for (let row = 0; row < b.n; row++) {
+      if (!matchesFacts(row)) continue;
+      if (size === candidates.length) {
+        overflow = true;
+        break;
+      }
+      candidates[size++] = row;
+    }
+    if (!overflow) {
+      for (let at = 0; at < size; at++) {
+        const row = candidates[at]!;
+        // The terminal NUL separates identities. Every byte within this row stays searchable.
+        if (b.text.subarray(b.off[row]!, b.off[row + 1]! - 1).includes(p.needle)) {
+          flags[row] = 1;
+          count++;
+        }
+      }
+      return { flags, count };
+    }
+  }
+
   while (i < b.n) {
     const hit = b.text.indexOf(p.needle, pos);
     if (hit === -1) break;
     while (i + 1 < b.n && b.off[i + 1]! <= hit) i++;
-    if ((make === null || make === b.make[i]) && (model === null || model === b.model[i]) &&
-      inRange(b.year[i]!, q.yearMin, q.yearMax) && inRange(b.miles[i]!, q.mileageMin, q.mileageMax) &&
-      (!p.needPrice || (prices[i] !== noAmount && (p.min === null || prices[i]! >= p.min) && (p.max === null || prices[i]! <= p.max)))) {
+    if (matchesFacts(i)) {
       flags[i] = 1; count++;
     }
     pos = b.off[++i]!;
