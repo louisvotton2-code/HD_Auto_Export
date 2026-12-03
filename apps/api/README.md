@@ -396,3 +396,21 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 素材版新增 `S0_video` 至 `S99_video`。例如 `S09_video` 和 `s9_VIDEO` 规范化为 `S9_video`，与原 `S09` 分别去重和统计。同一管理员接口加 `view=creative` 读取全部原编号和素材，最多 200 项。无 `view` 的旧请求保持原编号、字段和 100 项上限。原小时封存无法证明视频素材已采集，素材视图仅返回部分覆盖或未采集。未知到站数和素材采集起始时间均为 `null`。
 
 已有准确 0063 的数据库运行 `pnpm --filter @hd/api db:migrate --apply-ad-creative`。0064 只创建视频素材日聚合表，兼容 0050 已完成与延期，无历史回填。先迁移、启用新版备份和 API，再启用网关及官网的视频码。回退时先停止发送新视频码，保留 0064，旧 API 仍可读原报表。持续使用旧 API 时，由新版保留清理负责新聚合表。
+
+## 目录查询的可重建投影
+
+迁移 0065 创建车型款型和代系的三语成员，0066 创建英俄通用词典和有序成员。两者从空表开始。可复用既有发布及资源门禁，对于仍延期 0050 的账本，分别使用 `db:migrate --apply-variant-scopes`、`db:migrate --apply-dictionary-postings`。迁移和数据就绪是两个独立步骤。
+
+**车型范围。** 维护连接绑定品牌 ID、车型 ID 及本次登记的 UUID。下面是一笔事务；位置参数由调用方绑定。先传 `start`，再逐笔传 `step`，以数据库返回的 `ready` 为准。观察 `external_variant_scopes` 中的阶段及游标。批量为 1–128，写入繁忙、磁盘受限或备份期间暂停，后续使用同一个 UUID 继续。额外过滤条件和未登记车型沿用原版聚合。
+
+```sql
+BEGIN;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET LOCAL statement_timeout = '1200ms';
+SELECT public.maintain_external_variant_scope($1, $2, $3, $4::uuid, $5);
+COMMIT;
+```
+
+**通用词典。** 从同版仓库根运行 `pnpm --filter @hd/api exec node --import tsx ../../scripts/catalog/export-search-dictionary.ts`，将标准输出保存为拼写 JSON。每个语言使用独立的世代 UUID。API 编译产物中的 `dist/external/dictionary-postings-maintenance.js` 提供 `start --locale en --generation <uuid> --dictionary <absolute-path>`、`step --locale en --generation <uuid> --batch-size 32` 和 `status --locale en`；俄语使用 `ru`。经原文本校验的真实字面匹配才入表。启用依赖现有 `PUBLIC_KEYWORD_TERM_POSTINGS` 和相应语言源投影已就绪。可观察 `external_dictionary_state.phase/after_id/disabled_reason`，核对词典外、结构化条件、缺失权限及未就绪时的原查询。生成文件只包含词条，车辆资料留在数据库。
+
+**回退及备份。** 款型同代调用 `disable` 再分批 `cleanup`；词典同代使用 `disable` 再分批 `clean`。原位维护只能按行清理，以便已开始的读取仍能完成。更换词库须先清完旧代成员，然后以新 UUID 重新构建。五张派生表分别为 `external_variant_scopes`、`external_variant_members`、`external_dictionary_state`、`external_dictionary_terms` 和 `external_dictionary_members`。首方备份恢复需保留 DDL，排除上述表数据；全备恢复应核查就绪标志、计数和权限。增加写入和容量由被实际收录的车型、词条与数据分布决定，按签版同窗测量后再启用。

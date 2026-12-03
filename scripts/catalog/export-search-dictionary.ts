@@ -1,6 +1,6 @@
 // Offline build tool. Catalog text and inventory never leave the database.
-import {entryBrands} from '../../admin/src/modules/vehicles/vehicle-entry-brands.js';
-import {modelsByBrand} from '../../admin/src/modules/vehicles/vehicle-entry-models.js';
+import {entryBrands} from '../../apps/admin/src/modules/vehicles/vehicle-entry-brands.js';
+import {modelsByBrand} from '../../apps/admin/src/modules/vehicles/vehicle-entry-models.js';
 const names = [
   ...entryBrands.flatMap(brand => [brand.id,brand.name,brand.latin,...brand.aliases]),
   ...Object.values(modelsByBrand).flat(2),

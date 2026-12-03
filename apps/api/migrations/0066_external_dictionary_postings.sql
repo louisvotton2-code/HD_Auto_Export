@@ -17,17 +17,19 @@ CREATE TABLE public.external_dictionary_terms (
   anchor text COLLATE "C" GENERATED ALWAYS AS (left(literal,3)) STORED,
   member_count integer NOT NULL DEFAULT 0 CHECK (member_count>=0),
   verified_count integer NOT NULL DEFAULT 0 CHECK (verified_count>=0),
-  UNIQUE(locale,literal)
+  UNIQUE(locale,literal),
+  UNIQUE(term_id,locale)
 ) WITH (fillfactor=80);
 CREATE INDEX external_dictionary_anchor_idx ON public.external_dictionary_terms(locale,anchor);
 CREATE TABLE public.external_dictionary_members (
   locale text NOT NULL,
   listing_id uuid NOT NULL,
-  term_id integer NOT NULL REFERENCES public.external_dictionary_terms(term_id),
+  term_id integer NOT NULL,
   published_at timestamptz NOT NULL,
-  PRIMARY KEY(locale,listing_id,term_id)
+  PRIMARY KEY(locale,listing_id,term_id),
+  FOREIGN KEY(term_id,locale) REFERENCES public.external_dictionary_terms(term_id,locale)
 );
-CREATE INDEX external_dictionary_order_idx ON public.external_dictionary_members(term_id,published_at DESC,listing_id);
+CREATE INDEX external_dictionary_order_idx ON public.external_dictionary_members(term_id,locale,published_at DESC,listing_id);
 
 -- A LIKE literal can match only if its first three characters occur. The
 -- document is already lowercased by the source projection. strpos verifies
@@ -109,6 +111,7 @@ LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN RAISE EXCEPTION 'Use disabled dictionary cleanup to preserve in-flight readers' USING ERRCODE='55000'; END $$;
 CREATE TRIGGER dictionary_members_truncated BEFORE TRUNCATE ON public.external_dictionary_members
 FOR EACH STATEMENT EXECUTE FUNCTION public.reject_external_dictionary_truncate();
+ALTER TABLE public.external_dictionary_members ENABLE ALWAYS TRIGGER dictionary_members_truncated;
 CREATE TRIGGER dictionary_reset AFTER TRUNCATE ON public.external_catalog_keyword_match FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_dictionary();
 CREATE TRIGGER dictionary_reset_en AFTER TRUNCATE ON public.external_catalog_keyword_match_en FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_dictionary();
 CREATE TRIGGER dictionary_reset_ru AFTER TRUNCATE ON public.external_catalog_keyword_match_ru FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_dictionary();

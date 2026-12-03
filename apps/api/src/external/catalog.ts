@@ -587,7 +587,9 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     SELECT * FROM external_catalog_filter WHERE listing_id=ANY($${values.push(selectedIds)}::uuid[])
   ), `:'';
   const matched=term
-    ? `SELECT f.listing_id,f.published_at FROM public.${term.dictionary?'external_dictionary_members':'external_keyword_term_members'} f WHERE f.term_id=$2::integer`
+    ? term.dictionary
+      ? 'SELECT f.listing_id,f.published_at FROM public.external_dictionary_members f WHERE f.term_id=$2::integer AND f.locale=$1::text'
+      : 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
     : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
       needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
   const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);

@@ -441,6 +441,11 @@ test('a verified dictionary matches literal aliases in any public title and foll
   assert.equal(await phase(),'ready');
   await assert.rejects(db.pool.query('SELECT step_external_dictionary($1,$2,1)',['en',randomUUID()]),{code:'P0002'});
   for(const word of words)assert.equal((await status(word))?.total,word==='absent term'?0:1,word);
+  const englishTerm=(await status('BMW'))!.id;
+  await assert.rejects(db.pool.query(`INSERT INTO external_dictionary_members(locale,listing_id,term_id,published_at)
+    VALUES('ru',$1,$2,now())`,[randomUUID(),englishTerm]),{code:'23503'});
+  await assert.rejects(db.pool.query("UPDATE external_dictionary_members SET locale='ru' WHERE term_id=$1",[englishTerm]),{code:'23503'});
+  assert.equal((await status('BMW'))?.total,1);
   assert.equal(await status('other unlisted text'),undefined);
   assert.equal(await readRegisteredKeywordTerm(db.pool,{...q,yearMin:2000},'projection'),undefined);
   const page=await call('/vehicles?locale=en&catalog=curated&view=localized&q=BMW&projection=card&pageSize=24');
@@ -476,6 +481,10 @@ test('a verified dictionary matches literal aliases in any public title and foll
     await db.pool.query('SELECT disable_external_dictionary($1,$2)',['en',token]);
     assert.equal(await status('BMW'),undefined);
     await assert.rejects(db.pool.query('TRUNCATE external_dictionary_members'),{code:'55000'});
+    await assert.rejects(db.transaction(async writer=>{
+      await writer.query("SET LOCAL session_replication_role='replica'");
+      await writer.query('TRUNCATE external_dictionary_members');
+    }),{code:'55000'});
     await assert.rejects(db.pool.query('SELECT clean_external_dictionary($1,$2,8)',['en',randomUUID()]),{code:'55000'});
     await db.pool.query('SELECT clean_external_dictionary($1,$2,64)',['en',token]);
     assert.equal((await db.pool.query('SELECT 1 FROM external_dictionary_state')).rowCount,0);
