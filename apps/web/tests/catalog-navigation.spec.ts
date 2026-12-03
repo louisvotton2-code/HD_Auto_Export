@@ -106,6 +106,24 @@ test('mobile catalog keeps its scroll position when model variants arrive before
   }
 });
 
+test('catalog header reset uses its server-rendered list and loads the deferred overview once', async ({ page, request }) => {
+  await setPublicFixtureState(request, { catalogSampleCount: 26 });
+  await page.goto('/en/cars/?q=fixture');
+  await expect(page.locator('html')).toHaveAttribute('data-public-history-ready', '');
+  await expect(page.locator('#catalog-results')).toHaveAttribute('aria-busy', 'false');
+  const reads: string[] = [];
+  page.on('request', (outgoing) => {
+    const path = new URL(outgoing.url()).pathname.replace(/\/$/, '');
+    if (path === '/api/v1/vehicles' || path === '/catalog-facets.json') reads.push(path);
+  });
+  await page.locator('header a[href="/en/cars/"]:visible').first().click();
+  await expect(page).toHaveURL(/\/en\/cars\/$/);
+  await expect(page.locator('#catalog-results [data-public-vehicle]').first()).toBeVisible();
+  await expect(page.locator('select[name="make"] option[value="beta"]')).toHaveCount(1);
+  await expect(page.getByTestId('public-filter-loading')).toHaveCount(0);
+  expect(reads).toEqual(['/catalog-facets.json']);
+});
+
 test('catalog pagination shows immediate local busy feedback, retains its cards and recovers after an error', async ({ page }) => {
   await page.goto('/en/cars/?pageSize=2');
   const catalog = page.getByTestId('public-vehicle-catalog');

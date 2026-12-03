@@ -206,17 +206,7 @@ export function usePublicResource<T>(
     return () => clearInterval(timer);
   }, [waiting]);
   useEffect(() => {
-    if (request.current.controller && request.current.url !== url) {
-      request.current.controller?.abort();
-      request.current = { id: request.current.id + 1 };
-      setLoadingUrl(null);
-    }
-    if (state.url === url) return;
-    // Keep the last payload for local options, but revalidate if the same URL is enabled again.
-    if (url === null) setState(previous => ({ ...previous, url: null }));
-    else void load();
-  }, [url, load, state.url]);
-  useEffect(() => {
+    // A server-rendered navigation can replace the URL and its data in the same commit.
     if (initial !== initialRef.current || initialRetryAfter !== initialRateRef.current || loadOnMount !== initialLoadRef.current) {
       initialRef.current = initial;
       initialRateRef.current = initialRetryAfter;
@@ -237,8 +227,19 @@ export function usePublicResource<T>(
         missing: false,
         navigation: navigationPath ? publicNavigationVersion(navigationPath) : 0,
       });
+      if (loadOnMount && !initial) void load();
+      return;
     }
-  }, [initial, url, initialRetryAfter, loadOnMount]);
+    if (request.current.controller && request.current.url !== url) {
+      request.current.controller.abort();
+      request.current = { id: request.current.id + 1 };
+      setLoadingUrl(null);
+    }
+    if (state.url === url) return;
+    // Keep the last payload for local options, but revalidate if the same URL is enabled again.
+    if (url === null) setState(previous => ({ ...previous, url: null }));
+    else void load();
+  }, [initial, initialRetryAfter, loadOnMount, url, state.url, navigationPath, load]);
   useEffect(
     () =>
       subscribePublicNavigation((signal) => {

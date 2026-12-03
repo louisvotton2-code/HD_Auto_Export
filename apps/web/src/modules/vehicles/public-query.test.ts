@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseCatalogQuery, parseCatalogPageRequest, parseFilterQuery, publicUsdCatalogQuery, publicUsdFilterQuery } from './public-query';
+import { parseCatalogQuery, parseCatalogPageRequest, parseFilterQuery, publicQueryString, publicUsdCatalogQuery, publicUsdFilterQuery } from './public-query';
 import { publicCatalogHref } from './public-presentation';
 
 describe('complete catalog query roundtrip', () => {
@@ -67,6 +67,13 @@ describe('complete catalog query roundtrip', () => {
     expect(publicUsdFilterQuery('zh', page)).toMatchObject(bounds);
     expect(parseFilterQuery({ priceMin: min, priceMax: max, priceCurrency: 'USD' }, 'zh'))
       .toMatchObject({ priceMin: min, priceMax: max });
+  });
+
+  it.each(['zh', 'en', 'ru'] as const)('uses one list resource for implicit and explicit newest in %s', (locale) => {
+    const query = parseCatalogQuery({ q: 'BMW', page: '2' }, locale)!;
+    const wireQuery = publicQueryString(publicUsdCatalogQuery(query));
+    expect(publicQueryString(publicUsdCatalogQuery({ ...query, sort: 'newest' }))).toBe(wireQuery);
+    expect(publicQueryString(publicUsdCatalogQuery({ ...query, sort: 'price_asc' }))).toContain('sort=price_asc');
   });
 });
 
