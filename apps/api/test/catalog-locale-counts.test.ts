@@ -351,6 +351,29 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
           assert.equal(await countExternal(tx,selected,null,false,'chinese-projection'),32);
           assert.equal(await countExternal(tx,selected,null,false,'legacy'),32);
         }
+        for(const projection of ['overview','overview-models'] as const) {
+          for(const scope of [{},{make}]) {
+            const input=PublicFilterQuerySchema.parse({locale:'zh',view:'localized',q:phrase,projection,...scope});
+            const read=async(permitted:boolean)=>{
+              const queries:string[]=[];
+              const reader={query:(sql:string,values?:unknown[])=>{
+                if(!permitted&&sql.includes("has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh_state')"))
+                  return Promise.resolve({rows:[{present:false}]});
+                queries.push(sql);
+                return tx.query(sql,values);
+              }} as PoolClient;
+              const rows=(await externalFacets(reader,input)).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+              return {rows,queries};
+            };
+            const original=await read(false),compact=await read(true);
+            assert.equal(original.rows.find(row=>row.kind==='total')?.count,32);
+            assert.deepEqual(compact.rows,original.rows);
+            assert.ok(compact.queries.some(sql=>sql.includes('FROM public.external_catalog_keyword_match_zh f')));
+            assert.ok(original.queries.some(sql=>sql.includes('JOIN external_catalog_search s')));
+          }
+        }
+        assert.equal(await externalKeywordMatchMode(tx,{...query,q:'不存在的稀有文本'},'overview'),'legacy');
+        assert.equal(await externalKeywordMatchMode(tx,{...query,mileageMin:1},'overview'),'legacy');
         const next={...query,page:2};
         const exact=await listExternalPage(tx,next,2,2,Date.now(),undefined,null,false,undefined,false,'legacy');
         const compact=await listExternalPage(tx,next,2,2,Date.now(),undefined,null,true,undefined,false,'chinese-projection');
@@ -554,6 +577,54 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
         assert.deepEqual(await service.filters(full), fullBefore[index]);
         assert.ok(statements.some(sql => sql.includes('FROM external_catalog_keyword_match f')));
       }
+    });
+    await t.test('amount and mileage facets use verified text and current scalar rows', async () => {
+      const rollback = new Error('restore facet fixture');
+      await assert.rejects(db.transaction(async tx => {
+        const quote = {source:'synthetic' as const,version:randomUUID(),asOf:new Date().toISOString(),
+          expiresAt:new Date(Date.now()+86400000).toISOString(),rates:{CNY:'7',USD:'1'}};
+        await tx.query(`UPDATE external_catalog_filter SET price_cny=CASE WHEN listing_id=$1 THEN 70.01 ELSE NULL END,
+          mileage_km=CASE WHEN listing_id=$1 THEN 1500 ELSE 3500 END WHERE listing_id=ANY($2::uuid[])`,[ids[0],ids]);
+        for (const locale of ['en','ru'] as const) {
+          const compare = async (criteria:Record<string,unknown>,projection:'overview'|'overview-models'|'variants'|undefined,
+            fx:typeof quote|null=quote) => {
+            const input=PublicFilterQuerySchema.parse({locale,view:'localized',q:query.q,projection,...criteria});
+            const fetch = async (ready:boolean) => {
+              const statements:string[]=[];
+              const reader={query:async(sql:string,values?:unknown[])=>{
+                if (!ready && sql==='SELECT ready FROM external_catalog_keyword_match_state WHERE id=1') return {rows:[{ready:false}]};
+                statements.push(sql);
+                return tx.query(sql,values);
+              }} as PoolClient;
+              const rows=(await externalFacets(reader,input,fx)).sort((a,b)=>
+                JSON.stringify([a.kind,a.make_id,a.model_id,a.id]).localeCompare(JSON.stringify([b.kind,b.make_id,b.model_id,b.id])));
+              return {rows,statements};
+            };
+            const previous=await fetch(false),actual=await fetch(true);
+            assert.deepEqual(actual.rows,previous.rows);
+            assert.ok(previous.statements.some(sql=>sql.includes('JOIN external_catalog_search s')));
+            assert.ok(actual.statements.some(sql=>sql.includes('FROM external_catalog_keyword_match s JOIN external_catalog_filter f')));
+            return actual.rows;
+          };
+          const cny={priceCurrency:'CNY',priceMin:'70.01',priceMax:'70.01'};
+          const usd={priceView:'usd',priceCurrency:'USD',priceMin:'10.00',priceMax:'10.00'};
+          const total=(rows:Awaited<ReturnType<typeof compare>>)=>rows.find(row=>row.kind==='total')?.count;
+          assert.equal(total(await compare(cny,'overview')),1);
+          assert.equal(total(await compare(usd,'overview-models')),1);
+          assert.equal(total(await compare(usd,'overview',null)),0);
+          const mileage=await compare({mileageMin:1500,mileageMax:3500},undefined);
+          assert.equal(total(mileage),2);
+          assert.equal(mileage.find(row=>row.kind==='currency')?.count,1);
+          await compare({...cny,make:'toyota',model:'corolla'},'variants');
+          await tx.query('UPDATE external_catalog_filter SET price_cny=84 WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),0);
+          await tx.query('UPDATE external_catalog_filter SET price_cny=70.01,active=false WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),0);
+          await tx.query('UPDATE external_catalog_filter SET active=true WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),1);
+        }
+        throw rollback;
+      }),error=>error===rollback);
     });
     await t.test('full text facets count missing and non-convertible source prices exactly', async () => {
       const undo = new Error('restore fixture prices');

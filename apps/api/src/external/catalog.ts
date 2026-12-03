@@ -168,7 +168,7 @@ function needsExternalFilterRecord(query:CatalogMatchQuery) {
     ||Boolean(query.exportStatus&&query.exportStatus!=='all');
 }
 
-export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery,operation?:'count'):Promise<KeywordMatchMode> {
+export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery,operation?:'count'|'facets'|'overview'):Promise<KeywordMatchMode> {
   if(query.locale==='zh') {
     if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
     if(operation==='count'&&isChineseHanPair(query)&&query.make&&query.model&&
@@ -180,7 +180,8 @@ export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQu
     // Chinese projection for additional count shapes when the planner's own
     // document statistics show a broad literal. Statistics select a path,
     // never a result; both paths compute every match in this transaction.
-    if(!pair&&(operation!=='count'||(filters.structured&&!filters.makeOnly)))return 'legacy';
+    const broadOverview=operation==='overview'&&!needsExternalFilterRecord(query);
+    if(!pair&&((operation!=='count'&&!broadOverview)||(filters.structured&&!filters.makeOnly)))return 'legacy';
     // Preserve the authoritative read path while this independently verified
     // projection is absent, being rebuilt, or disabled.
     const state=await tx.query<{present:boolean}>(`SELECT
@@ -208,7 +209,7 @@ export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQu
   const scoped=isScopedShortKeywordSearch(query);
   if(!scoped) {
     if(!hasThreeSearchCharacters(query.q))return 'legacy';
-    const canJoinFacts=operation==='count'&&(!query.exportStatus||query.exportStatus==='all');
+    const canJoinFacts=operation!==undefined&&(!query.exportStatus||query.exportStatus==='all');
     if(needsExternalFilterRecord(query)&&!canJoinFacts)return 'legacy';
   }
   const privileges=await tx.query<{readable:boolean;child:boolean}>(`SELECT
@@ -945,7 +946,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   // Full English/Russian facets can match verified compact text and use the
   // same live filter join as the list to count eligible prices.
   const probeKeyword=!pairs&&(projection!==undefined||Boolean(query.q&&query.locale!=='zh'));
-  const mode=!indexedHan&&(shortScoped||probeKeyword) ? await externalKeywordMatchMode(tx,query) : 'legacy';
+  const mode=!indexedHan&&(shortScoped||probeKeyword) ? await externalKeywordMatchMode(tx,query,overview?'overview':'facets') : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
   if(projection==='variants' && !pairs && match.makeModelOnly) {
