@@ -22,6 +22,21 @@ DECLARE
     entries integer;
     matches integer;
     later_entry boolean;
+    block_migration constant bigint := 1794182400069;
+    block_hash constant text := '42b3b2617dc13c044f818bf6fa3d019f27281781dd184d65a966452aa05242c3';
+    block_mark constant oid := to_regtype('public.catalog_read_block_mark');
+    block_tables constant text[] := ARRAY[
+        'public.external_catalog_read_block_state', 'public.external_catalog_read_block_versions'
+    ];
+    block_functions constant text[] := ARRAY[
+        'public.dirty_catalog_read_blocks()', 'public.reset_catalog_read_blocks()',
+        'public.catalog_block_manifest(text)', 'public.catalog_block_version(text,integer)',
+        'public.read_catalog_block_page(text,integer,uuid,integer)', 'public.read_catalog_block_delta(text,uuid,jsonb)',
+        'public.set_catalog_block_tracking(uuid,boolean)', 'public.catalog_read_block_bucket(uuid)',
+        'public.bounded_catalog_block_ids(uuid)', 'public.collect_catalog_block_id(uuid[],uuid)',
+        'public.merge_catalog_block_ids(uuid[],uuid[])', 'public.catalog_block_current_members(text,uuid[])'
+    ];
+    restored_active_epoch uuid;
 BEGIN
     IF current_database() <> current_setting('hd.restore_database') THEN
         RAISE EXCEPTION 'Supplier catalog ACL recovery database mismatch';
@@ -57,10 +72,16 @@ BEGIN
         IF to_regclass('drizzle.__drizzle_migrations') IS NOT NULL THEN
             SELECT count(*) FILTER (WHERE created_at=migration.created_at),
                    count(*) FILTER (WHERE created_at=migration.created_at AND hash=migration.hash),
-                   coalesce(bool_or(created_at>migration.created_at), false)
+                   coalesce(bool_or(created_at>migration.created_at AND NOT (
+                       migration.created_at=1794182400068 AND created_at=block_migration
+                       AND hash IS NOT DISTINCT FROM block_hash
+                   )), false)
               INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
         END IF;
         IF entries=0 AND NOT later_entry
+           AND (migration.created_at<>1794182400068 OR (
+                to_regtype('public.external_literal_group_delta') IS NULL
+                AND to_regtype('public.external_literal_group_edit') IS NULL))
            AND NOT EXISTS (SELECT FROM unnest(migration.relations) AS r(name) WHERE to_regclass(r.name) IS NOT NULL)
            AND NOT EXISTS (SELECT FROM unnest(migration.functions) AS f(name) WHERE to_regprocedure(f.name) IS NOT NULL) THEN
             CONTINUE;
@@ -154,6 +175,84 @@ BEGIN
                 public.external_literal_group_source FROM PUBLIC;
         END IF;
     END LOOP;
+
+    entries := 0;
+    matches := 0;
+    later_entry := false;
+    IF to_regclass('drizzle.__drizzle_migrations') IS NOT NULL THEN
+        SELECT count(*) FILTER (WHERE created_at=block_migration),
+               count(*) FILTER (WHERE created_at=block_migration AND hash=block_hash),
+               coalesce(bool_or(created_at>block_migration), false)
+          INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
+    END IF;
+    IF entries=0 AND NOT later_entry AND block_mark IS NULL
+       AND NOT EXISTS (SELECT FROM unnest(block_tables) r(name) WHERE to_regclass(r.name) IS NOT NULL)
+       AND NOT EXISTS (SELECT FROM unnest(block_functions) f(name) WHERE to_regprocedure(f.name) IS NOT NULL) THEN
+        RETURN;
+    END IF;
+    IF entries<>1 OR matches<>1 OR EXISTS (
+        SELECT FROM unnest(block_tables) r(name)
+        LEFT JOIN pg_class c ON c.oid=to_regclass(r.name)
+        WHERE c.relowner IS DISTINCT FROM owner_oid OR c.relkind IS DISTINCT FROM 'r'
+    ) OR NOT EXISTS (
+        SELECT FROM pg_type t WHERE t.oid=block_mark AND t.typowner=owner_oid AND t.typtype='c'
+    ) THEN
+        RAISE EXCEPTION '0069 recovery ledger, tables, or owner mismatch';
+    END IF;
+    IF EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+               AND (backend_type='client backend' OR backend_type IS NULL)) THEN
+        RAISE EXCEPTION '0069 recovery requires an isolated database without application sessions';
+    END IF;
+    SELECT oid INTO restricted FROM pg_roles WHERE rolname::text=restriction AND NOT rolsuper;
+    IF restricted IS NULL OR restricted=owner_oid OR pg_has_role(restricted,owner_oid,'MEMBER') THEN
+        RAISE EXCEPTION '0069 recovery requires a distinct existing restricted role';
+    END IF;
+    FOR function_spec IN SELECT name, ordinal FROM unnest(block_functions) WITH ORDINALITY f(name, ordinal)
+    LOOP
+        signature := to_regprocedure(function_spec.name);
+        IF NOT EXISTS (
+            SELECT FROM pg_proc WHERE oid=signature AND proowner=owner_oid
+                AND prokind=CASE WHEN function_spec.ordinal=9 THEN 'a' ELSE 'f' END::"char"
+                AND prosecdef=(function_spec.ordinal<=6)
+                AND CASE WHEN function_spec.ordinal IN (8,9) THEN proconfig IS NULL
+                         ELSE 'search_path=pg_catalog'=ANY(proconfig) END
+        ) THEN
+            RAISE EXCEPTION '0069 recovery routine, owner, or security mode mismatch';
+        END IF;
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', signature);
+        IF has_function_privilege(restricted,signature,'EXECUTE') THEN
+            RAISE EXCEPTION '0069 recovery retained prohibited EXECUTE';
+        END IF;
+    END LOOP;
+    IF EXISTS (
+        SELECT FROM unnest(ARRAY['public.external_catalog_filter','public.external_catalog_search']) source(name)
+        CROSS JOIN (VALUES
+            ('catalog_read_block_insert', 4, 1, NULL::text, 'new_rows'::text),
+            ('catalog_read_block_update',16, 1, 'old_rows', 'new_rows'),
+            ('catalog_read_block_delete', 8, 1, 'old_rows', NULL),
+            ('catalog_read_block_reset', 32, 2, NULL, NULL)
+        ) required(name, events, ordinal, old_rows, new_rows)
+        WHERE NOT EXISTS (
+            SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass(source.name) AND NOT t.tgisinternal
+                AND t.tgname::text=required.name AND t.tgtype=required.events AND t.tgenabled='O'
+                AND t.tgparentid=0 AND t.tgnargs=0 AND t.tgqual IS NULL
+                AND t.tgfoid=to_regprocedure(block_functions[required.ordinal])
+                AND t.tgoldtable::text IS NOT DISTINCT FROM required.old_rows
+                AND t.tgnewtable::text IS NOT DISTINCT FROM required.new_rows
+        )
+    ) OR NOT EXISTS (
+        SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass(block_tables[2]) AND NOT t.tgisinternal
+            AND t.tgname='catalog_read_block_ledger_reset' AND t.tgtype=32 AND t.tgenabled='A'
+            AND t.tgparentid=0 AND t.tgnargs=0 AND t.tgqual IS NULL AND t.tgfoid=to_regprocedure(block_functions[2])
+    ) THEN
+        RAISE EXCEPTION '0069 recovery catalog change triggers mismatch';
+    END IF;
+    REVOKE ALL ON public.external_catalog_read_block_state,public.external_catalog_read_block_versions FROM PUBLIC;
+    SELECT epoch INTO restored_active_epoch FROM public.external_catalog_read_block_state WHERE singleton AND enabled;
+    IF restored_active_epoch IS NOT NULL THEN
+        -- A restored source must never accept files from its pre-restore epoch.
+        PERFORM public.set_catalog_block_tracking(restored_active_epoch, false);
+    END IF;
 END
 $supplier_restore$;
 

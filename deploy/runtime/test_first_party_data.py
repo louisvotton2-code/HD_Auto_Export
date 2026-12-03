@@ -123,6 +123,8 @@ class FirstPartyCatalogProjections(unittest.TestCase):
         (1794182400066, ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members'),
          'dictionary'),
         (1794182400068, ('external_literal_group_state', 'external_literal_groups'), 'literal group'),
+        (1794182400069, ('external_catalog_read_block_state', 'external_catalog_read_block_versions'),
+         'catalog read block'),
     )
 
     def test_first_party_omits_only_data_and_full_retains_all_projection_tables(self):
@@ -142,11 +144,14 @@ class FirstPartyCatalogProjections(unittest.TestCase):
                     self.assertNotIn(table, supplement)
 
     def test_restore_accepts_legacy_snapshots_and_empty_projections(self):
-        for applied in range(len(self.PROJECTIONS) + 1):
+        ledgers = [tuple(migration for migration, _, _ in self.PROJECTIONS[:length])
+                   for length in range(len(self.PROJECTIONS) + 1)]
+        ledgers.append((1794182400065, 1794182400066, 1794182400069))
+        for applied in ledgers:
             with self.subTest(applied=applied):
                 expected = []
-                for index, (migration, tables, _) in enumerate(self.PROJECTIONS):
-                    present = index < applied
+                for migration, tables, _ in self.PROJECTIONS:
+                    present = migration in applied
                     expected.append((f'created_at={migration}', json.dumps({
                         'migrated': present, 'tables': len(tables) if present else 0,
                     }).encode()))
