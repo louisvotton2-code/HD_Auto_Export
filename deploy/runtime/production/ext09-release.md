@@ -22,7 +22,7 @@
 
 在已验证的持久数据盘准备专用 `CATALOG_BLOCK_DATA_ROOT`。以实际数据库名和完整签版 SHA 组成子路径 `$CATALOG_BLOCK_DATA_ROOT/$HD_DATABASE_NAME/$RELEASE_ID`。候选与回退版分别保留自己的目录。核对规范路径、真实挂载及其子路径，拒绝符号链接、系统盘、现役媒体、备份目录和宽泛写权限。应用运行 UID/GID 与发布资料一致，目录仅该身份可写，校验器和 API 使用容器内相同身份读 0600 文件。所有挂载均禁止 Compose 自动创建宿主路径。
 
-候选槽由原 `release-slots.py` 同时传 `--catalog-block-data-root`、`--catalog-block-max-mib`、`--catalog-block-host-spare-mib` 生成。根目录与维护 overlay 的 `CATALOG_BLOCK_DATA_ROOT` 一致。内存上限按每个 API 实测填写，宿主余额扣除双槽基础 RSS 峰值、其他负载及保留量后，至少覆盖「分块槽数 ×（单槽块上限 + 64 MiB）」。分块槽数默认 2。现场证实同时在线的旧槽均未载入分块、且该余量由新槽独占时，才显式加 `--catalog-block-host-slots 1`。可用 `--catalog-block-locales zh,en,ru` 限制加载语种，省略仍加载三语。只修改新槽 API 的配置和只读挂载，现役、仍可回退的旧槽、官网和缓存侧车沿用原配置。未选用分块参数时继续使用原读取路径。
+候选槽由原 `release-slots.py` 同时传 `--catalog-block-data-root`、`--catalog-block-max-mib`、`--catalog-block-host-spare-mib` 生成。根目录与维护 overlay 的 `CATALOG_BLOCK_DATA_ROOT` 一致。内存上限按每个 API 实测填写，宿主余额扣除双槽基础 RSS 峰值、其他负载及保留量后，至少覆盖「分块槽数 ×（单槽块上限 + 64 MiB）」。分块槽数默认 2。启用单槽预算前，逐一核对其他正在运行或可能自动恢复的槽。只有在每个槽的配置都明确关闭分块读取，或其服务已停止且不会自动启动，并确认内存余量由新槽独占时，才显式加 `--catalog-block-host-slots 1`。可用 `--catalog-block-locales zh,en,ru` 限制加载语种，省略仍加载三语。只修改新槽 API 的配置和只读挂载，现役、仍可回退的旧槽、官网和缓存侧车沿用原配置。未选用分块参数时继续使用原读取路径。
 
 维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
 
