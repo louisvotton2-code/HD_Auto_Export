@@ -353,7 +353,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
         }
         for(const projection of ['overview','overview-models'] as const) {
           for(const scope of [{},{make}]) {
-            const input=PublicFilterQuerySchema.parse({locale:'zh',q:phrase,projection,...scope});
+            const input=PublicFilterQuerySchema.parse({locale:'zh',view:'localized',q:phrase,projection,...scope});
             const read=async(permitted:boolean)=>{
               const queries:string[]=[];
               const reader={query:(sql:string,values?:unknown[])=>{
