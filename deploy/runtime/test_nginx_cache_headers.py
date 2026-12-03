@@ -288,7 +288,8 @@ class DomainCacheHeaders(unittest.TestCase):
             s.sendall(message+(body or b''))
             res=http.client.HTTPResponse(s,method=method);res.begin()
             headers={k.lower():v for k,v in res.getheaders()}
-            for name in ('Cache-Control','ETag','Strict-Transport-Security','X-Content-Type-Options','Vary'):
+            for name in ('Cache-Control','ETag','Strict-Transport-Security','X-Content-Type-Options','Vary',
+                         'Content-Security-Policy','X-Frame-Options'):
                 if values:=res.headers.get_all(name):
                     headers[name.lower()]=', '.join(values)
             return res.status,headers,res.read()
@@ -629,6 +630,28 @@ class DomainCacheHeaders(unittest.TestCase):
         for path,status,cache in [('/admin/assets/index-Abc12345.js',200,'public, max-age=31536000, immutable'),('/admin/assets/missing-Abc12345.js',404,'no-store'),('/admin/assets/plain.js',200,'no-store'),('/admin/vehicles',200,'no-store')]:
             actual,headers,_=self.request('admin.hongdingauto.com',path);self.assertEqual(actual,status);self.assertEqual(headers['cache-control'],cache)
             self.assertEqual(headers['x-content-type-options'],'nosniff')
+
+    def test_admin_shell_disallows_framing_without_changing_sibling_routes(self):
+        admin = 'admin.hongdingauto.com'
+        for profile in ({}, {'slot': True}, {'apex': True}):
+            for path in ('/admin/', '/admin/index.html', '/admin/vehicles'):
+                with self.subTest(profile=profile, path=path):
+                    status, headers, _ = self.request(admin, path, **profile)
+                    self.assertEqual(status, 200)
+                    for name, value in {
+                        'x-frame-options': 'DENY',
+                        'content-security-policy': "frame-ancestors 'none'",
+                        'cache-control': 'no-store',
+                        'x-content-type-options': 'nosniff',
+                        'x-robots-tag': 'noindex, nofollow',
+                        'strict-transport-security': 'max-age=300',
+                    }.items():
+                        self.assertEqual(headers[name], value)
+            status, headers, _ = self.request(admin, '/admin/assets/index-Abc12345.js', **profile)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['cache-control'], 'public, max-age=31536000, immutable')
+            self.assertNotIn('x-frame-options', headers)
+            self.assertNotIn('content-security-policy', headers)
 
     def test_production_slot_serves_fingerprinted_site_assets_from_retained_tree(self):
         for path,(content_type,expected_body) in FINGERPRINTED_SITE_ASSETS.items():
