@@ -4,6 +4,7 @@ import hashlib
 import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import re
 import sys
 import tarfile
 import tempfile
@@ -214,6 +215,23 @@ class StaffCatalogRestoreAcl(unittest.TestCase):
         self.assertIn("has_function_privilege(restricted,id,'EXECUTE')", sql)
         self.assertIn('AND NOT later_entry THEN', sql)
         self.assertIn("current_database() <> current_setting('hd.restore_database')", sql)
+
+    def test_recovery_sql_binds_exact_catalog_predecessor_migration(self):
+        migration = (restore.HERE.parents[2]/'apps/api/migrations/0070_catalog_block_predecessors.sql').read_bytes()
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        self.assertIn(hashlib.sha256(migration).hexdigest(), sql)
+        functions = re.findall(rb'^CREATE (?:OR REPLACE )?FUNCTION public\.(\w+)\(.*?AS \$\$(.*?)\$\$;',
+                               migration, re.MULTILINE | re.DOTALL)
+        self.assertEqual([name for name, _ in functions], [b'reset_catalog_read_blocks',
+                         b'retain_catalog_block_predecessors', b'read_catalog_block_delta'])
+        for name, source in functions:
+            with self.subTest(name=name.decode()):
+                self.assertIn(hashlib.sha256(source).hexdigest(), sql)
+        self.assertIn('created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash', sql)
+        self.assertIn("ARRAY['prior_from','prior_ids','older_from','older_ids']", sql)
+        self.assertIn('catalog_read_block_seal_predecessors', sql)
+        self.assertIn('REVOKE EXECUTE ON FUNCTION public.retain_catalog_block_predecessors() FROM PUBLIC', sql)
+        self.assertIn("has_function_privilege(restricted,predecessor_function,'EXECUTE')", sql)
 
 
 class FirstPartyPixelSettings(unittest.TestCase):

@@ -24,6 +24,11 @@ DECLARE
     later_entry boolean;
     block_migration constant bigint := 1794182400069;
     block_hash constant text := '42b3b2617dc13c044f818bf6fa3d019f27281781dd184d65a966452aa05242c3';
+    predecessor_migration constant bigint := 1794182400070;
+    predecessor_hash constant text := 'd08f5cea150430f23ee0804325314931eeb312c5257048f5b9d57f16ba23ff25';
+    predecessor_function constant oid := to_regprocedure('public.retain_catalog_block_predecessors()');
+    predecessor_trigger constant text := 'catalog_read_block_seal_predecessors';
+    predecessor_columns constant text[] := ARRAY['prior_from','prior_ids','older_from','older_ids'];
     block_mark constant oid := to_regtype('public.catalog_read_block_mark');
     block_tables constant text[] := ARRAY[
         'public.external_catalog_read_block_state', 'public.external_catalog_read_block_versions'
@@ -73,8 +78,10 @@ BEGIN
             SELECT count(*) FILTER (WHERE created_at=migration.created_at),
                    count(*) FILTER (WHERE created_at=migration.created_at AND hash=migration.hash),
                    coalesce(bool_or(created_at>migration.created_at AND NOT (
-                       migration.created_at=1794182400068 AND created_at=block_migration
-                       AND hash IS NOT DISTINCT FROM block_hash
+                       migration.created_at=1794182400068 AND (
+                           (created_at=block_migration AND hash IS NOT DISTINCT FROM block_hash) OR
+                           (created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash)
+                       )
                    )), false)
               INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
         END IF;
@@ -185,7 +192,7 @@ BEGIN
                coalesce(bool_or(created_at>block_migration), false)
           INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
     END IF;
-    IF entries=0 AND NOT later_entry AND block_mark IS NULL
+    IF entries=0 AND NOT later_entry AND block_mark IS NULL AND predecessor_function IS NULL
        AND NOT EXISTS (SELECT FROM unnest(block_tables) r(name) WHERE to_regclass(r.name) IS NOT NULL)
        AND NOT EXISTS (SELECT FROM unnest(block_functions) f(name) WHERE to_regprocedure(f.name) IS NOT NULL) THEN
         RETURN;
@@ -247,6 +254,58 @@ BEGIN
     ) THEN
         RAISE EXCEPTION '0069 recovery catalog change triggers mismatch';
     END IF;
+
+    SELECT count(*) FILTER (WHERE created_at=predecessor_migration),
+           count(*) FILTER (WHERE created_at=predecessor_migration AND hash=predecessor_hash),
+           coalesce(bool_or(created_at>predecessor_migration), false)
+      INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
+    IF entries<>0 OR later_entry OR predecessor_function IS NOT NULL OR EXISTS (
+        SELECT FROM pg_attribute a WHERE a.attrelid=to_regclass(block_tables[2])
+            AND a.attnum>0 AND NOT a.attisdropped AND a.attname::text=ANY(predecessor_columns)
+    ) OR EXISTS (
+        SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass(block_tables[2]) AND t.tgname::text=predecessor_trigger
+    ) THEN
+        IF entries<>1 OR matches<>1 OR EXISTS (
+            SELECT FROM unnest(predecessor_columns, ARRAY['uuid','uuid[]','uuid','uuid[]']) AS c(name, kind)
+            LEFT JOIN pg_attribute a ON a.attrelid=to_regclass(block_tables[2]) AND a.attname::text=c.name
+                AND a.attnum>0 AND NOT a.attisdropped
+            WHERE a.atttypid IS DISTINCT FROM to_regtype(c.kind) OR a.attnotnull OR a.atthasdef
+        ) OR NOT EXISTS (
+            SELECT FROM pg_proc p WHERE p.oid=predecessor_function AND p.proowner=owner_oid
+                AND p.prokind='f' AND NOT p.prosecdef AND p.prorettype='trigger'::regtype
+                AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+                AND p.proconfig=ARRAY['search_path=pg_catalog']
+        ) OR EXISTS (
+            SELECT FROM (VALUES
+                (predecessor_function, 'e1b655a840607056e9509ef30efbc450fab760d6bff263a035d4661077f2c6e9'),
+                (to_regprocedure(block_functions[2])::oid, '6e357b4f2e09c141bd606f5157af51b5d81b7954792782f179e1ce7a69c1fb8c'),
+                (to_regprocedure(block_functions[6])::oid, '4b88fad7b45b99d44a046020003828319ed4ca487edbe6335cab531d3ba32111')
+            ) AS f(id, source_sha256)
+            LEFT JOIN pg_proc p ON p.oid=f.id
+            WHERE encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') IS DISTINCT FROM f.source_sha256
+        ) OR NOT EXISTS (
+            SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass(block_tables[2])
+                AND t.tgname::text=predecessor_trigger AND t.tgfoid=predecessor_function AND NOT t.tgisinternal
+                AND t.tgtype=19 AND t.tgenabled='O' AND t.tgparentid=0 AND t.tgnargs=0 AND t.tgqual IS NOT NULL
+                AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+                AND ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid
+                    AND a.attnum=ANY(t.tgattr::smallint[]) ORDER BY a.attname COLLATE "C")
+                    = ARRAY['changed_ids','version','writer_epoch']
+                -- Pretty deparsing keeps parentheses that change boolean precedence.
+                AND regexp_replace(substring(lower(pg_get_triggerdef(t.oid,true))
+                    FROM ' when [(](.+)[)] execute function '), '[[:space:]]+', ' ', 'g') IN (
+                    'old.version is distinct from new.version or old.writer_epoch is distinct from new.writer_epoch or new.changed_ids is null and old.prior_ids is not null',
+                    'old.version is distinct from new.version or old.writer_epoch is distinct from new.writer_epoch or (new.changed_ids is null and old.prior_ids is not null)'
+                )
+        ) THEN
+            RAISE EXCEPTION '0070 recovery ledger, columns, function, or trigger mismatch';
+        END IF;
+        REVOKE EXECUTE ON FUNCTION public.retain_catalog_block_predecessors() FROM PUBLIC;
+        IF has_function_privilege(restricted,predecessor_function,'EXECUTE') THEN
+            RAISE EXCEPTION '0070 recovery retained prohibited EXECUTE';
+        END IF;
+    END IF;
+
     REVOKE ALL ON public.external_catalog_read_block_state,public.external_catalog_read_block_versions FROM PUBLIC;
     SELECT epoch INTO restored_active_epoch FROM public.external_catalog_read_block_state WHERE singleton AND enabled;
     IF restored_active_epoch IS NOT NULL THEN
