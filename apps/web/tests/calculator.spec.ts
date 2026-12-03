@@ -854,7 +854,7 @@ test('HD Auto Export uses its logo and real contact links; account numbers are c
   );
   await expect(footer.getByRole('link', { name: /^TikTok/ })).toHaveAttribute(
     'href',
-    'https://www.tiktok.com/@votton.louis?is_from_webapp=1&sender_device=pc',
+    'https://www.tiktok.com/@hd_auto_export?is_from_webapp=1&sender_device=pc',
   );
   await expect(footer.getByRole('list', { name: '付款方式参考' })).toContainText('Mastercard');
   await expect(footer.getByText('请先向销售确认订单可用的付款方式。')).toBeVisible();
