@@ -10,6 +10,7 @@ import { migrateDatabase } from '../src/db/migrate.js';
 import { InventoryService } from '../src/vehicles/service.js';
 import { emptyLocalization, projectDisplay, syncLocalization } from '../src/vehicles/localization.js';
 import { buildProjection, emptyOverrides } from '../src/external/normalize.js';
+import { externalFacets } from '../src/external/catalog.js';
 import { PublicCatalogCache, readPublicCatalogRevision, type CatalogRevisionProof } from '../src/external/public-cache.js';
 
 // Isolated read-model fixtures, not a shortcut through the publication API. Never use a business database.
@@ -447,4 +448,145 @@ test('powertrain and year overview count unpriced listings and preserve visibili
   const safe=await compareToFull();
   assert.equal(safe.total,1);
   assert.deepEqual(safe.makes,[{id:make.id,name:'外部挂牌',count:1}]);
+});
+
+test('brand and model overview winners follow the selected model, locale and current inventory',async()=>{
+  const make='scoped-overview-fixture',model='first-model';
+  const tx=await db.pool.connect();
+  try {
+    await tx.query('BEGIN');
+    const compare=async(locale:'zh'|'en'|'ru',choice?:string)=>{
+      const params={locale,make,model:choice};
+      const full=await externalFacets(tx,filters(params));
+      for(const projection of ['overview','overview-models'] as const) {
+        const phases:string[]=[];
+        const rows=await externalFacets(tx,filters({...params,projection}),null,undefined,p=>phases.push(p));
+        assert.ok(phases.includes('supplier_global_rollup'));
+        const pick=(input:typeof rows)=>input.map(r=>JSON.stringify([r.kind,r.id,r.make_id,r.model_id,r.count,r.name])).sort();
+        const comparable=full.filter(r=>!['trim','generation','currency'].includes(r.kind)&&(projection==='overview-models'||r.kind!=='model'));
+        assert.deepEqual(pick(rows.filter(r=>r.kind!=='hasTrims'&&r.kind!=='hasGenerations')),pick(comparable));
+        assert.equal(rows.find(r=>r.kind==='hasTrims')?.count,Number(full.some(r=>r.kind==='trim')));
+        assert.equal(rows.find(r=>r.kind==='hasGenerations')?.count,Number(full.some(r=>r.kind==='generation')));
+      }
+      return full.find(r=>r.kind==='make')?.name;
+    };
+    const sample=[randomUUID(),randomUUID(),randomUUID()] as const;
+    for(const [i,id] of sample.entries()) {
+      const name=['Earlier within selection','Current within selection','Newer other model'][i]!;
+      const candidate=makeExternalCandidateFixture(100+i);
+      candidate.facts.make={id:make,name};
+      candidate.facts.model={id:i===2?'second-model':model,name:'Model'};
+      const published=`2026-12-01T00:00:0${i}Z`;
+      const p=buildProjection(candidate,emptyOverrides(),'Synthetic Market');
+      const localized:Partial<typeof p.localized>=structuredClone(p.localized);
+      if(i===1)delete localized.ru;
+      localized.en!.display.make!.text=name;
+      await tx.query(`INSERT INTO external_listings(id,provider,platform_id,external_id,source_revision,source_hash,source_data,upstream_state,fetched_at,published_at)
+        VALUES($1,'synthetic-feed','synthetic-market',$2,1,$3,$4,'active',$5,$5)`,[id,`scope-${i}`,'c'.repeat(64),JSON.stringify(candidate),published]);
+      await tx.query(`INSERT INTO external_catalog(listing_id,published_at,platform_name,listing_url,facts,price_cny,issues,localized,details)
+        VALUES($1,$2,'Synthetic Market',$3,$4,$5,$6,$7,$8)`,[id,published,candidate.listingUrl,
+        JSON.stringify(p.facts),p.priceCny,JSON.stringify(p.issues),JSON.stringify(localized),JSON.stringify(p.details)]);
+    }
+    for(const locale of ['en','zh','ru'] as const) {
+      await compare(locale);
+      await compare(locale,'missing');
+      const selected=await compare(locale,model);
+      if(locale==='en')assert.equal(selected,'Current within selection');
+    }
+    await tx.query(`INSERT INTO external_vehicle_extras(listing_id,locale,data,export_status)
+      VALUES($1,'en','{"names":{"make":{"text":"Supplemental name"}}}','unknown')`,[sample[1]]);
+    assert.equal(await compare('en',model),'Supplemental name');
+    await tx.query(`INSERT INTO external_listing_overrides(listing_id,data)
+      VALUES($1,'{"facts":{"make":{"id":"scoped-overview-fixture","name":"Current within selection"}}}')`,[sample[1]]);
+    assert.equal(await compare('en',model),'Current within selection');
+    const groupVersions=async()=> (await tx.query(`SELECT ctid::text FROM external_catalog_global_facets
+      WHERE dimensions[1]=$1 ORDER BY locale_mask,dimensions,has_trim,has_generation`,[make])).rows;
+    const versions=await groupVersions();
+    assert.ok(versions.length);
+    await tx.query('UPDATE external_catalog SET price_cny=1234 WHERE listing_id=$1',[sample[1]]);
+    assert.deepEqual(await groupVersions(),versions);
+    await tx.query("DELETE FROM external_vehicle_extras WHERE listing_id=$1 AND locale='en'",[sample[1]]);
+    await tx.query("UPDATE external_catalog_search SET make_label=NULL WHERE listing_id=$1 AND locale='en'",[sample[1]]);
+    assert.equal(await compare('en',model),'Earlier within selection');
+    await tx.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[sample[0]]);
+    assert.equal(await compare('en',model),'External listing');
+    await tx.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[sample[0]]);
+    assert.equal(await compare('en',model),'Earlier within selection');
+  } finally {
+    try { await tx.query('ROLLBACK'); }
+    finally { tx.release(); }
+  }
+});
+
+test('staff filter inputs follow the selected revision, late localization and stock; backfill is exact and retryable',async()=>{
+  const vehicle=staff[0]!,revision=randomUUID();
+  const previous=(await db.pool.query<{id:string}>('SELECT published_revision_id AS id FROM vehicles WHERE id=$1',[vehicle])).rows[0]!.id;
+  const title='Finite staff projection',label='Late localized model';
+  const inspect=(q:string)=>service.filters(filters({locale:'en',q}));
+  const contents=()=>db.pool.query<{data:unknown;localized:unknown;projections:unknown}>(`SELECT p.data,l.data AS localized,l.projections
+    FROM staff_catalog_publications p LEFT JOIN staff_catalog_localizations l USING(publication_id)
+    WHERE p.publication_id=$1`,[revision]);
+  const fill=async()=>{
+    let after:string|null=null;
+    const size=(await db.pool.query<{n:number}>('SELECT count(*)::int AS n FROM vehicles')).rows[0]!.n;
+    type Step={next_vehicle:string|null;examined:number};
+    for(let round=0;round<=size;round++) {
+      const step:Step=(await db.pool.query<Step>('SELECT * FROM fill_staff_catalog_inputs($1,1)',[after])).rows[0]!;
+      const {next_vehicle,examined}=step;
+      if(!examined) return;
+      assert.ok(next_vehicle&&next_vehicle!==after);after=next_vehicle;
+    }
+    assert.fail('Staff keyset failed to finish');
+  };
+  try {
+    await db.transaction(async tx=>{
+      const permissions=await tx.query<{callable:boolean}>(`SELECT has_function_privilege(
+        'pg_read_all_data',routine,'EXECUTE') AS callable FROM unnest(ARRAY[
+          'public.insert_staff_catalog_publication()'::regprocedure,
+          'public.insert_staff_catalog_localization()'::regprocedure,
+          'public.fill_staff_catalog_inputs(uuid,integer)'::regprocedure]) routine`);
+      assert.deepEqual(permissions.rows.map(row=>row.callable),[false,false,false]);
+      const snapshot=(await tx.query('SELECT data FROM vehicle_publications WHERE id=$1',[previous])).rows[0]!.data;
+      snapshot.content.title.translations.en.text=title;
+      snapshot.facts.make.privateNote='PRIVATE_STAFF_INPUT';
+      snapshot.price.money.privateCost='PRIVATE_STAFF_INPUT';
+      snapshot.configuration={private:'PRIVATE_STAFF_INPUT'};
+      const writer='hd_staff_publication_writer_'+randomBytes(8).toString('hex');
+      await tx.query(`CREATE ROLE "${writer}" NOLOGIN`);
+      await tx.query(`GRANT INSERT ON vehicle_publications TO "${writer}"`);
+      await tx.query(`SET LOCAL ROLE "${writer}"`);
+      await tx.query('INSERT INTO vehicle_publications(id,vehicle_id,data) VALUES($1,$2,$3)',[revision,vehicle,snapshot]);
+      await tx.query('RESET ROLE');
+      await tx.query(`REVOKE INSERT ON vehicle_publications FROM "${writer}"`);
+      await tx.query(`DROP ROLE "${writer}"`);
+      await tx.query('UPDATE vehicles SET published_revision_id=$1 WHERE id=$2',[revision,vehicle]);
+    });
+    assert.equal((await inspect(title)).total,1);
+    assert.equal((await inspect(label)).total,0);
+    assert.equal(JSON.stringify((await contents()).rows).includes('PRIVATE_STAFF_INPUT'),false);
+    await db.pool.query(`INSERT INTO publication_localizations(publication_id,data,bindings,projections) VALUES($1,$2,'{}','{}')`,
+      [revision,{facts:{drivetrain:'awd'},fields:[{ref:'model',translations:{en:{text:label,private:'PRIVATE_STAFF_INPUT'}}},
+        {ref:'configuration.1',translations:{en:{text:'PRIVATE_STAFF_INPUT'}}}]}]);
+    const expected=await inspect(label);
+    assert.equal(expected.total,1);assert.ok(expected.models.some(model=>model.name===label));
+    assert.equal(JSON.stringify((await contents()).rows).includes('PRIVATE_STAFF_INPUT'),false);
+    await db.pool.query('DELETE FROM staff_catalog_localizations WHERE publication_id=$1',[revision]);
+    await db.pool.query('DELETE FROM staff_catalog_publications WHERE publication_id=$1',[revision]);
+    assert.deepEqual(await inspect(label),expected);
+    await fill();
+    const first=(await contents()).rows;
+    assert.equal(first.length,1);assert.ok(first[0]!.localized);
+    assert.deepEqual(await inspect(label),expected);
+    await fill();
+    assert.deepEqual((await contents()).rows,first);
+    await assert.rejects(db.pool.query('SELECT * FROM fill_staff_catalog_inputs(NULL,129)'),{code:'22023'});
+    await db.pool.query("UPDATE vehicles SET availability='sold' WHERE id=$1",[vehicle]);
+    assert.equal((await inspect(label)).total,0);
+    await db.pool.query("UPDATE vehicles SET availability='available' WHERE id=$1",[vehicle]);
+    assert.deepEqual(await inspect(label),expected);
+    await db.pool.query('UPDATE vehicles SET published_revision_id=$1 WHERE id=$2',[previous,vehicle]);
+    assert.equal((await inspect(label)).total,0);
+  } finally {
+    await db.pool.query("UPDATE vehicles SET published_revision_id=$1,availability='available' WHERE id=$2",[previous,vehicle]);
+  }
 });

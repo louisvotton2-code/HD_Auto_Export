@@ -22,7 +22,8 @@ const adSourcesMigrationAt = 1794182400063; // 0063
 const adCreativeMigrationAt = 1794182400064; // 0064
 const variantScopesMigrationAt = 1794182400065; // 0065
 const dictionaryPostingsMigrationAt = 1794182400066; // 0066
-const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings'] as const;
+const staffCatalogMigrationAt = 1794182400067; // 0067
+const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog'] as const;
 type MigrationMode = typeof migrationModes[number];
 
 async function applyExplicitMigration(db: Database, mode: MigrationMode) {
@@ -44,10 +45,11 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const adCreative = files.find(entry => entry.folderMillis === adCreativeMigrationAt);
   const variantScopes = files.find(entry => entry.folderMillis === variantScopesMigrationAt);
   const dictionaryPostings = files.find(entry => entry.folderMillis === dictionaryPostingsMigrationAt);
+  const staffCatalog = files.find(entry => entry.folderMillis === staffCatalogMigrationAt);
   if (!hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
     !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover ||
-    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings) {
-    throw new Error('Expected the known migration sequence through 0066.');
+    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog) {
+    throw new Error('Expected the known migration sequence through 0067.');
   }
   const pending = [...before, ...later];
   const pendingWithKeywordMatch = [...pending, keywordMatch];
@@ -76,6 +78,8 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const completedWithVariantScopes = [...completedWithAdCreative, variantScopes];
   const pendingWithDictionary = [...pendingWithVariantScopes, dictionaryPostings];
   const completeWithDictionary = [...completedWithVariantScopes, dictionaryPostings];
+  const pendingWithStaff = [...pendingWithDictionary, staffCatalog];
+  const completeWithStaff = [...completeWithDictionary, staffCatalog];
   await db.transaction(async tx => {
     await tx.query('SELECT pg_advisory_xact_lock(78291331)');
     const ledger = await tx.query<{ created_at: string; hash: string }>(
@@ -86,7 +90,14 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     const expansionApplied = matches(pendingWithFormalExpansion) || matches(completedWithFormalExpansion);
     const marketIndexesApplied = matches(pendingWithMarketIndexes) || matches(completedWithMarketIndexes);
-    const dictionaryApplied = matches(pendingWithDictionary) || matches(completeWithDictionary);
+    const staffCatalogApplied = matches(pendingWithStaff) || matches(completeWithStaff);
+    const dictionaryApplied = matches(pendingWithDictionary) || matches(completeWithDictionary) || staffCatalogApplied;
+    if (mode === '--apply-staff-catalog') {
+      if (staffCatalogApplied) return;
+      if (!dictionaryApplied) throw new Error('Expected the exact 0066 ledger with 0050 pending or complete.');
+      await applyLedgerEntry(tx, staffCatalog);
+      return;
+    }
     const variantScopesApplied = matches(pendingWithVariantScopes) || matches(completedWithVariantScopes) || dictionaryApplied;
     if (mode === '--apply-dictionary-postings') {
       if (dictionaryApplied) return;
@@ -185,7 +196,7 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
 
     if (mode === '--defer-han-pair-index') {
       const at0049 = matches(before);
-      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings) && !matches(pendingWithInternalNoteMedia) && !matches(pendingWithAdSources) && !matches(pendingWithAdCreative) && !matches(pendingWithVariantScopes) && !matches(pendingWithDictionary)) {
+      if (!at0049 && !matches(pending) && !matches(pendingWithKeywordMatch) && !matches(pendingWithFormalExpansion) && !matches(pendingWithDeltaPolicy) && !matches(pendingWithMarketIndexes) && !matches(pendingWithMarketQuotes) && !matches(pendingWithVariantCover) && !matches(pendingWithZhKeywordMatch) && !matches(pendingWithKeywordTermPostings) && !matches(pendingWithInternalNoteMedia) && !matches(pendingWithAdSources) && !matches(pendingWithAdCreative) && !matches(pendingWithVariantScopes) && !matches(pendingWithDictionary) && !matches(pendingWithStaff)) {
         throw new Error('Expected the exact 0049 ledger or the single pending 0050 entry.');
       }
       const index = await tx.query<{ exists: boolean }>(
@@ -202,8 +213,8 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
       return;
     }
 
-    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings) || matches(pendingWithInternalNoteMedia) || matches(pendingWithAdSources) || matches(pendingWithAdCreative) || matches(pendingWithVariantScopes) || matches(pendingWithDictionary);
-    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings) && !matches(completedWithInternalNoteMedia) && !matches(completedWithAdSources) && !matches(completedWithAdCreative) && !matches(completedWithVariantScopes) && !matches(completeWithDictionary)) {
+    const isPending = matches(pending) || matches(pendingWithKeywordMatch) || matches(pendingWithFormalExpansion) || matches(pendingWithDeltaPolicy) || matches(pendingWithMarketIndexes) || matches(pendingWithMarketQuotes) || matches(pendingWithVariantCover) || matches(pendingWithZhKeywordMatch) || matches(pendingWithKeywordTermPostings) || matches(pendingWithInternalNoteMedia) || matches(pendingWithAdSources) || matches(pendingWithAdCreative) || matches(pendingWithVariantScopes) || matches(pendingWithDictionary) || matches(pendingWithStaff);
+    if (!isPending && !matches(release) && !matches(completedWithKeywordMatch) && !matches(completedWithFormalExpansion) && !matches(completedWithDeltaPolicy) && !matches(completedWithMarketIndexes) && !matches(completedWithMarketQuotes) && !matches(completedWithVariantCover) && !matches(completedWithZhKeywordMatch) && !matches(completedWithKeywordTermPostings) && !matches(completedWithInternalNoteMedia) && !matches(completedWithAdSources) && !matches(completedWithAdCreative) && !matches(completedWithVariantScopes) && !matches(completeWithDictionary) && !matches(completeWithStaff)) {
       throw new Error('Expected the exact pending or completed 0050 ledger.');
     }
     await tx.query("SET LOCAL hd.require_prebuilt_search_zh_han_pairs_index='on'");
