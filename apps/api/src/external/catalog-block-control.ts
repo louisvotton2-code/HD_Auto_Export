@@ -17,7 +17,7 @@ type OverviewReleaseAck = {status:'overview-released';locale:BlockLocale;key:str
 export type CatalogBlockRelease = ReleaseAck | Stopped;
 type ManagementResult=CatalogBlockRelease|OverviewReleaseAck;
 type Options = {hasHeadroom:()=>boolean;onInvalidate:(locale?:BlockLocale)=>void;onIdle?:()=>void;releaseTimeoutMs?:number};
-type Task = {action:CatalogBlockRequest['action'];locale:BlockLocale;key?:string;meta?:BlockMeta;token?:string;retirement?:Release;respond:(value:CatalogBlockReply)=>void};
+type Task = {action:CatalogBlockRequest['action'];queryDeadline?:number;locale:BlockLocale;key?:string;meta?:BlockMeta;token?:string;retirement?:Release;respond:(value:CatalogBlockReply)=>void};
 type Release = {id:number;scope:string;locale:BlockLocale;key?:string|null;confirmed?:boolean;done:Promise<ManagementResult>;resolve:(value:ManagementResult)=>void;timer:NodeJS.Timeout};
 
 const fail=(reason:string)=>({status:'fallback' as const,reason});
@@ -60,7 +60,7 @@ export class CatalogBlockControl {
   get active(){return this.accepting;}
   get pendingCount(){return this.tasks.size;}
 
-  send(body:CatalogBlockRequest,ms:number,signal?:AbortSignal):Promise<CatalogBlockReply> {
+  send(body:CatalogBlockRequest,ms:number,signal?:AbortSignal,foregroundUntil?:number):Promise<CatalogBlockReply> {
     if(signal?.aborted)return Promise.resolve(fail('aborted'));
     if(!Number.isFinite(ms)||ms<=0||ms>2_147_483_647)return Promise.resolve(fail('deadline'));
     const locale=body.action==='query'?body.manifest.locale:body.action!=='load'?body.meta.locale:body.locale;
@@ -70,6 +70,25 @@ export class CatalogBlockControl {
       return Promise.resolve(fail('released-overview'));
     if(this.tasks.size>=4||!this.options.hasHeadroom())return Promise.resolve(fail('capacity'));
 
+    const now=performance.now();
+    let deadline=now+ms;
+    let abandoned:Int32Array<SharedArrayBuffer>|undefined;
+    if(foregroundUntil!==undefined){
+      if(body.action!=='query'||!Number.isFinite(foregroundUntil)||foregroundUntil<=now)
+        return Promise.resolve(fail('deadline'));
+      // Only FIFO queries still ahead can justify waiting. File loads are
+      // asynchronous. Neither they nor a finished calculation buy extra time.
+      let tail=now, ahead=0;
+      for(const task of this.tasks.values()){
+        if(task.queryDeadline!==undefined && task.queryDeadline>now){
+          tail=Math.max(tail,task.queryDeadline);
+          ahead++;
+        }
+      }
+      deadline=Math.min(foregroundUntil,tail+ms,now+(ahead+1)*ms);
+      if (ahead) abandoned=new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    }
+
     const id=++this.seq;
     return new Promise(resolve=>{
       // A caller-facing timeout/abort detaches that caller. The task still
@@ -78,17 +97,23 @@ export class CatalogBlockControl {
       const respond=(reply:CatalogBlockReply)=>{
         if(!attached)return;
         attached=false;
+        if(abandoned) Atomics.store(abandoned,0,1);
+        const task=this.tasks.get(id);
+        if(task) delete task.queryDeadline; // Detached work keeps its slot, but grants no new waiting allowance.
+        if(foregroundUntil!==undefined && reply.status==='hit' && performance.now()>=(abandoned?deadline:foregroundUntil))
+          reply=fail('deadline');
         clearTimeout(timer);
         signal?.removeEventListener('abort',abort);
         resolve(reply);
       };
       const abort=()=>respond(fail('aborted'));
-      const timer=setTimeout(()=>respond(fail('deadline')),ms);
+      const timer=setTimeout(()=>respond(fail('deadline')),Math.ceil(deadline-performance.now()));
       signal?.addEventListener('abort',abort,{once:true});
       const key=body.action==='query'?undefined:body.action==='load'?body.key:body.meta.key;
-      this.tasks.set(id,{action:body.action,locale,key,respond,meta:'meta' in body?body.meta:undefined,
+      this.tasks.set(id,{action:body.action,queryDeadline:body.action==='query'?deadline:undefined,locale,key,respond,meta:'meta' in body?body.meta:undefined,
         token:body.action==='loadOverview'?body.token:undefined});
-      try {this.worker.postMessage({...body,id,expiresAt:performance.timeOrigin+performance.now()+ms});}
+      try {this.worker.postMessage({...body,id,expiresAt:performance.timeOrigin+deadline,
+        ...(abandoned?{executionMs:ms,abandoned}:{})});}
       catch {this.tasks.delete(id);respond(fail('transfer'));}
     });
   }
