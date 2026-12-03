@@ -26,8 +26,10 @@ try {
       case 'step':return tx.query('SELECT public.step_external_literal_groups($1,$2,$3) AS phase',[locale,generation,batch]);
       case 'disable':return tx.query('SELECT public.disable_external_literal_groups($1,$2) AS phase',[locale,generation]);
       case 'clean':return tx.query('SELECT public.cleanup_external_literal_groups($1,$2,$3) AS removed',[locale,generation,batch]);
-      default:return tx.query(`SELECT locale,generation,phase,disabled_reason,source_rows,group_count,key_bytes,
-        after_id,encode(after_key,'hex') AS after_key FROM public.external_literal_group_state WHERE locale=$1`,[locale]);
+      default:return tx.query(`SELECT s.locale,s.generation,s.phase,s.disabled_reason,s.source_rows,s.group_count,s.key_bytes,
+        s.after_id,encode(s.after_key,'hex') AS after_key,EXISTS (
+          SELECT FROM public.external_literal_group_scopes_ready r WHERE r.locale=s.locale AND r.generation=s.generation
+        ) AS eligible_for_reads FROM public.external_literal_group_state s WHERE s.locale=$1`,[locale]);
     }
   });
   console.log(JSON.stringify(result.rows[0]??null));

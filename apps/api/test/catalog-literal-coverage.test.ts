@@ -109,11 +109,11 @@ test('verified literal counts preserve public catalog pages, facts and identity 
   await t.test('partial, entire and empty literal scopes preserve full card ordering and exact filtered counts',async () => {
     const range = {priceMin:'9100',priceMax:'15400',priceCurrency:'CNY' as const,sort:'price_desc' as const};
     const proof = (word: string, fields: Partial<PublicVehicleQuery> = {}) => readLiteralCoverage(db.pool,query(word,fields));
-    assert.deepEqual(await proof('Common'),{members:24,matches:24});
-    assert.deepEqual(await proof('touring'),{members:24,matches:16});
-    assert.deepEqual(await proof('touring',{make:'toyota'}),{members:16,matches:8});
-    assert.deepEqual(await proof('touring',{model:'civic'}),{members:8,matches:8});
-    assert.deepEqual(await proof('absent-word'),{members:24,matches:0});
+    assert.deepEqual(await proof('Common'),{members:24,matches:24,completeLocale:true});
+    assert.deepEqual(await proof('touring'),{members:24,matches:16,completeLocale:true});
+    assert.deepEqual(await proof('touring',{make:'toyota'}),{members:16,matches:8,completeLocale:true});
+    assert.deepEqual(await proof('touring',{model:'civic'}),{members:8,matches:8,completeLocale:true});
+    assert.deepEqual(await proof('absent-word'),{members:24,matches:0,completeLocale:true});
     for (const page of [1,2,4]) await compare(query('touring',{page,sort:'price_desc'}),16);
     assert.deepEqual(await compare(query('common',range),10),[12,11,10,9,8].map(i=>'ext-'+ids[i]));
     assert.deepEqual(await compare(query('touring',range),5),[7,6,5,4,3].map(i=>'ext-'+ids[i]));
@@ -150,10 +150,45 @@ test('verified literal counts preserve public catalog pages, facts and identity 
     assert.deepEqual(new Set(await compare(query(id),2)),new Set(['ext-'+id,'ext-'+ids[1]]));
     assert.equal(await readLiteralCoverage(db.pool,query('туристическая',{locale:'ru'})),undefined);
     for (const lang of ['ru','zh'] as const) { await start(lang); await finish(lang); }
-    assert.deepEqual(await readLiteralCoverage(db.pool,query('旅游',{locale:'zh'})),{members:24,matches:0});
+    assert.deepEqual(await readLiteralCoverage(db.pool,query('旅游',{locale:'zh'})),{members:24,matches:0,completeLocale:true});
     await compare(query('touring',{locale:'ru'}),0);
     await compare(query('туристическая',{locale:'ru'}),16);
     await compare(query('旅行',{locale:'zh'}),16);
+  });
+
+  await t.test('a visible vehicle missing its language search row must not enter a matching price page',async () => {
+    const id=ids[16]!;
+    const range={priceCurrency:'CNY' as const,priceMin:'18200',priceMax:'21700'};
+    const languages=[['en','touring'],['zh','旅行']] as const;
+    const scopeFor=(locale: Locale)=>({locale,make:'honda',model:'civic',sort:'price_asc' as const,pageSize:2});
+    for(const [locale,q] of languages) {
+      const before=await original.listPublic(query(q,{...scopeFor(locale),...range}),'first-priced-vehicle');
+      assert.equal(before.meta.total,6);
+      assert.equal(before.data.items[0]?.id,'ext-'+id);
+    }
+    const columns='listing_id,locale,make_label,model_label,trim_label,generation_label,stock_text,make_text,model_text,title_text';
+    const removed=await db.pool.query(`DELETE FROM external_catalog_search WHERE listing_id=$1 AND locale IN ('en','zh') RETURNING ${columns}`,[id]);
+    try {
+      assert.equal(removed.rowCount,2);
+      const {rows:[visible]}=await db.pool.query('SELECT active,locale_mask,price_cny::integer AS price FROM external_catalog_filter WHERE listing_id=$1',[id]);
+      assert.deepEqual(visible,{active:true,locale_mask:7,price:18200});
+      for (const [locale,q] of languages) {
+        const scope=scopeFor(locale);
+        const matches=ids.slice(17,22).map(value=>'ext-'+value);
+        for (const page of [1,2,3]) {
+          const actual=await compare(query(q,{...scope,...range,page}),5);
+          assert.deepEqual(actual,matches.slice((page-1)*2,page*2));
+        }
+        const unpriced=await compare(query(q,{...scope,pageSize:8}),7);
+        assert.deepEqual(unpriced,ids.slice(17,24).map(value=>'ext-'+value));
+        assert.deepEqual(await readLiteralCoverage(db.pool,query(q,scope)),{members:7,matches:7,completeLocale:false});
+      }
+      assert.deepEqual(await readLiteralCoverage(db.pool,query('туристическая',{locale:'ru',make:'honda',model:'civic'})),
+        {members:8,matches:8,completeLocale:true});
+    } finally {
+      await db.pool.query(`INSERT INTO external_catalog_search(${columns})
+        SELECT ${columns} FROM jsonb_populate_recordset(NULL::external_catalog_search,$1::jsonb)`,[JSON.stringify(removed.rows)]);
+    }
   });
 
   await t.test('a withdrawal removes the card and its count in the same commit, with disabled fallback retaining that result',async () => {
@@ -162,7 +197,7 @@ test('verified literal counts preserve public catalog pages, facts and identity 
       platformId:row.platformId,revision:2,fetchedAt:row.fetchedAt,sourceUpdatedAt:row.sourceUpdatedAt},
       actor,randomUUID(),identity(row.externalId)));
     const input=query('touring',{pageSize:24});
-    assert.deepEqual(await readLiteralCoverage(db.pool,input),{members:23,matches:15});
+    assert.deepEqual(await readLiteralCoverage(db.pool,input),{members:23,matches:15,completeLocale:true});
     assert.ok(!(await compare(input,15)).includes('ext-'+ids[0]));
     await db.pool.query("SELECT disable_external_literal_groups('en',$1)",[tokens.en]);
     assert.equal(await readLiteralCoverage(db.pool,input),undefined);
