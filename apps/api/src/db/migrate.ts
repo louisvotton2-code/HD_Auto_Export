@@ -25,7 +25,8 @@ const dictionaryPostingsMigrationAt = 1794182400066; // 0066
 const staffCatalogMigrationAt = 1794182400067; // 0067
 const literalGroupsMigrationAt = 1794182400068; // 0068
 const catalogReadBlocksMigrationAt = 1794182400069; // 0069
-const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups', '--apply-catalog-read-blocks'] as const;
+const blockPredecessorsMigrationAt = 1794182400070; // 0070
+const migrationModes = ['--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups', '--apply-catalog-read-blocks', '--apply-catalog-block-predecessors'] as const;
 type MigrationMode = typeof migrationModes[number];
 
 async function applyExplicitMigration(db: Database, mode: MigrationMode) {
@@ -50,10 +51,11 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const staffCatalog = files.find(entry => entry.folderMillis === staffCatalogMigrationAt);
   const literalGroups = files.find(entry => entry.folderMillis === literalGroupsMigrationAt);
   const readBlocks = files.find(entry => entry.folderMillis === catalogReadBlocksMigrationAt);
+  const blockPredecessors = files.find(entry => entry.folderMillis === blockPredecessorsMigrationAt);
   if (!hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
     !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover ||
-    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog || !literalGroups || !readBlocks) {
-    throw new Error('Expected the known migration sequence through 0069.');
+    !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog || !literalGroups || !readBlocks || !blockPredecessors) {
+    throw new Error('Expected the known migration sequence through 0070.');
   }
   const pending = [...before, ...later];
   const pendingWithKeywordMatch = [...pending, keywordMatch];
@@ -98,14 +100,22 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
     const marketIndexesApplied = matches(pendingWithMarketIndexes) || matches(completedWithMarketIndexes);
     // The release can move directly from 0067 to 0069. Existing test
     // databases that applied the independent 0068 keep their original ledger.
-    const pendingWithBoth = matches([...pendingWithLiteralGroups, readBlocks]);
-    const completedWithBoth = matches([...completeWithLiteralGroups, readBlocks]);
-    const pendingReadBlocks = pendingWithBoth || matches([...pendingWithStaff, readBlocks]);
-    const completedReadBlocks = completedWithBoth || matches([...completeWithStaff, readBlocks]);
+    // The last timestamp selects the candidate suffix. matches() still checks every timestamp and hash.
+    const endsAtPredecessors = ledger.rows.at(-1)?.created_at === String(blockPredecessorsMigrationAt);
+    const blockTail = endsAtPredecessors ? [readBlocks, blockPredecessors] : [readBlocks];
+    const pendingWithBoth = matches([...pendingWithLiteralGroups, ...blockTail]);
+    const completedWithBoth = matches([...completeWithLiteralGroups, ...blockTail]);
+    const pendingReadBlocks = pendingWithBoth || matches([...pendingWithStaff, ...blockTail]);
+    const completedReadBlocks = completedWithBoth || matches([...completeWithStaff, ...blockTail]);
     const readBlocksApplied = pendingReadBlocks || completedReadBlocks;
     const literalGroupsApplied = matches(pendingWithLiteralGroups) || matches(completeWithLiteralGroups) ||
       pendingWithBoth || completedWithBoth;
     const staffCatalogApplied = matches(pendingWithStaff) || matches(completeWithStaff) || literalGroupsApplied || readBlocksApplied;
+    if (mode === '--apply-catalog-block-predecessors') {
+      if (!readBlocksApplied) throw new Error('Expected the exact 0069 ledger with 0050 pending or complete, or its exact 0070 successor.');
+      if (!endsAtPredecessors) await applyLedgerEntry(tx, blockPredecessors);
+      return;
+    }
     if (mode === '--apply-catalog-read-blocks') {
       if (readBlocksApplied) return;
       if (!staffCatalogApplied) throw new Error('Expected the exact 0067 or 0068 ledger with 0050 pending or complete.');
@@ -268,11 +278,17 @@ export async function migrateDatabase(db: Database, mode?: MigrationMode) {
     const ledger = await client.query<{ exists: boolean }>(
       "SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS exists");
     if (ledger.rows[0]?.exists) {
-      const gap = await client.query<{ pending: boolean; at_staff_catalog: boolean }>(`SELECT
+      const gap = await client.query<{ pending: boolean; latest: string | null }>(`SELECT
         coalesce(max(created_at) > $1, false) AND count(*) FILTER (WHERE created_at=$1)=0 AS pending,
-        coalesce(max(created_at)=$2,false) AS at_staff_catalog
-        FROM drizzle.__drizzle_migrations`, [hanPairMigrationAt, staffCatalogMigrationAt]);
-      if (gap.rows[0]?.at_staff_catalog) throw new Error('Apply 0069 using --apply-catalog-read-blocks to keep 0068 unregistered.');
+        max(created_at)::text AS latest
+        FROM drizzle.__drizzle_migrations`, [hanPairMigrationAt]);
+      const latest = gap.rows[0]?.latest;
+      if (latest === String(staffCatalogMigrationAt) || latest === String(literalGroupsMigrationAt)) {
+        throw new Error('Apply 0069 using --apply-catalog-read-blocks to preserve the existing 0068 ledger choice.');
+      }
+      if (latest === String(catalogReadBlocksMigrationAt)) {
+        throw new Error('Apply 0070 using --apply-catalog-block-predecessors to verify the exact 0069 ledger.');
+      }
       if (gap.rows[0]?.pending) {
         throw new Error('Migration 0050 is pending. Apply later migrations in their explicit modes or prebuild and complete 0050 first.');
       }

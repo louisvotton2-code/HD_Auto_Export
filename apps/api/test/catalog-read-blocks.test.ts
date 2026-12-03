@@ -94,7 +94,7 @@ test('read blocks follow the public source snapshot, explicit activation and bou
         assert.equal((await page(tx,'en',0,null,129)).usable,false);
       });
     });
-    await t.test('one-commit overlay binds both lanes, current projected rows, disappeared identities and the exact predecessor',async () => {
+    await t.test('consecutive commits reconcile both lanes, visible rows and disappeared identities',async () => {
       const expected=(m:{global_version:string|null;locale_version:string|null},bucket=0)=>({
         bucket,globalVersion:m.global_version,localeVersion:m.locale_version
       });
@@ -122,7 +122,10 @@ test('read blocks follow the public source snapshot, explicit activation and bou
       });
       await assert.rejects(db.transaction(async tx=>{
         await tx.query('UPDATE public.external_catalog SET price_cny=10.02 WHERE listing_id=$1',[start]);
-        assert.equal((await diff(tx,initial.epoch,oldProbe)).usable,false);
+        const inTransaction=await diff(tx,initial.epoch,oldProbe);
+        assert.equal(inTransaction.usable,true);
+        assert.deepEqual(inTransaction.ids,[start,id,added]);
+        assert.deepEqual(inTransaction.rows,(await page(tx)).rows);
         throw Error('rollback overlay');
       }),/rollback overlay/);
       assert((await diff(db.pool,initial.epoch,oldProbe)).usable);
@@ -132,7 +135,10 @@ test('read blocks follow the public source snapshot, explicit activation and bou
         await tx.query('DELETE FROM public.external_catalog WHERE listing_id=$1',[added]);
         await tx.query('DELETE FROM public.external_listings WHERE id=$1',[added]);
       });
-      assert.equal((await diff(db.pool,initial.epoch,oldProbe)).usable,false);
+      const fromInitial=await diff(db.pool,initial.epoch,oldProbe);
+      assert.equal(fromInitial.usable,true);
+      assert.deepEqual(fromInitial.ids,[start,id,added]);
+      assert.deepEqual(fromInitial.rows,(await page(db.pool)).rows);
       const current=await diff(db.pool,first.epoch,[expected(first)]);
       assert(current.usable);assert.deepEqual(current.ids,[id,added]);assert.deepEqual(current.rows,[(await page(db.pool)).rows!.find(r=>r.id===id)]);
       for(const invalid of [[],null,{},[1],[{...expected(first),bucket:1024}],[{...expected(first),extra:1}],
