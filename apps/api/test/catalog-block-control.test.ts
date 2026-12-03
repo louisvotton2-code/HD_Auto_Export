@@ -232,3 +232,52 @@ test('only pending queries reserve foreground wait, capped before the SQL deadli
     assert.deepEqual(await Promise.all([after,ticket]),[hit,hit]);
   } finally {await control.close();}
 });
+
+test('only a finished foreground hit may await delivery, without lending its slot or time to another query',async t=>{
+  let now=1000;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const tick=(ms:number)=>{now+=ms;t.mock.timers.tick(ms);};
+  type Posted={id:number;executionMs?:number;completed?:Int32Array<SharedArrayBuffer>};
+  const sent:Posted[]=[];
+  const worker=Object.assign(new EventEmitter(),{
+    threadId:1,postMessage:(m:Posted)=>sent.push(m),async terminate(){this.threadId=-1;return 0;}
+  });
+  const control=new CatalogBlockControl(worker as unknown as Worker,{hasHeadroom:()=>true,onInvalidate(){}});
+  const query:CatalogBlockRequest={action:'query',manifest:{locale:'en',epoch:'e',policy:'p',blocks:[]},
+    query:{locale:'en',page:1,pageSize:1,catalog:'curated'},options:{needle:'sample',fx:null,offset:0,limit:1}};
+  const hit={status:'hit',total:0,ids:[]},expired={status:'fallback',reason:'deadline'};
+  const submit=(hard=now+500,signal?:AbortSignal)=>control.send(query,50,signal,hard);
+  const ack=(index:number)=>worker.emit('message',{id:sent[index]!.id,result:hit});
+  const finish=(index:number)=>Atomics.store(sent[index]!.completed!,0,1);
+  try{
+    const first=submit();finish(0);
+    const unfinished=submit();
+    assert.equal(sent[1]!.executionMs,undefined); // A finished reply in transit buys no extra worker time.
+    tick(51);
+    assert.deepEqual(await unfinished,expired);
+    assert.equal(control.pendingCount,2);
+    ack(0);ack(1);
+    assert.deepEqual(await first,hit);
+
+    const late=submit();finish(2);
+    tick(175);ack(2);
+    assert.deepEqual(await late,expired);
+    const short=submit(now+60);finish(3);
+    tick(60);ack(3);
+    assert.deepEqual(await short,expired);
+    const signal=new AbortController(),cancelled=submit(now+500,signal.signal);
+    finish(4);tick(51);signal.abort();
+    assert.deepEqual(await cancelled,{status:'fallback',reason:'aborted'});
+    assert.equal(control.pendingCount,1);ack(4);
+
+    const noProof=submit();
+    now+=51;ack(5); // Message callback before an overdue timer still requires the worker's proof.
+    assert.deepEqual(await noProof,expired);
+    const ticket=control.send({...query,options:{...query.options,prefix:true,captureMatches:true}},50);
+    assert.equal(sent[6]!.completed,undefined);
+    tick(51);ack(6);
+    assert.deepEqual(await ticket,expired);
+    assert.equal(control.pendingCount,0);
+  }finally{await control.close();}
+});
