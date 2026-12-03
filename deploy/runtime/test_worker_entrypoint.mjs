@@ -185,3 +185,28 @@ test('resuming a delta audit is an exact database-only command tied to both chec
   assert.throws(() => workerInvocation(['full-sync', ...args.slice(0, -1)]));
   assert.throws(() => workerInvocation(['full-sync', ...args, '--force']));
 });
+
+
+test('catalog-block maintenance is a fixed program with its own private one-shot mode', () => {
+  const profile = {HD_CATALOG_BLOCK_OPS: 'true', PUBLIC_CATALOG_BLOCK_ROOT: '/private/catalog-blocks'};
+  const op = workerInvocation(['catalog-block', 'status']);
+  assert.deepEqual(op, {argv: ['dist/external/catalog-block-maintenance.js', 'status'],
+    formalFx: false, fullSync: false, catalogBlocks: true});
+  assert.doesNotThrow(() => checkWorkerMode(profile, op));
+  for (const env of [{}, {...profile, PUBLIC_CATALOG_BLOCK_ROOT: '/data/media'},
+    {...profile, HD_FULL_REPLAY_OPS: 'true'}, {...profile, CHINACARAPI_KEY_FILE: '/run/secrets/provider'},
+    {...profile, FULL_SYNC_ARCHIVE_ROOT: '/private/full-sync'}]) {
+    assert.throws(() => checkWorkerMode(env, op));
+  }
+  assert.throws(() => checkWorkerMode(profile, workerInvocation(['full-sync', 'serve'])));
+  const range = ['--expected-epoch', 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    '--locale', 'ru', '--start-bucket', '5', '--count', '2'];
+  for (const command of ['plan-dirty', 'refresh-fx']) {
+    const fixed = workerInvocation(['catalog-block', command, ...range]);
+    assert.deepEqual(fixed.argv, ['dist/external/catalog-block-maintenance.js', command, ...range]);
+    assert.doesNotThrow(() => checkWorkerMode(profile, fixed));
+    assert.throws(() => checkWorkerMode({}, fixed));
+  }
+  assert.throws(() => workerInvocation(['catalog-block', 'fx-refresh']));
+  assert.throws(() => workerInvocation(['catalog-block', 'dist/main.js']));
+});

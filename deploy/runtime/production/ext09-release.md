@@ -16,6 +16,20 @@
 
 切流和回退前核对根域两套网关配置都能提供首页、目录与 API，www 跳转保留路径和查询参数。现有旧版回退材料若生成于换域前，先用该版 Web 和同版受信 API 验证根域入口，再切换；保留原配置供回退复查。上线后核对三语 canonical、已准入的站点地图、首页缓存及两条同源统计入口。两条统计入口只用缺字段的合成请求验路由，使用包含根域的 API 原生配置后移除临时代理映射。
 
+## 可选的 0069 目录分块
+
+签版后使用准确的生产机外构建 API 成品，核对完整的 0067 或 0068 账本，再按原迁移入口执行 `dist/db/migrate.js --apply-catalog-read-blocks`。迁移默认关闭跟踪。先核旧槽查询及唯一同步进程写入，保留既有 0069 账本、触发器、回退制品及恢复权限。只有本轮启用分块，才准备下列挂载和内存配置。
+
+在已验证的持久数据盘准备专用 `CATALOG_BLOCK_DATA_ROOT`。以实际数据库名和完整签版 SHA 组成子路径 `$CATALOG_BLOCK_DATA_ROOT/$HD_DATABASE_NAME/$RELEASE_ID`。候选与回退版分别保留自己的目录。核对规范路径、真实挂载及其子路径，拒绝符号链接、系统盘、现役媒体、备份目录和宽泛写权限。应用运行 UID/GID 与发布资料一致，目录仅该身份可写，校验器和 API 使用容器内相同身份读 0600 文件。所有挂载均禁止 Compose 自动创建宿主路径。
+
+候选槽由原 `release-slots.py` 同时传 `--catalog-block-data-root`、`--catalog-block-max-mib`、`--catalog-block-host-spare-mib` 生成。根目录与维护 overlay 的 `CATALOG_BLOCK_DATA_ROOT` 一致。内存上限按每个 API 实测填写，宿主余额扣除双槽基础 RSS 峰值、其他负载及保留量后，至少覆盖「分块槽数 ×（单槽块上限 + 64 MiB）」。分块槽数默认 2。现场证实同时在线的旧槽均未载入分块、且该余量由新槽独占时，才显式加 `--catalog-block-host-slots 1`。可用 `--catalog-block-locales zh,en,ru` 限制加载语种，省略仍加载三语。只修改新槽 API 的配置和只读挂载，现役、仍可回退的旧槽、官网和缓存侧车沿用原配置。未选用分块参数时继续使用原读取路径。
+
+维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
+
+执行前沿用宿主操作锁、实际使用率及预计峰值保护，检查独立 I/O、备份租约和同步优先任务。填入已审核的 `CATALOG_BLOCK_MIN_FREE_BYTES` 及当前实际 `FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT`。容器内磁盘检查不能证明宿主 I/O、备份和预计峰值允许；每个维护小批次都服从上述准入与停线。预算计入候选与回退块文件、临时替换文件及其他在途作业。保持单同步进程。
+
+用 `status` 确认跟踪代次；需要首次开启时按该代次执行 `enable`。已启用的库使用原代次，避免使在用槽的分块失效。在通过准入的范围内按语种、代次和回执中的下一桶逐批生成。已有块时用 `plan-dirty` 区分事实与美元附件，分别交给 `refresh` 和 `refresh-fx`；后者只使用本库现有汇率，不访问供应商。接流前用候选私网 `/health/catalog-cache` 和代表查询确认载入、真实命中、回退和资源余量。无有效块时原查询继续，普通就绪检查不能证明分块已覆盖。回退用保存的原槽和原网关。要停用整库跟踪时先查当前代次，再按批准的停用动作执行；数据库内的开关对各槽共同生效，保留迁移和文件供复核。
+
 ## 可选的内网首页缓存
 
 同版 Web 和 API 的 CACHE-300 联调通过后，可为该应用槽构建 `deploy/runtime/Dockerfile` 的 `html-cache` 目标，并标记为 `hd-auto-html-cache:<发布SHA>`。生成槽配置时，`release-slots.py` 同时接收 `--html-cache-ip` 和 `--html-cache-secret-file`。使用应用私网内未占用的固定 IPv4，避开动态分配区。Web 与缓存容器共用一个应用用户可读的独立 owner-only 密钥文件，两个容器均按只读秘密挂载。缓存容器仅接受固定 Nginx 私网地址的连接，依同槽 Web 的固定地址回源。
