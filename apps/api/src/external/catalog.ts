@@ -16,6 +16,7 @@ import {emptyInspectionSummary} from './sources/inspection-projection.js';
 import { catalogOrder, catalogSeek, exactUsdSortValue, numericSort, type CatalogAnchor } from './cursor.js';
 import { englishCatalogTitle, explicitEnglishDetailTitle } from '../vehicles/english-detail-title.js';
 import { scopedKeywordIndexesReady } from './keyword-scope-indexes.js';
+import { usdPricePageCtes } from './catalog-price-page.js';
 import { keywordScopeHits, type KeywordScopeParameters } from './keyword-scope-query.js';
 export type { CatalogAnchor } from './cursor.js';
 
@@ -674,9 +675,11 @@ function externalUsdSort(quote:FxQuote|null, values:unknown[]) {
 // A complete prefix in the global public order also proves the localized
 // page. If too few exact matches occur among these keys, materialize the
 // ordinary full match once for both count and page.
-function newestMatchCtes(matched:string,literal:string,needed:number,values:unknown[]) {
+function newestMatchCtes(matched:string,literal:string,needed:number,values:unknown[],checkedCount?:number) {
   const probeSize=384;
   const word=`$${values.push(literal)}::text`,need=`$${values.push(needed)}::integer`;
+  const total=checkedCount===undefined?`SELECT CASE WHEN complete THEN (SELECT count(*)::int FROM eligible)
+        ELSE (SELECT count(*)::int FROM remaining) END AS total FROM proof`:`SELECT $${values.push(checkedCount)}::int AS total`;
   return `eligible AS NOT MATERIALIZED (${matched}),
     observed AS MATERIALIZED (
       SELECT recent.listing_id,recent.published_at FROM (
@@ -696,14 +699,11 @@ function newestMatchCtes(matched:string,literal:string,needed:number,values:unkn
     remaining AS MATERIALIZED (SELECT * FROM eligible WHERE NOT (SELECT complete FROM proof)),
     matching AS NOT MATERIALIZED (
       SELECT * FROM observed WHERE (SELECT complete FROM proof) UNION ALL SELECT * FROM remaining
-    ), totals AS MATERIALIZED (
-      SELECT CASE WHEN complete THEN (SELECT count(*)::int FROM eligible)
-        ELSE (SELECT count(*)::int FROM remaining) END AS total FROM proof
-    )`;
+    ), totals AS MATERIALIZED (${total})`;
 }
 
 export async function listExternalPage(tx: Queryable, query: PublicVehicleQuery, limit: number, offset: number, time: number, after?: CatalogAnchor,quote:FxQuote|null=null, countMatches=false,
-  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm):
+  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm,checkedCount?:number):
 Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];total?:number}> {
   const match=matches(query,quote,indexedHan);
   const values=term?[query.locale,term.id]:match.values;
@@ -762,9 +762,11 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
   // the price conversion in the count branch and use an ordered fact index
   // for the page when cheaper, without spooling all matched numeric keys.
   const materialization=numeric&&mode!=='model-price'?'NOT MATERIALIZED':'MATERIALIZED';
-  const countCtes=includeTotal&&!numeric&&compact&&query.q&&!needsExternalFilterRecord(query)&&!isScopedShortKeywordSearch(query)
-    ? newestMatchCtes(matched,query.q,limit+offset,values)
-    : `matching AS ${materialization} (${matched}${matchBound}), totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching)`;
+  const pricePage=includeTotal&&numeric&&compact
+    ? usdPricePageCtes(matched,query,quote,limit+offset,values,checkedCount) : undefined;
+  const countCtes=pricePage??(includeTotal&&!numeric&&compact&&query.q&&!needsExternalFilterRecord(query)&&!isScopedShortKeywordSearch(query)
+    ? newestMatchCtes(matched,query.q,limit+offset,values,checkedCount)
+    : `matching AS ${materialization} (${matched}${matchBound}), totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching)`);
   const result=await tx.query<CatalogRow & {cursor_published_at:string;cursor_sort_value?:string|null;total?:number}>(includeTotal
     ? `WITH ${countCtes}, picked AS MATERIALIZED (${picked})
       SELECT page.*, totals.total FROM totals
@@ -970,9 +972,34 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   const full=projection===undefined;
   const currency=query.priceView==='usd'?'USD':'CNY';
   let priceAvailable='f.price_cny IS NOT NULL';
+  const unpriced=['p.price_cny IS NULL'];
+  let usePriceExceptions=true;
   if(full && query.priceView==='usd') {
     const range=usdSourceRange('CNY',quote);priceAvailable='false';
-    if(range){values.push(range.minimum,range.maximum);priceAvailable=`coalesce(f.price_cny>=$${values.length-1}::numeric AND f.price_cny<=$${values.length}::numeric,false)`;}
+    if(range){
+      values.push(range.minimum,range.maximum);
+      const low=`$${values.length-1}::numeric`,high=`$${values.length}::numeric`;
+      priceAvailable=`coalesce(f.price_cny>=${low} AND f.price_cny<=${high},false)`;
+      // If the FX range cuts through stored numeric(16,2) prices, its complement
+      // can contain almost every listing. Use the normal price join in that case.
+      usePriceExceptions=range.maximum==='99999999999999.99';
+      unpriced.push(`p.price_cny<${low}`,`p.price_cny>${high}`);
+    }
+  }
+  let source=matchSource(query,match,{scope,mode,needsFilter:full});
+  if(full&&usePriceExceptions&&mode==='projection'&&!shortScoped&&!needsExternalFilterRecord(query)) {
+    // The verified text row already proves visibility and all dictionary facts.
+    // Only missing or non-convertible prices affect the currency count.
+    source=matchSource(query,match,{scope,mode});
+    if(priceAvailable!=='false') {
+      const make=match.keywordScope.make;
+      // The make/price index covers label_order, whose final 36 bytes are the UUID.
+      const id=make?'right(p.label_order,36)::uuid':'p.listing_id';
+      const ranges=unpriced.map(predicate=>`SELECT ${id} AS listing_id FROM external_catalog_filter p
+        WHERE p.active AND p.locale_mask<>0${make?` AND p.make_id=${make}`:''} AND ${predicate}`);
+      source=`FROM (SELECT f.* ${source}) f LEFT JOIN (${ranges.join(' UNION ALL ')}) unpriced ON unpriced.listing_id=f.listing_id`;
+      priceAvailable='unpriced.listing_id IS NULL';
+    }
   }
   const inputColumns=overview?[...new Set([...dimensions,'model_id','trim_id','generation_id'])]:dimensions;
   const matchedDimensions=inputColumns.map(column=>column==='price_available'?`${priceAvailable} AS price_available`:`f.${column}`);
@@ -1011,7 +1038,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
     FROM external_catalog_overview_groups f ${groupVisible}${where}
   )`:`matched AS NOT MATERIALIZED (
     SELECT ${matchedDimensions.join(',')},f.label_order
-    ${matchSource(query,match,{scope,mode,needsFilter:full})}${variantPresence}
+    ${source}${variantPresence}
   ), atoms AS MATERIALIZED (
     SELECT ${groupBy},${overview?`${facetAvailability},`:''}
       min(label_order COLLATE "C") FILTER (WHERE make_id IS NOT NULL) AS label_order,count(*)::int AS row_count

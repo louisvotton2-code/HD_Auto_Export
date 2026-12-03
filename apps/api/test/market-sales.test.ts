@@ -18,6 +18,7 @@ import type { Source } from '../src/external/full-sync/types.js';
 import { chinaCarSampleProfile } from '../src/external/profiles.js';
 import type { SourceDocument } from '../src/external/sources/index.js';
 import { ExternalStore } from '../src/external/store.js';
+import { readProjectedModel } from '../src/market-prices/queries.js';
 import { maintainMarketProjection } from '../src/market-prices/projection-maintenance.js';
 
 const maintenanceUrl = new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
@@ -329,15 +330,35 @@ test('mixed market counts one canonical supplier quote, and exact HX lookup resp
   // One-shot processing the legacy ID must retain those exact trigger-written rows.
   const verified = await maintainMarketProjection(db, { ...target, action: 'step' });
   assert.ok('phase' in verified && verified.phase === 'verified' && verified.processed === 1);
-  const liveQuoteRows = async (locale: string) => (await db.pool.query<{ listing_id: string; price: string }>(
-    'SELECT listing_id, price_cny::text AS price FROM public.read_external_market_quote_rows($1,$2,$3,$4,NULL,NULL,NULL,NULL,NULL,NULL)',
-    [scope.make, scope.model, target.generation, locale],
-  )).rows;
+  const liveQuoteRows = (locale: 'zh' | 'en' | 'ru') => db.transaction(async tx => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const { rows } = await tx.query<{ listing_id: string; price: string }>(
+      'SELECT listing_id, price_cny::text AS price FROM public.read_external_market_quote_rows($1,$2,$3,$4,NULL,NULL,NULL,NULL,NULL,NULL)',
+      [scope.make, scope.model, target.generation, locale],
+    );
+    const sample = await readProjectedModel(tx, { locale, make: scope.make, model: scope.model }, null, target.generation);
+    assert.ok(sample.rows);
+    assert.deepEqual(sample.rows.filter(item => item.id.startsWith('ext-'))
+      .map(({ id, price }) => ({ listing_id: id.slice(4), price })), rows);
+    return rows;
+  });
   const beforeActive = await maintainMarketProjection(db, { ...target, action: 'activate' });
   assert.ok('phase' in beforeActive && beforeActive.phase === 'ready');
-  for (const locale of ['zh', 'en', 'ru']) {
+  for (const locale of ['zh', 'en', 'ru'] as const) {
     assert.deepEqual(await liveQuoteRows(locale), [{ listing_id: primary.id, price: '70000.00' }]);
   }
+  // A previous deployment may not yet have backfilled the immutable manual publication.
+  // Removing only the derived input in this transaction must give the identical set.
+  await db.transaction(async tx => {
+    const scopeQuery = { locale: 'en' as const, make: scope.make, model: scope.model };
+    const before = await readProjectedModel(tx, scopeQuery, null, target.generation);
+    const deleted = await tx.query('DELETE FROM staff_catalog_publications WHERE publication_id=(SELECT published_revision_id FROM vehicles WHERE id=$1)', [mixedManual]);
+    assert.equal(deleted.rowCount, 1);
+    const after = await readProjectedModel(tx, scopeQuery, null, target.generation);
+    assert.ok(before.rows && after.rows);
+    assert.deepEqual(new Map(after.rows.map(row => [row.id, row])), new Map(before.rows.map(row => [row.id, row])));
+    assert.ok(after.rows.some(row => row.id === mixedManual));
+  });
   const initial = await readMarket();
   assert.equal(initial.sampleCount, 2);
   assert.equal(initial.extremes.min?.vehicle.id, mixedManual);
@@ -664,6 +685,29 @@ test('cold Mercedes E-Class returns an exact default and a scoped result beyond 
   assert.equal(result.statistics.p25, null);
   assert.equal(result.extremes.max?.vehicle.id, full.extremes.max?.vehicle.id);
   assert.notEqual(result.extremes.min?.vehicle.id, full.extremes.min?.vehicle.id);
+  const target = { database: databaseName, make: 'mercedes-benz', model: 'cca-model-214' };
+  const enrollment = await maintainMarketProjection(db, { ...target, action: 'begin' });
+  assert.ok('generation' in enrollment && enrollment.generation);
+  const enrolled = { ...target, generation: enrollment.generation };
+  for (let mask = 1; mask <= 7; mask++) await maintainMarketProjection(db, { ...enrolled, action: 'seed' });
+  const verified = await maintainMarketProjection(db, { ...enrolled, action: 'step' });
+  assert.ok('phase' in verified && verified.phase === 'verified');
+  await maintainMarketProjection(db, { ...enrolled, action: 'activate' });
+  // Another locale with the same titles and prices starts without the old scope's application cache.
+  const ready = async (suffix: string) => {
+    const response = await runtime.app.inject({ url: url.replace('locale=zh', 'locale=en') + suffix, remoteAddress: '127.0.0.6' });
+    assert.equal(response.statusCode, 200, response.body);
+    return MarketPriceResponseSchema.parse(response.json()).data;
+  };
+  const [readyLarge, readySmall, readyEmpty] = await Promise.all([ready(''), ready('&yearMin=2024'), ready('&yearMin=2100')]);
+  for (const [actual, expected] of [[readyLarge, full], [readySmall, result]] as const) {
+    assert.equal(actual.sampleCount, expected.sampleCount);
+    assert.deepEqual(actual.statistics, expected.statistics);
+    assert.equal(actual.extremes.min?.vehicle.id, expected.extremes.min?.vehicle.id);
+    assert.equal(actual.extremes.max?.vehicle.id, expected.extremes.max?.vehicle.id);
+  }
+  assert.equal(readyEmpty.sampleCount, 0);
+  assert.equal(readyEmpty.statistics.min, null);
   const read = async (query = url) => {
     const response = await runtime.app.inject({ url: query, remoteAddress: '127.0.0.5' });
     assert.equal(response.statusCode, 200, response.body);

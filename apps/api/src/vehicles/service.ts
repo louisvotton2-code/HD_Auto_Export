@@ -26,6 +26,7 @@ import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
 import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { literalCountCoversFacts, readLiteralCoverage } from '../external/catalog-literal-coverage.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -446,7 +447,7 @@ async function observeCatalogRevision(tx:PoolClient,priceView:'usd'|undefined,ca
 }
 export type HomeModelFilterPhase = 'database'|'revision'|'home_scope'|'staff_facets'|'supplier_facets'|SupplierFacetPhase|'result';
 type FilterReadBudget = {deadline:number; signal?:AbortSignal; onBackend?:(pid:number)=>void};
-export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_count'|'supplier_page'|'result';
+export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
 // These short indexed catalog queries should spend their budget on data, not LLVM compilation.
 // The catalog's origin queue already limits concurrent reads. Keep each read
 // within one database worker so cold aggregate queries do not multiply that load.
@@ -1004,17 +1005,28 @@ export class InventoryService {
         ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset,matchFrom) : null;
       const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${matchFrom}${where}`,params)).rows[0]!.total;
       const sort=query.sort??'newest',numeric=numericSort(sort);
+      if(includeExternal)phase?.('supplier_capabilities');
       const indexedHan=includeExternal&&await preferIndexedHanPair(tx,query);
       const countMode=includeExternal&&!indexedHan?await externalKeywordMatchMode(tx,query,'count'):'legacy';
       // An exact count is independent of offset, cursor and sort. The ordered
       // memberships contain publication time, but no mileage or price values.
       const term=this.publicKeywordTermPostings&&includeExternal
         ? await readRegisteredKeywordTerm(tx,query,countMode) : undefined;
-      const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(query,countMode,indexedHan,term);
-      let externalTotal=term?.total;
+      const coverage=includeExternal && this.publicKeywordTermPostings && term?.total===undefined
+        ? await readLiteralCoverage(tx,query) : undefined;
+      // If every supplier in the actual language and make/model scope matches,
+      // structured filters can use their original indexes without a text join.
+      const coversScope=coverage!==undefined && coverage.matches===coverage.members;
+      const supplierQuery=coversScope?{...query,q:undefined}:query;
+      const sourceMode=coversScope?'legacy':countMode;
+      const supplierHan=!coversScope && indexedHan;
+      const supplierTerm=coversScope?undefined:term;
+      const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
+      const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
+      let externalTotal=checkedCount??supplierTerm?.total;
       if(includeExternal&&!countWithSearchPage&&externalTotal===undefined) {
         phase?.('supplier_count');
-        externalTotal=await countExternal(tx,query,quote,indexedHan,countMode,term);
+        externalTotal=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
       }
       if(!staffPage)phase?.('staff_page');
       const time=Date.now();
@@ -1055,16 +1067,16 @@ export class InventoryService {
       }
       const items:Array<PublicVehicle|PublicVehicleCard>=staff.map(row=>query.projection==='card'?toCard(row,query.locale,query.view,query.priceView,quote):toPublic(row,query.locale,query.view,query.priceView,quote));
       const anchors:Array<{stream:'staff'|'external';after:CatalogAnchor}>=staff.map(row=>({stream:'staff',after:{id:row.id,publishedAt:row.cursor_published_at,...(numeric?{sortValue:row.cursor_sort_value??null}:{})}}));
-      if(includeExternal&&items.length<limit) {
+      if(includeExternal&&externalTotal!==0&&items.length<limit) {
         phase?.('supplier_page');
-        const external=await listExternalPage(tx,query,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
-          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,pageMode,pageTerm);
+        const external=await listExternalPage(tx,supplierQuery,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
+          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
         items.push(...external.items);anchors.push(...external.anchors.map(after=>({stream:'external' as const,after})));
         externalTotal=external.total??externalTotal;
       }
       if(includeExternal&&externalTotal===undefined) {
         phase?.('supplier_count');
-        externalTotal=await countExternal(tx,query,quote,indexedHan,countMode,term);
+        externalTotal=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
       }
       phase?.('result');
       const total=staffTotal+(externalTotal??0);

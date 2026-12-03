@@ -428,3 +428,11 @@ SET LOCAL statement_timeout = '1200ms';
 SELECT * FROM public.fill_staff_catalog_inputs(NULL::uuid, 32);
 COMMIT;
 ```
+
+### 按语种核验的字面计数
+
+0068 建立两个空表。若账本仍延期 0050，使用 `db:migrate --apply-literal-groups`。日常查询只读，通过原有 `PUBLIC_KEYWORD_TERM_POSTINGS` 开关及相应语言的已核搜索投影选择查询路径。未启用、压缩率不足、数据重置、缺少读取权限或核对失败时，目录继续从可用的原始路径计算准确结果。
+
+维护账号可运行 `node dist/external/literal-groups-maintenance.js status --locale en` 查看阶段、游标、源行数、组数、字节数和停用原因。同一语种用一个 UUID 执行 `start --locale en --generation <uuid>`，再逐次执行 `step --locale en --generation <uuid> --batch-size 128`。每次只处理 1–512 项，独立事务受 200 ms 锁等待和 1.2 秒语句限制。暂停后使用原 UUID 和已提交的游标继续。每个语种分别累计、正向核对并反向核对，原词及其品牌车型须逐字相同才计入同组。常规价格和库存可见性仍在读请求所在的数据库快照内核对。
+
+每个语种最多 50,000 组，键逻辑大小累计 32 MiB，单键最多 8 KiB；每组平均至少代表四条源记录才允许读取。阈值约束的是逻辑数据；磁盘、索引及 WAL 另按实际采样。可用 `disable --locale en --generation <uuid>` 立即停用，再按批执行 `clean --locale en --generation <uuid> --batch-size 128` 至状态为空。API 只需已就绪视图的读取权限。首方备份保留 DDL 并排除 `external_literal_group_state` 和 `external_literal_groups` 的数据。全量恢复应核验源投影与该语言状态后决定启用。
