@@ -11,6 +11,152 @@ SET LOCAL statement_timeout = '10s';
 SELECT set_config('hd.restore_database', :'restore_database', true) AS target_setting,
        set_config('hd.staff_catalog_restricted_role', :'restricted_role', true) AS role_setting \gset
 
+DO $supplier_restore$
+DECLARE
+    migration record;
+    function_spec record;
+    signature regprocedure;
+    restriction text := coalesce(nullif(current_setting('hd.staff_catalog_restricted_role'), ''), 'pg_read_all_data');
+    restricted oid;
+    owner_oid oid := (SELECT oid FROM pg_roles WHERE rolname=current_user);
+    entries integer;
+    matches integer;
+    later_entry boolean;
+BEGIN
+    IF current_database() <> current_setting('hd.restore_database') THEN
+        RAISE EXCEPTION 'Supplier catalog ACL recovery database mismatch';
+    END IF;
+    FOR migration IN SELECT * FROM (VALUES
+        (1794182400065::bigint, '8ccea734a12fea0220ac9772dd1f652ab001cbec6e1c29299413aa1bbbbfe8a7',
+          ARRAY['public.external_variant_scopes','public.external_variant_members'], ARRAY['r','r'],
+          ARRAY['public.refresh_external_variant_member(uuid)',
+                'public.maintain_external_variant_scope(text,text,text,uuid,integer)'], ARRAY['void','text'], 0),
+        (1794182400066::bigint, '9fadaa22205120711802dce6f481fdd8988aed04430ab68f52cd75d236a70abb',
+          ARRAY['public.external_dictionary_state','public.external_dictionary_terms','public.external_dictionary_members',
+                'public.external_dictionary_terms_ready'], ARRAY['r','r','r','v'],
+          ARRAY['public.refresh_external_dictionary_member(text,uuid,text,timestamp with time zone)',
+                'public.sync_external_dictionary_member()', 'public.invalidate_external_dictionary()',
+                'public.begin_external_dictionary(text,uuid,text[])', 'public.step_external_dictionary(text,uuid,integer)',
+                'public.disable_external_dictionary(text,uuid)', 'public.clean_external_dictionary(text,uuid,integer)'],
+          ARRAY['void','trigger','trigger','text','text','void','integer'], 3),
+        (1794182400068::bigint, 'f7c7ea8efb65deb1336893f6f3697119dc4e4891af323e07a54591cc2509d126',
+          ARRAY['public.external_literal_group_state','public.external_literal_groups',
+                'public.external_literal_group_source','public.external_literal_group_scopes_ready',
+                'public.external_literal_groups_ready'], ARRAY['r','r','v','v','v'],
+          ARRAY['public.sync_external_literal_groups()', 'public.reset_external_literal_groups()',
+                'public.external_literal_group_document(uuid,text)',
+                'public.apply_external_literal_group_deltas(text,public.external_literal_group_delta[])',
+                'public.change_external_literal_group(text,uuid,public.external_literal_group_delta[])',
+                'public.begin_external_literal_groups(text,uuid)', 'public.step_external_literal_groups(text,uuid,integer)',
+                'public.disable_external_literal_groups(text,uuid)', 'public.cleanup_external_literal_groups(text,uuid,integer)'],
+          ARRAY['trigger','trigger','text','boolean','void','text','text','text','integer'], 2)
+    ) expected(created_at, hash, relations, kinds, functions, results, definer_count) LOOP
+        entries := 0;
+        matches := 0;
+        later_entry := false;
+        IF to_regclass('drizzle.__drizzle_migrations') IS NOT NULL THEN
+            SELECT count(*) FILTER (WHERE created_at=migration.created_at),
+                   count(*) FILTER (WHERE created_at=migration.created_at AND hash=migration.hash),
+                   coalesce(bool_or(created_at>migration.created_at), false)
+              INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
+        END IF;
+        IF entries=0 AND NOT later_entry
+           AND NOT EXISTS (SELECT FROM unnest(migration.relations) AS r(name) WHERE to_regclass(r.name) IS NOT NULL)
+           AND NOT EXISTS (SELECT FROM unnest(migration.functions) AS f(name) WHERE to_regprocedure(f.name) IS NOT NULL) THEN
+            CONTINUE;
+        END IF;
+        IF entries<>1 OR matches<>1 OR EXISTS (
+            SELECT FROM unnest(migration.relations, migration.kinds) AS r(name, kind)
+            LEFT JOIN pg_class c ON c.oid=to_regclass(r.name)
+            WHERE c.relowner IS DISTINCT FROM owner_oid OR c.relkind::text IS DISTINCT FROM r.kind
+        ) THEN
+            RAISE EXCEPTION 'Supplier catalog ACL recovery ledger, relations, or owner mismatch';
+        END IF;
+        IF EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+                   AND (backend_type='client backend' OR backend_type IS NULL)) THEN
+            RAISE EXCEPTION 'Supplier catalog ACL recovery requires an isolated database without application sessions';
+        END IF;
+        SELECT oid INTO restricted FROM pg_roles WHERE rolname::text=restriction AND NOT rolsuper;
+        IF restricted IS NULL OR restricted=owner_oid OR pg_has_role(restricted,owner_oid,'MEMBER') THEN
+            RAISE EXCEPTION 'Supplier catalog ACL recovery requires a distinct existing restricted role';
+        END IF;
+        FOR function_spec IN
+            SELECT name, ordinal FROM unnest(migration.functions) WITH ORDINALITY AS f(name, ordinal)
+        LOOP
+            signature := to_regprocedure(function_spec.name);
+            IF NOT EXISTS (
+                SELECT FROM pg_proc WHERE oid=signature AND proowner=owner_oid
+                 AND prolang=(SELECT oid FROM pg_language WHERE lanname=CASE
+                     WHEN migration.created_at=1794182400068 AND function_spec.ordinal=3 THEN 'sql' ELSE 'plpgsql' END)
+                 AND prosecdef=(function_spec.ordinal<=migration.definer_count)
+                 AND prorettype=to_regtype(migration.results[function_spec.ordinal])
+                 AND CASE WHEN migration.definer_count>0 THEN 'search_path=pg_catalog'=ANY(proconfig)
+                          ELSE 'search_path=pg_catalog, public'=ANY(proconfig) END
+            ) THEN
+                RAISE EXCEPTION 'Supplier catalog ACL recovery function, owner, or security mode mismatch';
+            END IF;
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', signature);
+            IF EXISTS (SELECT FROM pg_proc p
+                       CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                       WHERE p.oid=signature AND a.grantee=0 AND a.privilege_type='EXECUTE')
+               OR has_function_privilege(restricted,signature,'EXECUTE') THEN
+                RAISE EXCEPTION 'Supplier catalog ACL recovery retained prohibited EXECUTE';
+            END IF;
+        END LOOP;
+        IF migration.definer_count>0 AND EXISTS (
+            SELECT FROM (VALUES
+                (1794182400066, 'dictionary_member_insert','public.external_catalog_keyword_match', 2, 5),
+                (1794182400066, 'dictionary_member_delete','public.external_catalog_keyword_match', 2, 9),
+                (1794182400066, 'dictionary_member_update','public.external_catalog_keyword_match', 2, 17),
+                (1794182400066, 'dictionary_reset','public.external_catalog_keyword_match', 3, 32),
+                (1794182400066, 'dictionary_reset_en','public.external_catalog_keyword_match_en', 3, 32),
+                (1794182400066, 'dictionary_reset_ru','public.external_catalog_keyword_match_ru', 3, 32),
+                (1794182400066, 'dictionary_reset_state','public.external_catalog_keyword_match_state', 3, 17),
+                (1794182400066, 'dictionary_reset_state_delete','public.external_catalog_keyword_match_state', 3, 40),
+                (1794182400068, 'literal_groups_insert','public.external_catalog_keyword_match', 1, 5),
+                (1794182400068, 'literal_groups_delete','public.external_catalog_keyword_match', 1, 9),
+                (1794182400068, 'literal_groups_update','public.external_catalog_keyword_match', 1, 17),
+                (1794182400068, 'literal_groups_zh_insert','public.external_catalog_keyword_match_zh', 1, 5),
+                (1794182400068, 'literal_groups_zh_delete','public.external_catalog_keyword_match_zh', 1, 9),
+                (1794182400068, 'literal_groups_zh_update','public.external_catalog_keyword_match_zh', 1, 17),
+                (1794182400068, 'literal_groups_reset','public.external_catalog_keyword_match', 2, 32),
+                (1794182400068, 'literal_groups_reset_en','public.external_catalog_keyword_match_en', 2, 32),
+                (1794182400068, 'literal_groups_reset_ru','public.external_catalog_keyword_match_ru', 2, 32),
+                (1794182400068, 'literal_groups_reset_zh','public.external_catalog_keyword_match_zh', 2, 32),
+                (1794182400068, 'literal_groups_reset_source','public.external_catalog_keyword_match_state', 2, 17),
+                (1794182400068, 'literal_groups_reset_source_delete','public.external_catalog_keyword_match_state', 2, 40),
+                (1794182400068, 'literal_groups_reset_zh_source','public.external_catalog_keyword_match_zh_state', 2, 17),
+                (1794182400068, 'literal_groups_reset_zh_source_delete','public.external_catalog_keyword_match_zh_state', 2, 40)
+            ) required(created_at, name, relation, function_ordinal, events)
+            WHERE required.created_at=migration.created_at AND NOT EXISTS (
+                SELECT FROM pg_trigger t WHERE t.tgname::text=required.name
+                 AND t.tgrelid=to_regclass(required.relation) AND NOT t.tgisinternal
+                 AND t.tgparentid=0 AND t.tgenabled='O' AND t.tgtype=required.events
+                 AND t.tgfoid=to_regprocedure(migration.functions[required.function_ordinal])
+            )
+        ) THEN
+            RAISE EXCEPTION 'Supplier catalog ACL recovery sync or reset triggers mismatch';
+        END IF;
+        IF migration.definer_count>0 AND NOT EXISTS (
+            SELECT FROM pg_trigger t
+             WHERE NOT t.tgisinternal AND t.tgparentid=0 AND t.tgenabled='A' AND t.tgtype=34
+               AND t.tgfoid=to_regprocedure('public.reject_external_dictionary_truncate()')
+               AND CASE WHEN migration.created_at=1794182400066
+                   THEN t.tgname='dictionary_members_truncated'
+                        AND t.tgrelid=to_regclass('public.external_dictionary_members')
+                   ELSE t.tgname='literal_groups_no_truncate'
+                        AND t.tgrelid=to_regclass('public.external_literal_groups') END
+        ) THEN
+            RAISE EXCEPTION 'Supplier catalog ACL recovery truncate guard mismatch';
+        END IF;
+        IF migration.created_at=1794182400068 THEN
+            REVOKE ALL ON public.external_literal_groups, public.external_literal_group_state,
+                public.external_literal_group_source FROM PUBLIC;
+        END IF;
+    END LOOP;
+END
+$supplier_restore$;
+
 DO $staff_restore$
 DECLARE
     migration constant bigint := 1794182400067;

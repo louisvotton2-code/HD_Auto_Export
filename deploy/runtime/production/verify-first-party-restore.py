@@ -15,7 +15,8 @@ import subprocess
 import tarfile
 
 from first_party_data import (
-    BACKUP_SCHEMA_SQL, DICTIONARY_PROJECTION_TABLES, MARKET_PROJECTION_TABLES, NOTE_MEDIA_TABLE, SCOPE,
+    BACKUP_SCHEMA_SQL, DICTIONARY_PROJECTION_TABLES, LITERAL_GROUP_PROJECTION_TABLES, MARKET_PROJECTION_TABLES,
+    NOTE_MEDIA_TABLE, SCOPE,
     VARIANT_PROJECTION_TABLES, analytics_restore_retention_sql, backup_schema, fingerprint_sql,
     restore_staff_catalog_acl,
 )
@@ -26,6 +27,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 MARKET_PROJECTION_MIGRATION = 1794182400058
 VARIANT_PROJECTION_MIGRATION = 1794182400065
 DICTIONARY_PROJECTION_MIGRATION = 1794182400066
+LITERAL_GROUP_PROJECTION_MIGRATION = 1794182400068
 
 
 def safety_sql(note_media):
@@ -137,6 +139,8 @@ def verify_empty_market_projection(read):
 def verify_empty_catalog_projections(read):
     verify_empty_supplier_projection(read, VARIANT_PROJECTION_MIGRATION, VARIANT_PROJECTION_TABLES, 'variant')
     verify_empty_supplier_projection(read, DICTIONARY_PROJECTION_MIGRATION, DICTIONARY_PROJECTION_TABLES, 'dictionary')
+    verify_empty_supplier_projection(
+        read, LITERAL_GROUP_PROJECTION_MIGRATION, LITERAL_GROUP_PROJECTION_TABLES, 'literal group')
 
 
 def verify_database(point, container, user, manifest, *, staff_catalog_restricted_role=None):
