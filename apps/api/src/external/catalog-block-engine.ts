@@ -8,6 +8,11 @@ import type {
   BlockMeta, BlockPutResult, BlockQueryContext, BlockQueryResult, BlockRef, BlockSourceRow
 } from './catalog-block-types.js';
 export type * from './catalog-block-types.js';
+import {
+  catalogBlockImageLimit, dollarOrders, factOrders, readDollarImage, readDollarTag, readFactImage,
+  requireImage, writeDollarImage, writeFactImage
+} from './catalog-block-image.js';
+export {catalogBlockImageMeta} from './catalog-block-image.js';
 
 const locales: readonly BlockLocale[] = ['zh', 'en', 'ru'];
 const maxRows = 1024, maxBlocks = 4096, maxDocBytes = 8192;
@@ -22,7 +27,7 @@ type FxRate = { tag: string | null; n?: bigint; d?: bigint };
 type Estimate = { bytes: number; buildBytes: number; textBytes: number; dimensionBytes: number; vocabulary: Map<string, number> };
 type Packed = {
   key: string; version: string; epoch: string; policy: string; n: number; first?: string; last?: string;
-  bytes: number; payloadBytes: number; fx: string | null; names: Buffer; nameOffsets: Uint32Array; text: Buffer; off: Uint32Array; ids: Buffer;
+  bytes: number; payloadBytes: number; fx: string | null; factsDigest?: string; sideBytes?: number; names: Buffer; nameOffsets: Uint32Array; text: Buffer; off: Uint32Array; ids: Buffer;
   stamp: BigInt64Array; cny: BigInt64Array; usd: BigInt64Array; miles: Int32Array; year: Int32Array;
   make: Uint16Array; model: Uint16Array; order: Partial<Record<Order, Uint16Array>>;
 };
@@ -318,6 +323,70 @@ function prepareOverlay(blocks: Packed[], manifest: BlockManifest, ctx: BlockQue
   return { removed, current: pack(meta, source.rows, conversion, size, [p.sort]) };
 }
 
+// File validation and ranking share the same exact comparator as query-time merging.
+// The fixed byte lengths and strict total order prove a complete permutation without a second sort.
+function verifyOrders(block: Packed, options: readonly Order[]) {
+  for (const key of options) {
+    const positions = block.order[key];
+    requireImage(positions?.length === block.n, 'Missing rank');
+    for (let i = 0; i < positions.length; i++) {
+      const at = positions[i]!;
+      requireImage(at < block.n && (!i || compare(block,positions[i-1]!,block,at,key) < 0), 'Invalid rank');
+    }
+  }
+}
+const emptyAmounts = new BigInt64Array(0);
+function fromFacts(meta: BlockMeta, facts: Buffer): Packed {
+  const {fields, digest} = readFactImage(facts,meta);
+  const block: Packed = {...meta, ...fields, fx:null, usd:emptyAmounts, factsDigest:digest,
+    n:meta.rows, bytes:facts.length+8192, payloadBytes:facts.length};
+  if (block.n) { block.first = formatId(block,0); block.last = formatId(block,block.n-1); }
+  verifyOrders(block,factOrders);
+  return block;
+}
+function withDollars(block: Packed, quote: BlockFx, file: Buffer): Packed {
+  const fx = rate(quote);
+  requireImage(block.factsDigest && fx?.n && fx.tag, 'Missing exchange rate or facts');
+  const replacement = readDollarImage(file,block.n,block.factsDigest,fx.tag);
+  for (let i = 0; i < block.n; i++)
+    requireImage(replacement.usd[i] === minorUsd(block.cny[i]!,fx), 'Inconsistent dollar price');
+  const delta = file.length - (block.sideBytes ?? 0);
+  const next: Packed = {...block, fx:fx.tag, usd:replacement.usd, sideBytes:file.length,
+    bytes:block.bytes+delta, payloadBytes:block.payloadBytes+delta,
+    order:{...block.order, usd_asc:replacement.usd_asc, usd_desc:replacement.usd_desc}};
+  verifyOrders(next,dollarOrders);
+  return next;
+}
+/** The maintenance writer owns source rows. An FX change never rebuilds these columns. */
+export function encodeCatalogBlock(meta: BlockMeta, rows: readonly BlockSourceRow[]): Buffer {
+  requireImage(header(meta) && blockRef(meta) && Array.isArray(rows) && rows.length === meta.rows, 'Invalid writer block');
+  const size = estimate(rows);
+  requireImage(size && size.buildBytes <= 24*1024*1024, 'Invalid or oversized writer input');
+  const b = pack(meta,rows,{tag:null},size,factOrders);
+  return writeFactImage(meta,{...b, order:{newest:b.order.newest!, mileage_asc:b.order.mileage_asc!,
+    year_desc:b.order.year_desc!, cny_asc:b.order.cny_asc!, cny_desc:b.order.cny_desc!}});
+}
+export function encodeCatalogBlockFx(meta: BlockMeta, facts: Buffer, quote: NonNullable<BlockFx>): Buffer {
+  const b = fromFacts(meta,facts), fx = rate(quote);
+  requireImage(fx?.tag && fx.n && b.factsDigest, 'Missing exchange rate');
+  b.usd = BigInt64Array.from(b.cny,amount => minorUsd(amount,fx));
+  const makeOrder = (key: Order) => Uint16Array.from({length:b.n},(_,i) => i).sort((i,j) => compare(b,i,b,j,key));
+  return writeDollarImage(b.n,b.factsDigest,fx.tag,{usd:b.usd,usd_asc:makeOrder('usd_asc'),usd_desc:makeOrder('usd_desc')});
+}
+export function catalogBlockImageFx(sidecar: Buffer): NonNullable<BlockFx> {
+  const tag = readDollarTag(sidecar), value: unknown = JSON.parse(tag);
+  requireImage(Array.isArray(value) && value.length === 2 && typeof value[0] === 'string' && typeof value[1] === 'string', 'Invalid FX tag');
+  const fx = {version:value[0],rateCnyPerUsd:value[1]};
+  requireImage(rate(fx)?.tag === tag, 'Invalid FX tag');
+  return fx;
+}
+export function catalogBlockFxImageMatches(meta: BlockMeta, facts: Buffer, fx: NonNullable<BlockFx>, sidecar: Buffer): boolean {
+  try {
+    withDollars(fromFacts(meta,facts),fx,sidecar);
+    return true;
+  } catch { return false; }
+}
+
 /** maxBytes includes conservatively charged metadata. maxBuildBytes covers ONE actively building block. */
 export class BlockCatalog {
   #blocks = new Map<string, Packed>();
@@ -349,12 +418,46 @@ export class BlockCatalog {
     this.#bytes += block.bytes - (previous?.bytes ?? 0);
     return { status: 'stored', bytes: block.bytes };
   }
+  /** Install owned and byte-bounded images. A failed validation preserves the previous entry. */
+  putPacked(meta: BlockMeta, facts: Buffer, fx: BlockFx = null, sidecar: Buffer | null = null): BlockPutResult {
+    if (!this.#max || !this.#build) return deny('disabled');
+    if (!header(meta) || !blockRef(meta) || !Buffer.isBuffer(facts) ||
+        (sidecar !== null && !Buffer.isBuffer(sidecar))) return deny('invalid-image');
+    const key = keyOf(meta.locale,meta.key), previous = this.#blocks.get(key);
+    if (!previous && this.#blocks.size >= maxBlocks) return deny('block-limit');
+    const size = facts.length + (sidecar?.length ?? 0) + 8192;
+    if (size > this.#build || this.#bytes + size > this.#max) return deny('memory-budget');
+    try {
+      const base = fromFacts(meta,facts);
+      const next = sidecar === null ? base : withDollars(base,fx,sidecar);
+      this.#blocks.set(key,next);
+      this.#bytes += next.bytes - (previous?.bytes ?? 0);
+      return {status:'stored', bytes:next.bytes};
+    } catch { return deny('invalid-image'); }
+  }
+  /** Replace at most 12 bytes/row plus header. Retired FX storage is budgeted until the swap. */
+  putPackedFx(meta: BlockMeta, fx: NonNullable<BlockFx>, sidecar: Buffer): BlockPutResult {
+    if (!this.#max || !this.#build) return deny('disabled');
+    if (!header(meta) || !blockRef(meta) || !Buffer.isBuffer(sidecar) || sidecar.length > catalogBlockImageLimit)
+      return deny('invalid-image');
+    const key = keyOf(meta.locale,meta.key), before = this.#blocks.get(key);
+    if (!before?.factsDigest || before.version !== meta.version || before.epoch !== meta.epoch ||
+        before.policy !== meta.policy || before.n !== meta.rows) return deny('version');
+    if (sidecar.length > this.#build || this.#bytes + sidecar.length > this.#max) return deny('memory-budget');
+    try {
+      const next = withDollars(before,fx,sidecar);
+      this.#blocks.set(key,next);
+      this.#bytes += next.bytes - before.bytes;
+      return {status:'stored', bytes:next.bytes};
+    } catch { return deny('invalid-image'); }
+  }
   remove(locale: BlockLocale, key: string) {
     const id = keyOf(locale, key), b = this.#blocks.get(id);
     if (!b) return false;
     this.#bytes -= b.bytes; return this.#blocks.delete(id);
   }
   clear() { this.#blocks.clear(); this.#bytes = 0; }
+  get residentBytes(): number { return this.#bytes; }
   footprint() {
     const empty = (): Usage => ({ blocks: 0, rows: 0, bytes: 0, payloadBytes: 0 });
     const byLocale = { zh: empty(), en: empty(), ru: empty() };
@@ -385,7 +488,8 @@ export class BlockCatalog {
       const b = this.#blocks.get(keyOf(manifest.locale, ref.key));
       if (!b || b.epoch !== manifest.epoch || b.policy !== manifest.policy ||
           b.version !== ref.version || b.n !== ref.rows) return deny('version');
-      if (p.useFx && p.tag !== b.fx) return deny('fx-version');
+      // A transaction overlay computes its own USD values, including the first row of an empty bucket.
+      if (p.useFx && b.n > 0 && p.tag !== b.fx) return deny('fx-version');
       if (b.first && b.first <= last) return deny('uuid-ranges');
       if (b.last) last = b.last;
       checked.push(b);

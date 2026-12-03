@@ -6,8 +6,10 @@ import path from 'node:path';
 import test from 'node:test';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
-import {maxBlockFileBytes, readBlockFile} from '../src/external/catalog-block-files.js';
+import {blockPolicy,maxBlockFileBytes,prepareBlockFile,readCatalogBlockImages,writeBlockFile} from '../src/external/catalog-block-files.js';
+import {catalogBlockFxImageMatches,encodeCatalogBlock} from '../src/external/catalog-block-engine.js';
 import {hasBlockDiskBudget, maintainCatalogBlocks, parseBlockCommand} from '../src/external/catalog-block-maintenance.js';
+import {seedSyntheticFx} from '../src/external/fx.js';
 
 test('maintenance accepts an explicit epoch and a bounded non-wrapping bucket range', () => {
   const epoch=randomUUID();
@@ -19,10 +21,12 @@ test('maintenance accepts an explicit epoch and a bounded non-wrapping bucket ra
   }
   assert.throws(()=>parseBlockCommand(['enable','--expected-epoch','absent']));
   assert.throws(()=>parseBlockCommand([...args,'--count','1']));
+  assert.deepEqual(parseBlockCommand(args.with(0,'plan-dirty').with(6,'1023')),
+    {action:'plan-dirty',expected:epoch,locale:'en',start:1023,count:32});
 });
 
 test('disk guard reserves space for atomic replacement before testing physical thresholds', () => {
-  const total=1_000_000_000n,temp=BigInt(maxBlockFileBytes);
+  const total=1_000_000_000n,temp=BigInt(2*maxBlockFileBytes+256*1024);
   assert.equal(hasBlockDiskBudget(total,300_000_000n+temp,1n,70),false);
   assert.equal(hasBlockDiskBudget(total,300_000_001n+temp,1n,70),true);
   assert.equal(hasBlockDiskBudget(total,300_000_000n+temp,300_000_001n,80),false);
@@ -33,7 +37,7 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
   const url=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   if(!['postgres:','postgresql:'].includes(url.protocol)||url.hostname!=='127.0.0.1'||
       url.pathname!=='/postgres'||url.search||url.hash)throw Error('Expected local maintenance PostgreSQL');
-  const maintenance=createDatabase(url.href,1),name='hd_block_cli_'+randomBytes(8).toString('hex');
+  const maintenance=createDatabase(url.href,1),name='hd_ext_scale_block_cli_'+randomBytes(8).toString('hex');
   url.pathname='/'+name;
   const db=createDatabase(url.href,2);
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'hd-block-maintenance-'));
@@ -55,12 +59,13 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
     const enabled=await run('enable','--expected-epoch',initial.epoch);
     assert.ok('epoch' in enabled && enabled.epoch && 'enabled' in enabled && enabled.enabled);
     const epoch=enabled.epoch;
+    await writeBlockFile(root,{meta:{key:'000',locale:'en',epoch,policy:blockPolicy,version:'initial/initial',rows:0},rows:[]});
     const expectRange=(status:string,start:number,count:number,updatedBuckets:number[],currentBuckets:number[],
       dirtyBuckets:number[],nextBucket:number|null)=>({status,epoch,locale:'en',startBucket:start,
         count,updatedBuckets,currentBuckets,dirtyBuckets,nextBucket});
     assert.deepEqual(await range('plan',epoch,0,2),expectRange('complete',0,2,[],[],[0,1],2));
     assert.deepEqual(await range('refresh',epoch,0,2),expectRange('complete',0,2,[0,1],[],[0,1],2));
-    const file=path.join(root,'en','000.block');
+    const file=path.join(root,'en','000.facts');
     const firstInode=(await fs.stat(file,{bigint:true})).ino;
     assert.deepEqual(await range('refresh',epoch,0,2),expectRange('complete',0,2,[],[0,1],[],2));
     assert.equal((await fs.stat(file,{bigint:true})).ino,firstInode);
@@ -81,10 +86,49 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
     assert.deepEqual(await range('refresh',epoch,0,2),expectRange('disk_guard',0,2,[],[],[],0));
     available=600_000_000n;
     assert.deepEqual(await range('refresh',epoch,0,2),expectRange('complete',0,2,[0],[1],[0],2));
-    assert.deepEqual((await readBlockFile(root,'en','000')).rows.map(row=>[row.id,row.priceCny]),[[id,'7.05']]);
+    const expected=await db.transaction(async tx=>{
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
+      return prepareBlockFile(tx,'en',0);
+    });
+    assert.deepEqual(expected.rows.map(row=>[row.id,row.priceCny]),[[id,'7.05']]);
+    const packed=encodeCatalogBlock(expected.meta,expected.rows);
+    assert.deepEqual((await readCatalogBlockImages(root,'en','000')).facts,packed);
     await fs.writeFile(file,'incomplete synthetic file');
     assert.deepEqual(await range('refresh',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
-    assert.deepEqual((await readBlockFile(root,'en','000')).rows.map(row=>row.id),[id]);
+    assert.deepEqual((await readCatalogBlockImages(root,'en','000')).facts,packed);
+
+    const factsInode=(await fs.stat(file,{bigint:true})).ino;
+    const quote=(await seedSyntheticFx(db,'a')).quote;
+    assert.deepEqual(await range('plan-dirty',epoch,0,1),{status:'complete',epoch,locale:'en',dirtyBuckets:[],fxBuckets:[0],scanned:1,nextBucket:1});
+    // Repricing must not depend on any source extraction. Disable the
+    // extractor in this disposable database until both FX versions are tested.
+    const args='(text,integer,uuid,integer)';
+    await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
+    try{
+      assert.deepEqual(await range('refresh-fx',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      let images=await readCatalogBlockImages(root,'en','000');
+      assert.ok(images.fx && catalogBlockFxImageMatches(images.meta,images.facts,
+        {version:quote.version,rateCnyPerUsd:quote.rates.CNY!},images.fx));
+      const oldFx=images.fx;
+      assert.deepEqual(await range('refresh-fx',epoch,0,1),expectRange('complete',0,1,[],[0],[],1));
+      const newer=(await seedSyntheticFx(db,'b')).quote;
+      assert.deepEqual(await range('refresh-fx',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      images=await readCatalogBlockImages(root,'en','000');
+      const newFx={version:newer.version,rateCnyPerUsd:newer.rates.CNY!};
+      assert.ok(images.fx && catalogBlockFxImageMatches(images.meta,images.facts,newFx,images.fx));
+      assert.equal(catalogBlockFxImageMatches(images.meta,images.facts,newFx,oldFx),false);
+      assert.deepEqual(images.facts,packed);
+      assert.equal((await fs.stat(file,{bigint:true})).ino,factsInode);
+      await fs.unlink(path.join(root,'en','000.usd'));
+      assert.deepEqual(await range('plan-dirty',epoch,0,1),{status:'complete',epoch,locale:'en',dirtyBuckets:[],fxBuckets:[0],scanned:1,nextBucket:1});
+      await seedSyntheticFx(db,'expired');
+      assert.equal((await range('refresh-fx',epoch,0,1)).status,'fx_unavailable');
+      await fs.writeFile(path.join(root,'en','.packed-maintenance-v1'),'broken');
+      assert.deepEqual(await range('plan-dirty',epoch,0,1),{status:'complete',epoch,locale:'en',dirtyBuckets:[0],fxBuckets:[],scanned:1,nextBucket:1});
+      assert.deepEqual(await range('refresh',epoch,0,1),expectRange('complete',0,1,[],[0],[],1));
+    }finally{
+      await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');
+    }
 
     const holder=await db.pool.connect();
     try {

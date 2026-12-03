@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import test from 'node:test';
+import {Worker} from 'node:worker_threads';
+import {CatalogBlockControl} from '../src/external/catalog-block-control.js';
+import type {BlockLocale,BlockMeta} from '../src/external/catalog-block-types.js';
+
+const fixture=`
+  const {parentPort:port,workerData}=require('node:worker_threads');
+  const blocks=new Map();
+  const tasks=[], releases=[];
+  const counts=new Int32Array(workerData.counter);
+  const residentBytes=()=>[...blocks.values()].reduce((n,b)=>n+b.byteLength,0);
+  const reply=(id,result)=>port.postMessage({id,result,residentBytes:residentBytes()});
+  const store=(m)=>{
+    const meta=m.meta??{locale:m.locale,key:m.key,epoch:'e',policy:'p',version:'v',rows:1};
+    blocks.set(meta.locale+meta.key,Buffer.alloc(4096,0xd1));
+    reply(m.id,{status:'stored',meta,residentBytes:residentBytes()});
+  };
+  const confirm=(m)=>{
+    for(const k of blocks.keys())if(k.startsWith(m.locale))blocks.delete(k);
+    const result={status:'released',locale:m.locale,remainingBlocks:0,residentBytes:residentBytes()};
+    if(workerData.mode==='wrong-locale')result.locale='zh';
+    if(workerData.mode==='still-present')result.remainingBlocks=1;
+    if(workerData.mode==='bad-bytes')result.residentBytes=-1;
+    reply(m.id,result);
+  };
+  port.on('message',m=>{
+    if(m.directive==='confirm')return confirm(releases.shift());
+    if(m.directive==='finish')return tasks.splice(0).forEach(store);
+    if(m.directive==='crash')throw new Error('synthetic worker failure');
+    if(m.action==='release'){
+      Atomics.add(counts,0,1);
+      if(workerData.mode==='hold'||workerData.mode==='missing')releases.push(m);
+      else confirm(m);
+    }else if(m.action==='loadFx'||m.key.startsWith('h'))tasks.push(m);
+    else store(m);
+  });
+  port.postMessage('ready');
+`;
+
+async function start(mode='normal',releaseTimeoutMs=1000) {
+  const counter=new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
+  const worker=new Worker(fixture,{eval:true,execArgv:[],workerData:{mode,counter}});
+  await once(worker,'message');
+  let room=true;
+  const stamps=new Set<BlockLocale>(['en','ru','zh']);
+  const invalidations:Array<BlockLocale|undefined>=[];
+  const control=new CatalogBlockControl(worker,{releaseTimeoutMs,hasHeadroom:()=>room,onInvalidate:locale=>{
+    invalidations.push(locale);
+    if(locale)stamps.delete(locale);else stamps.clear();
+  }});
+  const exited=new Promise<number>(resolve=>worker.once('exit',resolve));
+  const put=(locale:BlockLocale,key:string,ms=1000,signal?:AbortSignal)=>control.send({action:'load',locale,key},ms,signal);
+  return {worker,control,counter:new Int32Array(counter),put,stamps,invalidations,exited,deny:()=>{room=false;}};
+}
+
+test('eviction is delivered without headroom and retains the other language',async t=>{
+  const f=await start();t.after(()=>f.control.close().then(()=>{}));
+  assert.equal((await f.put('en','001')).status,'stored');
+  assert.equal((await f.put('ru','001')).status,'stored');
+  assert.equal(f.control.metrics().residentBytes,8192);
+  f.deny();
+  assert.deepEqual(await f.put('ru','002'),{status:'fallback',reason:'capacity'});
+  assert.deepEqual(await f.control.releaseLocale('en'),{status:'released',locale:'en',remainingBlocks:0,residentBytes:4096});
+  assert.deepEqual([...f.stamps],['ru','zh']);
+  assert.equal(f.counter[0],1);
+  assert.equal(f.control.metrics().peakResidentBytes,8192);
+  assert.equal(f.control.metrics().residentBytes,4096);
+  assert.deepEqual(await f.put('en','001'),{status:'fallback',reason:'released-locale'});
+});
+
+test('four deadline/abort callers retain their slots while the separate control lane evicts and coalesces',async t=>{
+  const f=await start('hold');t.after(()=>f.control.close().then(()=>{}));
+  await f.put('en','001');
+  const ac=new AbortController();
+  const calls=[f.put('ru','h1',1000,ac.signal),f.put('ru','h2',10),f.put('ru','h3',10),f.put('ru','h4',10)];
+  ac.abort();
+  assert.deepEqual(await Promise.all(calls),['aborted','deadline','deadline','deadline'].map(reason=>({status:'fallback',reason})));
+  assert.equal(f.control.pendingCount,4);
+  assert.deepEqual(await f.put('ru','001'),{status:'fallback',reason:'capacity'});
+  f.deny();
+  const en=f.control.releaseLocale('en');
+  assert.equal(f.control.releaseLocale('en'),en);
+  const zh=f.control.releaseLocale('zh');
+  assert.equal(f.control.metrics().releaseInFlight,'en');
+  assert.equal(f.control.metrics().waitingReleases,1);
+  f.worker.postMessage({directive:'confirm'});
+  assert.equal((await en).status,'released');
+  assert.equal(f.control.metrics().releaseInFlight,'zh');
+  f.worker.postMessage({directive:'confirm'});
+  assert.equal((await zh).status,'released');
+  assert.equal(f.counter[0],2);assert.equal(f.control.pendingCount,4);
+  const finished=new Promise<void>(resolve=>{
+    let count=0;
+    const listener=()=>{if(++count===4){f.worker.off('message',listener);resolve();}};
+    f.worker.on('message',listener);
+  });
+  f.worker.postMessage({directive:'finish'});await finished;
+  assert.equal(f.control.pendingCount,0);
+});
+
+for(const mode of ['missing','wrong-locale','still-present','bad-bytes']) {
+  test('unproven release ('+mode+') returns only after real thread termination and clears all stamps',async t=>{
+    const f=await start(mode,mode==='missing'?80:1000);t.after(()=>f.control.close().then(()=>{}));
+    await f.put('en','001');await f.put('ru','001');
+    const result=await f.control.releaseLocale('en');
+    assert.equal(result.status,'terminated');
+    assert.equal(f.worker.threadId,-1);
+    assert.equal(result.exitCode,await f.exited);
+    assert.deepEqual([...f.stamps],[]);
+    assert.deepEqual(f.invalidations,['en',undefined]);
+    const metrics=f.control.metrics();
+    assert.equal(metrics.confirmedReleases,0);
+    assert.equal(metrics.pendingCount,0);assert.equal(metrics.terminated,true);assert.equal(metrics.residentBytes,0);
+    assert.equal(metrics.terminationReason,mode==='missing'?'release-deadline':'invalid-release-ack');
+    assert.equal(f.counter[0],1);
+    assert.deepEqual(await f.control.releaseLocale('ru'),result);
+    assert.deepEqual(await f.put('zh','001'),{status:'fallback',reason:'worker-stopped'});
+  });
+}
+
+test('an accepted FX load cannot repopulate a confirmed released locale',async t=>{
+  const f=await start();t.after(()=>f.control.close().then(()=>{}));
+  const meta:BlockMeta={key:'001',locale:'en',epoch:'e',policy:'p',version:'v',rows:1};
+  const fx=f.control.send({action:'loadFx',meta},1000);
+  const en=f.control.releaseLocale('en');
+  assert.deepEqual(await fx,{status:'fallback',reason:'released-locale'});
+  assert.equal((await en).status,'released');
+  assert.deepEqual(await f.control.send({action:'loadFx',meta},1000),{status:'fallback',reason:'released-locale'});
+  // Emulate a defective loader that installs data after acknowledging eviction.
+  f.worker.postMessage({directive:'finish'});
+  await f.exited;
+  const stopped=await f.control.close();
+  assert.equal(stopped.status,'terminated');assert.equal(stopped.reason,'stored-after-release');
+  assert.equal(f.worker.threadId,-1);assert.equal(f.stamps.size,0);
+});
+
+test('an unexpected worker error invalidates all languages and settles outstanding work',async t=>{
+  const f=await start('hold');t.after(()=>f.control.close().then(()=>{}));
+  const pending=f.put('zh','h1');
+  const evict=f.control.releaseLocale('en');
+  f.worker.postMessage({directive:'crash'});
+  assert.deepEqual(await pending,{status:'fallback',reason:'worker-stopped'});
+  assert.equal((await evict).status,'terminated');
+  assert.equal(f.worker.threadId,-1);assert.equal(f.stamps.size,0);assert.equal(f.control.metrics().terminationReason,'worker-error');
+});

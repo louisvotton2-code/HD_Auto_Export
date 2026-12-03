@@ -10,7 +10,7 @@ import { buildApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { createDatabase } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { blockCount, blockKey, blockPolicy, prepareBlockFile, writeBlockFile } from '../src/external/catalog-block-files.js';
+import { blockCount, blockKey, blockPolicy, prepareBlockFile, readCatalogBlockImages, writeCatalogBlockFx, writeCatalogBlockImages } from '../src/external/catalog-block-files.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { applyFormalCandidate } from '../src/external/store.js';
 
@@ -28,7 +28,7 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     await admin.pool.query('CREATE DATABASE "'+name+'"');
     created=true;
     await migrateDatabase(db);
-    await seedSyntheticFx(db,'a');
+    const {quote}=await seedSyntheticFx(db,'a');
     const actor={id:'block-http-actor',requestId:randomUUID()};
     await db.pool.query("INSERT INTO staff(id,name,email,role,banned) VALUES($1,'Test','block-http@example.invalid','admin',false)",[actor.id]);
     const base=makeExternalCandidateFixture();
@@ -46,6 +46,7 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     await apply(1,'upsert','70000');
     const {rows:[{epoch}]}=await db.pool.query(`SELECT public.set_catalog_block_tracking(epoch,true) AS epoch
       FROM public.external_catalog_read_block_state WHERE singleton`);
+    let activeBucket='';
     await db.transaction(async tx=>{
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       await tx.query('LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
@@ -54,12 +55,13 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
       const {rows:occupied}=await tx.query<{bucket:number}>(
         'SELECT DISTINCT public.catalog_read_block_bucket(listing_id) AS bucket FROM public.external_catalog_filter');
       assert.equal(occupied.length,1);
+      activeBucket=blockKey(occupied[0]!.bucket);
       for(let i=0;i<blockCount;i+=16)
         await Promise.all(Array.from({length:16},async(_,j)=>{
           const b=i+j;
           const file=occupied[0]!.bucket===b?await prepareBlockFile(tx,'en',b):
             {meta:{epoch,policy:blockPolicy,locale:'en' as const,key:blockKey(b),version:'initial/initial',rows:0},rows:[]};
-          await writeBlockFile(root,file);
+          await writeCatalogBlockImages(root,file,{version:quote!.version,rateCnyPerUsd:quote!.rates.CNY!});
         }));
     });
     const config=readConfig({NODE_ENV:'test',DATABASE_URL:addr.href,AUTH_SECRET:randomBytes(32).toString('hex'),
@@ -82,14 +84,35 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     };
     assert.equal((await cards('Touring','10000')).length,1);
     assert.equal((await stats()).hits,1);
+    const preparedFiles=(await stats()).fileLoads;
+    assert.equal(preparedFiles,blockCount);
     await apply(2,'upsert','77000');
     assert.equal((await cards('ouring','10000')).length,0);
     assert.equal((await stats()).overlayHits,1);
+    await delay(1100);
+    for(const word of ['tour','ring','hatch']) assert.equal((await cards(word,'11000')).length,1);
+    await delay(100);
+    assert.equal((await stats()).fileLoads,preparedFiles,'reads of dirty vehicles do not reload unchanged files');
+    const fxBefore=await db.pool.query('SELECT as_of FROM public_fx_quote WHERE id=1');
+    const {quote:nextQuote}=await seedSyntheticFx(db,'b');
+    const fxAfter=await db.pool.query('SELECT as_of FROM public_fx_quote WHERE id=1');
+    assert.deepEqual(fxAfter.rows,fxBefore.rows,'these are genuine different prices with the same provider time');
+    assert.equal((await cards('synthetic','9700')).length,1);
+    await seedSyntheticFx(db,'a');
+    assert.equal((await cards('ynthetic','9700')).length,0);
+    await delay(100);
+    assert.equal((await stats()).fileLoads,preparedFiles,'price views cannot schedule file reads on a quote change');
+    const image=await readCatalogBlockImages(root,'en',activeBucket,false);
+    await writeCatalogBlockFx(root,image.meta,image.facts,{version:nextQuote!.version,rateCnyPerUsd:nextQuote!.rates.CNY!});
+    const end=Date.now()+3000;
+    while(!(await stats()).fxLoads && Date.now()<end)await delay(50);
+    assert.equal((await stats()).fxLoads,1,'the published attachment can reload independently');
+    assert.equal((await stats()).fileLoads,preparedFiles+1);
     await apply(3,'withdraw','');
     assert.equal((await cards('HATCH','12000')).length,0);
     // A second change to the same bucket can exceed the one-step delta.
     // The resulting SQL fallback still returns the exact public snapshot.
-    assert.equal((await stats()).attempts,3);
+    assert.equal((await stats()).attempts,8);
   } finally {
     await app?.app.close();
     await db.close();

@@ -41,6 +41,8 @@ const Env = z.object({
   PUBLIC_CATALOG_BLOCK_ROOT: z.string().max(1024).refine(path.isAbsolute).optional(),
   PUBLIC_CATALOG_BLOCK_MAX_MIB: z.coerce.number().int().min(0).max(384).default(0),
   PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB: z.coerce.number().int().min(0).max(1_048_576).default(0),
+  PUBLIC_CATALOG_BLOCK_HOST_SLOTS: z.enum(['1','2']).default('2'),
+  PUBLIC_CATALOG_BLOCK_LOCALES: z.string().regex(/^(?:zh|en|ru)(?:,(?:zh|en|ru)){0,2}$/).default('zh,en,ru'),
   PUBLIC_BROWSE_CACHE_ENABLED: z.enum(['false','true']).default('false'),
   HD_BROWSE_GENERATION_FILE: z.string().max(1024).refine(path.isAbsolute).optional(),
   PUBLIC_CACHE_NAMESPACE: z.string().regex(/^hd:catalog:[a-z0-9-]{1,48}$/).default('hd:catalog:production'),
@@ -227,8 +229,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, options: {runti
     publicKeywordTermPostings:e.PUBLIC_KEYWORD_TERM_POSTINGS==='true',
     publicLiteralGroups:e.PUBLIC_LITERAL_GROUPS==='true',
     catalogBlocks:e.PUBLIC_CATALOG_BLOCK_ROOT && e.PUBLIC_CATALOG_BLOCK_MAX_MIB>0 &&
-      e.PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB>=2*(e.PUBLIC_CATALOG_BLOCK_MAX_MIB+64)
-      ? {root:e.PUBLIC_CATALOG_BLOCK_ROOT,maxBytes:e.PUBLIC_CATALOG_BLOCK_MAX_MIB*1_048_576} : undefined,
+      e.PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB>=Number(e.PUBLIC_CATALOG_BLOCK_HOST_SLOTS)*(e.PUBLIC_CATALOG_BLOCK_MAX_MIB+64)
+      ? {root:e.PUBLIC_CATALOG_BLOCK_ROOT,maxBytes:e.PUBLIC_CATALOG_BLOCK_MAX_MIB*1_048_576,
+        locales:[...new Set(e.PUBLIC_CATALOG_BLOCK_LOCALES.split(',') as Array<'zh'|'en'|'ru'>)]} : undefined,
     publicBrowseCacheEnabled:e.PUBLIC_BROWSE_CACHE_ENABLED==='true',publicBrowseGenerationFile:e.HD_BROWSE_GENERATION_FILE,
     mediaRoot: path.resolve(e.MEDIA_ROOT), mediaDelivery: e.MEDIA_DELIVERY, poolMax: e.DB_POOL_MAX,
     trustProxy: parseTrustProxy(e.TRUST_PROXY), externalCatalog, externalScale,
