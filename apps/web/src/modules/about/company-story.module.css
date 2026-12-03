@@ -1,0 +1,102 @@
+.chapter {
+  background: #111311;
+  color: #faf3ea;
+}
+
+.scene {
+  isolation: isolate;
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  min-height: clamp(29rem, 72svh, 46rem);
+  margin-inline: auto;
+  overflow: hidden;
+  background: #202421;
+}
+
+.backdrop { position: absolute; inset: 0; }
+
+.scene video,
+.scene .poster {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 52%;
+}
+
+.scene::after {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  content: '';
+  background:
+    linear-gradient(0deg, #111311f7, #10121052 48%, transparent 76%),
+    linear-gradient(90deg, #101210c7, #10121085 30%, transparent 72%);
+}
+
+.text {
+  position: relative;
+  z-index: 1;
+  width: min(calc(100% - 2 * var(--gutter)), 1320px);
+  padding-block: 7rem clamp(1.75rem, 4.2vw, 4.5rem);
+  margin-inline: auto;
+}
+
+.text h2 {
+  max-width: 15ch;
+  margin: 0;
+  color: #fff9f1;
+  font-size: clamp(2.75rem, 5.7vw, 6rem);
+  font-weight: 650;
+  line-height: 1.02;
+  letter-spacing: -.05em;
+  text-wrap: balance;
+}
+
+.text p {
+  max-width: 49ch;
+  margin: clamp(1rem, 2.2vw, 1.9rem) 0 0;
+  color: #f4efe8;
+  font-size: clamp(1rem, 1.3vw, 1.2rem);
+  line-height: 1.6;
+}
+
+.text address {
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
+  margin-top: 1.1rem;
+  color: #e5d4c4;
+  font-size: .9rem;
+  font-style: normal;
+  line-height: 1.45;
+}
+
+.text address svg { align-self: flex-start; flex: none; margin-top: .1rem; }
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: min(calc(100% - 2 * var(--gutter)), 1320px);
+  margin: 0 auto;
+  padding: clamp(1.25rem, 3.2vw, 3rem) 0 clamp(2rem, 5vw, 4.5rem);
+  border-top: 1px solid #e7d9c92e;
+}
+
+.facts > div { display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: .55rem; }
+.facts > div + div { padding-inline-start: clamp(.6rem, 2.9vw, 3rem); border-inline-start: 1px solid #e7d9c933; }
+.facts dt { color: #d6ccbf; font-size: clamp(.72rem, 1.05vw, 1rem); line-height: 1.4; }
+.facts dd { margin: 0; color: #f3dcc4; font-size: clamp(1.25rem, 3.7vw, 3.8rem); line-height: 1; letter-spacing: -.05em; white-space: nowrap; }
+.facts small { font-size: .46em; letter-spacing: 0; }
+
+@media (max-width: 720px) {
+  .scene { min-height: clamp(32rem, 74svh, 42rem); }
+  .scene::after {
+    background: linear-gradient(0deg, #111311 0%, #101210ed 19%, #101210a8 48%, #10121015 74%);
+  }
+  .text { padding-block: 12.5rem 1.75rem; }
+  .text h2 { max-width: 14ch; font-size: clamp(2.4rem, 9vw, 4rem); }
+  .text p { max-width: 44ch; font-size: 1rem; }
+  .facts { grid-template-columns: .8fr 1.05fr 1.15fr; }
+  .facts dd { font-size: clamp(1.08rem, 5.6vw, 2.4rem); }
+}
