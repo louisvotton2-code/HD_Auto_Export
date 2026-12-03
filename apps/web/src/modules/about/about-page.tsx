@@ -1,19 +1,30 @@
 import Image from 'next/image';
-import type { CSSProperties } from 'react';
 import { getTranslations } from 'next-intl/server';
 import type { Locale } from '@/i18n/routing';
 import { siteConfig } from '@/shared/config/site';
+import { siteAssetUrl } from '@/shared/config/site-asset';
 import { Icon } from '@/shared/ui/icon';
 import { NavigationLink } from '@/shared/ui/navigation-link';
 import { AboutMotion } from './about-motion';
+import { AboutPlaybackProvider } from './about-playback';
+import { CompanyStory } from './company-story';
+import { getAboutVideos } from './about-video-list';
 import { CompanyFilm } from './company-film';
 import { getAboutContent } from './content';
 import styles from './about.module.css';
+import showroomPhoto from './media/showroom-selection.webp?site-asset';
+import inspectionPhoto from './media/on-site-inspection.webp?site-asset';
+import registrationPhoto from './media/export-registration.webp?site-asset';
 
-const journeyImages = ['showroom', 'inspection', 'registration'] as const;
+const journeyImages = [
+  siteAssetUrl(showroomPhoto),
+  siteAssetUrl(inspectionPhoto),
+  siteAssetUrl(registrationPhoto),
+] as const;
 
 export async function AboutPage({ locale }: { locale: Locale }) {
   const copy = getAboutContent(locale);
+  const videos = getAboutVideos(locale);
   const contacts = await getTranslations({ locale, namespace: 'Contacts' });
   const formatArea = new Intl.NumberFormat(locale);
   const stats = [
@@ -24,60 +35,10 @@ export async function AboutPage({ locale }: { locale: Locale }) {
 
   return (
     <AboutMotion className={styles.page}>
-      <section className={styles.hero} aria-labelledby="about-title" data-about-hero>
-        <div className={styles.heroMedia} aria-hidden="true">
-          <Image
-            src="/media/about/export-terminal.webp"
-            alt=""
-            fill
-            preload
-            sizes="100vw"
-            className={styles.heroImage}
-          />
-        </div>
-        <div className={styles.heroLight} aria-hidden="true" />
-        <div className={`${styles.wrap} ${styles.heroContent}`}>
-          <p className={styles.eyebrow}>{copy.location}</p>
-          <h1 id="about-title">
-            <span><span>{copy.headline[0]}</span></span>{' '}
-            <span><em>{copy.headline[1]}</em></span>
-          </h1>
-          <p className={styles.heroIntro}>{copy.introduction}</p>
-          <a href="#about-film" className={styles.heroFilm}>
-            <span className={styles.playIcon}><Icon name="play" size={20} /></span>
-            <span>{copy.watchFilm}</span>
-          </a>
-        </div>
-        <div className={`${styles.wrap} ${styles.heroTrack}`}>
-          <a href="#about-journey"><Icon name="chevron" size={17} />{copy.exploreJourney}</a>
-          <div className={styles.trackLine} aria-hidden="true" />
-        </div>
-      </section>
-
-      <section id="about-film" className={styles.screening} aria-labelledby="about-story-title">
-        <div className={`${styles.wrap} ${styles.story}`}>
-          <div className={styles.storyCopy}>
-            <p className={styles.eyebrow}>{copy.filmLabel}</p>
-            <h2 id="about-story-title">{copy.storyTitle}</h2>
-            <p>{copy.storyBody}</p>
-            <address><Icon name="pin" size={17} />{contacts('addressValue')}</address>
-          </div>
-          <figure className={styles.film}>
-            <CompanyFilm label={copy.playFilm} />
-            <figcaption>{copy.filmCaption}</figcaption>
-          </figure>
-        </div>
-        <div className={styles.wrap}>
-          <dl className={styles.stats}>
-            {stats.map(({ value, unit, label }) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>{value}{unit && <small> {unit}</small>}</dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-      </section>
+      <AboutPlaybackProvider key={locale}>
+        <CompanyFilm main={videos.main} shorts={videos.shorts} heading={siteConfig.name} copy={copy} />
+        <CompanyStory copy={copy} address={contacts('addressValue')} stats={stats} />
+      </AboutPlaybackProvider>
 
       <section id="about-journey" className={`${styles.wrap} ${styles.journey}`} aria-labelledby="about-journey-title">
         <header className={styles.journeyHeader}>
@@ -86,25 +47,17 @@ export async function AboutPage({ locale }: { locale: Locale }) {
         </header>
         <ol className={styles.scenes} role="list">
           {copy.services.map(({ title, text, imageAlt }, index) => (
-            <li
-              key={title}
-              className={styles.scene}
-              style={{ '--scene-index': index } as CSSProperties}
-              data-about-reveal
-            >
+            <li key={title} className={styles.scene} data-about-reveal>
               <div className={styles.sceneMedia}>
                 <Image
-                  src={`/media/about/journey-${journeyImages[index]}.webp`}
+                  src={journeyImages[index]}
                   alt={imageAlt}
                   fill
-                  sizes="(max-width: 760px) 92vw, (max-width: 1440px) 90vw, 1320px"
+                  sizes="(max-width: 760px) 90vw, (max-width: 1440px) 30vw, 440px"
                   className={styles.sceneImage}
                 />
               </div>
               <div className={styles.sceneCopy}>
-                <span className={styles.sceneIndex} aria-hidden="true">
-                  0{index + 1} <span>/ 0{copy.services.length}</span>
-                </span>
                 <h3>{title}</h3>
                 <p>{text}</p>
               </div>
@@ -119,10 +72,10 @@ export async function AboutPage({ locale }: { locale: Locale }) {
           <p>{copy.contactBody}</p>
         </div>
         <div className={styles.actions}>
-          <a href={siteConfig.contacts.whatsapp.href} className={styles.primary} data-analytics-contact="whatsapp">
-            {copy.contactAction}<Icon name="diagonal" size={17} />
+          <a href="#contact-title" className={styles.primary}>
+            {copy.contactAction}<Icon name="chevron" size={17} />
           </a>
-          <NavigationLink href="/cars/" className={styles.secondary}>
+          <NavigationLink href="/cars/#top" className={styles.secondary}>
             {copy.catalogAction}<Icon name="arrow" size={17} />
           </NavigationLink>
         </div>

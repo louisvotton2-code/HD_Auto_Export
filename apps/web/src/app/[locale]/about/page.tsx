@@ -4,6 +4,7 @@ import { setRequestLocale } from 'next-intl/server';
 import { notFound } from 'next/navigation';
 import { routing } from '@/i18n/routing';
 import { AboutPage } from '@/modules/about/about-page';
+import { companyFilmCover } from '@/modules/about/about-video-list';
 import { getAboutContent } from '@/modules/about/content';
 import { pageMetadata, publicPageSchema } from '@/shared/lib/page-seo';
 import { JsonLd } from '@/shared/ui/json-ld';
@@ -15,7 +16,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   if (!hasLocale(routing.locales, locale)) return {};
   const copy = getAboutContent(locale);
   return pageMetadata({ locale, path: '/about/', title: copy.metaTitle, description: copy.metaDescription,
-    image: { src: '/media/about/company-film.webp' } });
+    image: { src: companyFilmCover } });
 }
 
 export default async function AboutRoute({ params }: Props) {
