@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { hasLocale, useLocale, useTranslations } from 'next-intl';
 import { useSearchParams } from 'next/navigation';
 import { usePathname } from '@/i18n/navigation';
@@ -48,12 +48,13 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
   const locale = useLocale();
   const t = useTranslations();
   const pathname = usePathname();
+  const route = `${locale}:${pathname}`;
+  const previousRoute = useRef(route);
   const [scrolled, setScrolled] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const menuButton = useRef<HTMLElement>(null);
   const mobileMenu = useRef<HTMLDetailsElement>(null);
   const languageMenu = useRef<HTMLDetailsElement>(null);
-  const scrollHomeOnNavigation = useRef(false);
+  const scrollOnNavigation = useRef<'/' | '/cars' | null>(null);
   const activeLanguage = hasLocale(routing.locales, locale) ? locale : routing.defaultLocale;
   const calculatorActive = pathname === '/calculator' || pathname.startsWith('/calculator/');
   const carsActive = pathname === '/cars' || pathname.startsWith('/cars/');
@@ -63,6 +64,13 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
   const languagePath = `${pathname.replace(/\/$/, '')}/`;
   const marketActive = languagePath === marketPath;
 
+  const closeMenu = useCallback(() => {
+    const menu = mobileMenu.current;
+    if (!menu?.open) return;
+    if (menu.contains(document.activeElement)) menuButton.current?.focus({ preventScroll: true });
+    menu.open = false;
+  }, []);
+
   useEffect(() => {
     const update = () => setScrolled(window.scrollY > 16);
     update();
@@ -71,29 +79,31 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    setMenuOpen(false);
-    if (mobileMenu.current) mobileMenu.current.open = false;
+    // The native menu may already be open when the client first hydrates.
+    if (previousRoute.current === route) return;
+    previousRoute.current = route;
+    closeMenu();
     if (languageMenu.current) languageMenu.current.open = false;
-  }, [pathname, locale]);
+  }, [route, closeMenu]);
 
   useLayoutEffect(() => {
-    if (!scrollHomeOnNavigation.current) return;
-    scrollHomeOnNavigation.current = false;
-    if (pathname === '/') scrollToTop();
+    const destination = scrollOnNavigation.current;
+    if (!destination) return;
+    scrollOnNavigation.current = null;
+    if (destination === (pathname.replace(/\/$/, '') || '/')) scrollToTop();
   }, [pathname, locale]);
-
-  function closeMenu() {
-    setMenuOpen(false);
-    if (mobileMenu.current) mobileMenu.current.open = false;
-  }
 
   const navigationLinks = (
     <>
       <Link
         href="/cars/"
+        scroll={pathname !== '/'}
         className={carsActive ? 'nav-active' : undefined}
         aria-current={carsActive ? 'page' : undefined}
         onClick={closeMenu}
+        onNavigate={() => {
+          if (pathname === '/') scrollOnNavigation.current = '/cars';
+        }}
       >
         {t('Nav.vehicles')}
       </Link>
@@ -142,10 +152,9 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
   return (
     <header
       className={`site-header hd-header ${styles.header}`}
-      data-scrolled={scrolled || menuOpen}
+      data-scrolled={scrolled}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
-          if (menuOpen) menuButton.current?.focus();
           closeMenu();
           if (languageMenu.current) languageMenu.current.open = false;
         }
@@ -171,7 +180,7 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
               if (hash) window.requestAnimationFrame(scrollToTop);
             } else {
               // Scroll after the destination commits so the departed page retains its position.
-              scrollHomeOnNavigation.current = true;
+              scrollOnNavigation.current = '/';
             }
           }}
         >
@@ -214,7 +223,6 @@ export function SiteHeader({ favoriteAction }: { favoriteAction?: ReactNode }) {
           <details
             ref={mobileMenu}
             className={styles.mobileMenu}
-            onToggle={(event) => setMenuOpen(event.currentTarget.open)}
           >
             <summary
               ref={menuButton}
