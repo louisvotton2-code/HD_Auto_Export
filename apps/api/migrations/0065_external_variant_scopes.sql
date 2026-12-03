@@ -159,7 +159,18 @@ CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_catalog_searc
 CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_catalog FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_variant_scopes();
 CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_vehicle_extras FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_variant_scopes();
 CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_listing_overrides FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_variant_scopes();
-CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_variant_members FOR EACH STATEMENT EXECUTE FUNCTION public.invalidate_external_variant_scopes();
+-- A repeatable-read request may have selected its ready scope but not yet
+-- opened the members relation. TRUNCATE would empty that older snapshot too.
+-- DELETE in the disabled scope's bounded cleanup preserves its visible tuples.
+CREATE FUNCTION public.reject_external_variant_member_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'Disable the variant scope and use bounded cleanup to remove members' USING ERRCODE='55000';
+END
+$$;
+CREATE TRIGGER variant_truncate BEFORE TRUNCATE ON public.external_variant_members
+  FOR EACH STATEMENT EXECUTE FUNCTION public.reject_external_variant_member_truncate();
+ALTER TABLE public.external_variant_members ENABLE ALWAYS TRIGGER variant_truncate;
 --> statement-breakpoint
 -- One action per short transaction. All writers of the five source inputs and
 -- this range walk share the catalogue writer lock, including direct SQL updates.

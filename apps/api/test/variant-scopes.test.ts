@@ -5,6 +5,7 @@ import { makeExternalCandidateFixture } from '@hd/contracts/fixtures';
 import { PublicFilterQuerySchema } from '@hd/contracts/public';
 import { createDatabase } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
+import { externalFacets } from '../src/external/catalog.js';
 import { InventoryService } from '../src/vehicles/service.js';
 import { applyFormalCandidate } from '../src/external/store.js';
 
@@ -111,7 +112,46 @@ test('variant projection verifies both directions and follows live names, moves,
   assert.deepEqual(await inventory.filters(query), current);
   await db.pool.query('DELETE FROM external_variant_members WHERE listing_id=$1', [orphan]);
   assert.equal(await scopes('step', next, 128), 'ready');
-  await db.pool.query('TRUNCATE external_variant_members');
+  const canonical = (rows: Awaited<ReturnType<typeof externalFacets>>) => rows.sort((a, b) =>
+    a.kind.localeCompare(b.kind) || String(a.id).localeCompare(String(b.id)));
+  const expected = canonical(await externalFacets(db.pool, query));
+  assert.equal(expected.filter(row => row.kind === 'trim').reduce((n,row) => n + row.count, 0), 3);
+  await db.transaction(async reader => {
+    await reader.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    // Match the API's first statement. It has opened the scope table, but
+    // has not yet taken any relation lock on the members it is about to read.
+    const ready = await reader.query("SELECT generation,pg_backend_pid() AS pid FROM external_variant_scopes WHERE phase='ready'");
+    assert.equal(ready.rows[0]?.generation, next);
+    const writer = await db.pool.connect();
+    try {
+      assert.notEqual((await writer.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, ready.rows[0].pid);
+      await writer.query("SET statement_timeout='1200ms'");
+      const truncateMembers = async () => {
+        try { await writer.query('TRUNCATE external_variant_members'); return null; }
+        catch (error) { return (error as { code?: string }).code; }
+      };
+      const readyTruncateCode = await truncateMembers();
+      const action = (name: string) => writer.query('SELECT maintain_external_variant_scope($1,$2,$3,$4,2)',
+        [name, query.make, query.model, next]);
+      await action('disable');
+      const disabledTruncateCode = await truncateMembers();
+      await action('cleanup');
+      await action('cleanup');
+      assert.equal((await writer.query('SELECT FROM external_variant_members')).rowCount, 0);
+      assert.deepEqual(canonical(await externalFacets(reader, query)), expected,
+        'A reader that saw the ready generation must retain every member across cleanup');
+      assert.equal(readyTruncateCode, '55000');
+      assert.equal(disabledTruncateCode, '55000');
+    } finally {
+      try { await writer.query('RESET statement_timeout'); }
+      finally { writer.release(); }
+    }
+  });
   assert.equal((await db.pool.query('SELECT phase FROM external_variant_scopes')).rows[0].phase, 'disabled');
   assert.deepEqual(await inventory.filters(query), current);
+  const last = randomUUID();
+  await scopes('start', last);
+  await db.pool.query('TRUNCATE external_vehicle_extras');
+  assert.equal((await db.pool.query('SELECT phase FROM external_variant_scopes')).rows[0].phase, 'disabled');
+  await full();
 });
