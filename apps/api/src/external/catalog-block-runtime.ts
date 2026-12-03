@@ -206,9 +206,9 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
         if(address){
           this.overviewQueue.delete(address);
           const locale=address.slice(0,2) as BlockLocale,key=address.slice(3,6);
-          // Only existing bytes of an otherwise complete replica need a loss
-          // check. An unopened attachment keeps a bounded background retry.
-          if(this.stamps.get(locale)!.size===blockCount && this.overviewResident[locale].has(key)){
+          // Losing resident bytes also matters when only part of the language
+          // has loaded. Unopened attachments keep their bounded background retry.
+          if(this.overviewResident[locale].has(key)){
             await this.loadOverview(locale,key,true);
             if(this.control.active&&!headroom(0))await this.close();
           }else this.retryFile(address,'overview-admission');

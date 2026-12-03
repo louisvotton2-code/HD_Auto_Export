@@ -286,3 +286,26 @@ test('unloaded overview work deferred for headroom retries without another direc
   assert.equal(r.metrics().fileRetries,0);assert.equal(r.metrics().fileLoads,1);
   assert.equal((await query(r,[file.meta],true)).status,'hit');
 });
+
+test('soft pressure retires a missing attachment from a two-file language with no queued facts',async t=>{
+  const {root,start}=await setup(t,['en']);
+  const a=bucket('en'),b=bucket('en',1);
+  for(const f of [a,b])await writeCatalogBlockImages(root,f,fx);
+  const bytes=await attach(root,a.meta);await attach(root,b.meta);
+  const r=await start();
+  await until(()=>r.metrics().overviewFiles===2&&!r['loading']&&!r['scanning']);
+  assert.equal(r.metrics().loaded.en,2);assert.equal(r['queues'].size,0);
+  r['watchers'].get('en/overview')?.close();
+  const control=r['control']!,before=control.metrics().residentBytes!;
+  await fs.unlink(path.join(catalogBlockOverviewDirectory(root,'en'),'000.overview'));
+  const pressure=t.mock.method(process,'availableMemory',()=>68*1024*1024);
+  try{
+    r['overviewQueue'].add('en/000/overview');await r['drain']();
+    assert.equal(control.metrics().residentBytes,before-bytes.length);
+    assert.equal(control.metrics().confirmedOverviewReleases,1);
+    assert.equal(control.metrics().confirmedReleases,0);assert.ok(control.active);
+    assert.equal(r.metrics().loaded.en,2);assert.equal(r.metrics().overviewFiles,1);
+    assert.equal(r.metrics().fileRetries,0);assert.equal(r.metrics().overviewLoads,2);
+    assert.equal((await query(r,[a.meta,b.meta],false)).status,'hit');
+  }finally{pressure.mock.restore();}
+});
