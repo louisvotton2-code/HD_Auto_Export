@@ -10,7 +10,7 @@ type Message={id:number;action:'load';locale:BlockLocale;key:string}|
   {id:number;action:'loadOverview';meta:BlockMeta;token:string}|
   {id:number;action:'release';locale:BlockLocale}|
   {id:number;action:'releaseOverview';locale:BlockLocale;key:string|null}|
-  {id:number;action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:BlockQueryContext;expiresAt:number;executionMs?:number;abandoned?:Int32Array<SharedArrayBuffer>};
+  {id:number;action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:BlockQueryContext;expiresAt:number;executionMs?:number;abandoned?:Int32Array<SharedArrayBuffer>;completed?:Int32Array<SharedArrayBuffer>};
 const port=parentPort!;
 const {root,maxBytes,maxBuildBytes}=workerData as {root:string;maxBytes:number;maxBuildBytes:number};
 const store=new BlockCatalog({maxBytes,maxBuildBytes});
@@ -74,7 +74,12 @@ port.on('message',async(message:Message)=>{
       if(message.abandoned && Atomics.load(message.abandoned,0))return reply({status:'fallback',reason:'aborted'});
       const deadlineMs=Math.min(message.expiresAt-performance.timeOrigin,
         message.executionMs===undefined?Infinity:performance.now()+message.executionMs);
-      reply(store.query(message.manifest,message.query,{...message.options,deadlineMs}));
+      const result=store.query(message.manifest,message.query,{...message.options,deadlineMs});
+      if(message.completed && result.status==='hit'){
+        if(performance.now()>=deadlineMs)return reply({status:'fallback',reason:'deadline'});
+        Atomics.store(message.completed,0,1);
+      }
+      reply(result);
     }
   } catch {
     reply({status:'fallback',reason:'block-unavailable'});

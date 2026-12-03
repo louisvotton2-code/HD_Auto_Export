@@ -17,9 +17,11 @@ type OverviewReleaseAck = {status:'overview-released';locale:BlockLocale;key:str
 export type CatalogBlockRelease = ReleaseAck | Stopped;
 type ManagementResult=CatalogBlockRelease|OverviewReleaseAck;
 type Options = {hasHeadroom:()=>boolean;onInvalidate:(locale?:BlockLocale)=>void;onIdle?:()=>void;releaseTimeoutMs?:number};
-type Task = {action:CatalogBlockRequest['action'];queryDeadline?:number;locale:BlockLocale;key?:string;meta?:BlockMeta;token?:string;retirement?:Release;respond:(value:CatalogBlockReply)=>void};
+type Task = {action:CatalogBlockRequest['action'];queryDeadline?:number;completed?:Int32Array<SharedArrayBuffer>;locale:BlockLocale;key?:string;meta?:BlockMeta;token?:string;retirement?:Release;respond:(value:CatalogBlockReply)=>void};
 type Release = {id:number;scope:string;locale:BlockLocale;key?:string|null;confirmed?:boolean;done:Promise<ManagementResult>;resolve:(value:ManagementResult)=>void;timer:NodeJS.Timeout};
 
+// Covers delivery of a verified, finished foreground hit. Never part of its execution budget.
+const maxDeliveryMs=125;
 const fail=(reason:string)=>({status:'fallback' as const,reason});
 const bytes=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const token=(value:unknown):value is string=>typeof value==='string' && value.length<=100 && /^-?\d+(\/-?\d+){3}$/.test(value);
@@ -80,7 +82,7 @@ export class CatalogBlockControl {
       // asynchronous. Neither they nor a finished calculation buy extra time.
       let tail=now, ahead=0;
       for(const task of this.tasks.values()){
-        if(task.queryDeadline!==undefined && task.queryDeadline>now){
+        if(task.queryDeadline!==undefined && task.queryDeadline>now && (!task.completed || !Atomics.load(task.completed,0))){
           tail=Math.max(tail,task.queryDeadline);
           ahead++;
         }
@@ -89,6 +91,8 @@ export class CatalogBlockControl {
       if (ahead) abandoned=new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     }
 
+    const completed=foregroundUntil===undefined?undefined:new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    const receiveBy=Math.min(foregroundUntil??deadline,deadline+maxDeliveryMs);
     const id=++this.seq;
     return new Promise(resolve=>{
       // A caller-facing timeout/abort detaches that caller. The task still
@@ -100,20 +104,27 @@ export class CatalogBlockControl {
         if(abandoned) Atomics.store(abandoned,0,1);
         const task=this.tasks.get(id);
         if(task) delete task.queryDeadline; // Detached work keeps its slot, but grants no new waiting allowance.
-        if(foregroundUntil!==undefined && reply.status==='hit' && performance.now()>=(abandoned?deadline:foregroundUntil))
-          reply=fail('deadline');
+        if(completed && reply.status==='hit'){
+          const received=performance.now();
+          if(received>=receiveBy || (received>=deadline && !Atomics.load(completed,0))) reply=fail('deadline');
+        }
         clearTimeout(timer);
         signal?.removeEventListener('abort',abort);
         resolve(reply);
       };
       const abort=()=>respond(fail('aborted'));
-      const timer=setTimeout(()=>respond(fail('deadline')),Math.ceil(deadline-performance.now()));
+      const expire=()=>respond(fail('deadline'));
+      let timer=setTimeout(()=>{
+        const left=receiveBy-performance.now();
+        if(completed && left>0 && Atomics.load(completed,0)) timer=setTimeout(expire,Math.ceil(left));
+        else expire();
+      },Math.ceil(deadline-performance.now()));
       signal?.addEventListener('abort',abort,{once:true});
       const key=body.action==='query'?undefined:body.action==='load'?body.key:body.meta.key;
-      this.tasks.set(id,{action:body.action,queryDeadline:body.action==='query'?deadline:undefined,locale,key,respond,meta:'meta' in body?body.meta:undefined,
+      this.tasks.set(id,{action:body.action,queryDeadline:body.action==='query'?deadline:undefined,completed,locale,key,respond,meta:'meta' in body?body.meta:undefined,
         token:body.action==='loadOverview'?body.token:undefined});
       try {this.worker.postMessage({...body,id,expiresAt:performance.timeOrigin+deadline,
-        ...(abandoned?{executionMs:ms,abandoned}:{})});}
+        ...(abandoned?{executionMs:ms,abandoned}:{}),...(completed?{completed}:{})});}
       catch {this.tasks.delete(id);respond(fail('transfer'));}
     });
   }
