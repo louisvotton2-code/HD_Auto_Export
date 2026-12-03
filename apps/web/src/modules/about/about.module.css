@@ -79,6 +79,12 @@
   color: var(--cream);
   pointer-events: auto;
 }
+.mainPlayer[data-ready='false'][data-floating='false'] .playerBar {
+  position: absolute;
+  inset: 0 0 auto;
+  border-top: 0;
+  border-bottom: 1px solid #e9bb8b33;
+}
 .playerBar > span {
   overflow: hidden;
   font-size: .86rem;
