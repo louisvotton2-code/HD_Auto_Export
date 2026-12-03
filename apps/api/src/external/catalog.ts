@@ -516,14 +516,23 @@ export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
     && (query.page-1)*query.pageSize<=48;
 }
 
-type RegisteredKeywordTerm = { id: number; total: number };
+type RegisteredKeywordTerm = { id: number; total: number; dictionary?: true };
 export async function readRegisteredKeywordTerm(tx:Queryable,query:PublicVehicleQuery,mode:KeywordMatchMode):
 Promise<RegisteredKeywordTerm|undefined> {
   if ((mode!=='projection'&&mode!=='chinese-projection')||!isShallowNumberedCardPage(query)||!query.q||
     query.q.includes('\n')||externalInquiryNumber(query.q)||matches(query).structured) return undefined;
-  const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count::int AS total
-    FROM public.external_keyword_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
-  return term;
+  const {rows:[status]}=await tx.query<{id:number|null;total:number|null;dictionary:boolean}>(`SELECT existing.id,existing.total,
+    has_table_privilege(to_regclass('public.external_dictionary_terms_ready'),'SELECT')
+    AND has_table_privilege(to_regclass('public.external_dictionary_members'),'SELECT') AS dictionary
+    FROM (VALUES(1)) probe(n) LEFT JOIN LATERAL (
+      SELECT term_id AS id,member_count::int AS total FROM public.external_keyword_terms_ready
+      WHERE locale=$1 AND literal=lower($2)
+    ) existing ON true`,[query.locale,query.q]);
+  if (status?.id!=null && status.total!=null) return {id:status.id,total:status.total};
+  if (!status?.dictionary || mode!=='projection') return undefined;
+  const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count AS total
+    FROM public.external_dictionary_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
+  return term ? {...term,dictionary:true} : undefined;
 }
 
 export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
@@ -578,7 +587,7 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     SELECT * FROM external_catalog_filter WHERE listing_id=ANY($${values.push(selectedIds)}::uuid[])
   ), `:'';
   const matched=term
-    ? 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
+    ? `SELECT f.listing_id,f.published_at FROM public.${term.dictionary?'external_dictionary_members':'external_keyword_term_members'} f WHERE f.term_id=$2::integer`
     : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
       needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
   const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
