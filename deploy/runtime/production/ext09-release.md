@@ -24,11 +24,13 @@
 
 候选槽由原 `release-slots.py` 同时传 `--catalog-block-data-root`、`--catalog-block-max-mib`、`--catalog-block-host-spare-mib` 生成。根目录与维护 overlay 的 `CATALOG_BLOCK_DATA_ROOT` 一致。内存上限按每个 API 实测填写，宿主余额扣除双槽基础 RSS 峰值、其他负载及保留量后，至少覆盖「分块槽数 ×（单槽块上限 + 64 MiB）」。分块槽数默认 2。启用单槽预算前，逐一核对其他正在运行或可能自动恢复的槽。只有在每个槽的配置都明确关闭分块读取，或其服务已停止且不会自动启动，并确认内存余量由新槽独占时，才显式加 `--catalog-block-host-slots 1`。可用 `--catalog-block-locales zh,en,ru` 限制加载语种，省略仍加载三语。只修改新槽 API 的配置和只读挂载，现役、仍可回退的旧槽、官网和缓存侧车沿用原配置。未选用分块参数时继续使用原读取路径。
 
-维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
+维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`、`refresh-overview`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
 
 执行前沿用宿主操作锁、实际使用率及预计峰值保护，检查独立 I/O、备份租约和同步优先任务。填入已审核的 `CATALOG_BLOCK_MIN_FREE_BYTES` 及当前实际 `FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT`。容器内磁盘检查不能证明宿主 I/O、备份和预计峰值允许；每个维护小批次都服从上述准入与停线。预算计入候选与回退块文件、临时替换文件及其他在途作业。保持单同步进程。
 
-用 `status` 确认跟踪代次；需要首次开启时按该代次执行 `enable`。已启用的库使用原代次，避免使在用槽的分块失效。在通过准入的范围内按语种、代次和回执中的下一桶逐批生成。已有块时用 `plan-dirty` 区分事实与美元附件，分别交给 `refresh` 和 `refresh-fx`；后者只使用本库现有汇率，不访问供应商。接流前用候选私网 `/health/catalog-cache` 和代表查询确认载入、真实命中、回退和资源余量。无有效块时原查询继续，普通就绪检查不能证明分块已覆盖。回退用保存的原槽和原网关。要停用整库跟踪时先查当前代次，再按批准的停用动作执行；数据库内的开关对各槽共同生效，保留迁移和文件供复核。
+用 `status` 确认跟踪代次；需要首次开启时按该代次执行 `enable`。已启用的库使用原代次，避免使在用槽的分块失效。在通过准入的范围内按语种、代次和回执中的下一桶逐批生成。已有块时用 `plan-dirty` 区分事实与美元附件，分别交给 `refresh` 和 `refresh-fx`；后者只使用本库现有汇率，不访问供应商。候选私网 `/health/catalog-cache` 只反映内部检查。接流前在实际候选上核对当前正式汇率、适用语种和有报价桶的 FX 附件，并保留代表性美元价格范围首查的真实分块采纳、回退和资源余量证据。概览还须核真实同快照的逐项结果。无有效块时原查询继续。回退用保存的原槽和原网关。要停用整库跟踪时先查当前代次，再按批准的停用动作执行；数据库内的开关对各槽共同生效，保留迁移和文件供复核。
+
+每语种事实和美元附件就绪后，用同一 epoch 的 `refresh-overview --expected-epoch <已核代次> --locale <语种> --start-bucket <下一桶> --count 8` 首次生成概览附件。临时或长期路径都置于该版分块根的 `overview`，生产沿用经过核准的数据盘与其只读 API 挂载。首建走原发布锁、备份锁与每批容量/独立 I/O 保护；单独保留三语下一桶，完整原生回执核对后推进。已登记语种的普通 `refresh` 会维护更新事实对应的概览。若回执有 `overviewPendingBuckets`，其事实和美元可能已完成，记下实际待修桶，恢复空间后按原代次只对这些桶执行 `refresh-overview`。概览未准备、缺失或绑定变化时，由原筛选查询继续提供结果。回退先按保存槽位恢复流量，原事实和汇率文件仍可使用，概览附件保留用于核对。
 
 ## 可选的内网首页缓存
 

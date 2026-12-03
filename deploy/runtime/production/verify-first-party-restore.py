@@ -205,6 +205,13 @@ def check(point, container, user, finalize=False, *, staff_catalog_restricted_ro
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                  and not info.st_mode & 0o077, 'Unexpected backup lock')
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if point.parent.resolve() == Path('/srv/hd-auto/backups/ext07'):
+                try:
+                    Path('/srv/hd-auto/data/catalog-block-refresh-control/inflight.json').lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise RuntimeError('Catalog maintenance launch needs explicit reconciliation')
         manifest, manifest_hash = load_point(point, runtime)
         state = None
         captured_proof = None

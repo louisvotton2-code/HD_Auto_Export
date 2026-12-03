@@ -30,6 +30,14 @@ def main():
     mode.add_argument('--release-gate', action='store_true')
     args = parser.parse_args()
     if args.system_disk or args.release_gate:
+        maintenance_inflight = False
+        if args.release_gate:
+            try:
+                Path('/srv/hd-auto/data/catalog-block-refresh-control/inflight.json').lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                maintenance_inflight = True
         fs = os.statvfs('/')
         disk = classify(fs.f_blocks*fs.f_frsize, fs.f_bavail*fs.f_frsize, 75, 80)
         over_release_limit = disk.pop('pauseHeavyWork')
@@ -37,8 +45,10 @@ def main():
         disk.update(event='hd_auto.system_disk', blockRelease=over_release_limit,
                     asOf=time.time(), includesReservedSpace=True)
         if args.release_gate:
+            if maintenance_inflight:
+                disk.update(blockRelease=True, catalogMaintenanceInFlight=True)
             print(json.dumps(disk))
-            return int(over_release_limit)
+            return int(disk['blockRelease'])
         if os.getuid() != 0 or (ROOT/'staging').stat().st_dev == Path('/').stat().st_dev:
             raise ValueError('System disk alert state requires the mounted production staging directory')
         write_alert(disk, ROOT/'staging/ext07/system-disk-alert.json')

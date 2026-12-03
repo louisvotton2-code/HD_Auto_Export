@@ -1,0 +1,21 @@
+[Unit]
+Description=HD Auto bounded catalog block refresh
+ConditionPathExists=/etc/hd-auto/catalog-block-refresh.enabled
+RequiresMountsFor=/srv/hd-auto/data /srv/hd-auto/staging /srv/hd-auto/releases /srv/hd-auto/backups/ext07
+After=docker.service hd-auto-ext07-backup.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/hd-auto/releases/catalog-block-refresh
+ExecStart=/usr/bin/python3 /srv/hd-auto/releases/catalog-block-refresh/catalog-block-refresh-host.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+CPUQuota=25%
+MemoryMax=128M
+TasksMax=32
+TimeoutStartSec=320
+KillMode=control-group

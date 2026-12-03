@@ -505,6 +505,13 @@ def main():
     backup_root.mkdir(mode=0o700, exist_ok=True)
     lock = (backup_root/'routine.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # Compose can outlive its detached launcher; only positive Docker exit/removal clears this fence.
+    try:
+        Path('/srv/hd-auto/data/catalog-block-refresh-control/inflight.json').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError('Catalog maintenance launch needs explicit reconciliation')
     require_no_incomplete_points(backup_root, backup_scope=backup_scope,
                                  retain_for_restore=args.retain_for_restore, database=config['database'])
     point_name = args.kind+'-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')

@@ -201,7 +201,7 @@ test('catalog-block maintenance is a fixed program with its own private one-shot
   assert.throws(() => checkWorkerMode(profile, workerInvocation(['full-sync', 'serve'])));
   const range = ['--expected-epoch', 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
     '--locale', 'ru', '--start-bucket', '5', '--count', '2'];
-  for (const command of ['plan-dirty', 'refresh-fx']) {
+  for (const command of ['plan-dirty', 'refresh-fx', 'refresh-overview']) {
     const fixed = workerInvocation(['catalog-block', command, ...range]);
     assert.deepEqual(fixed.argv, ['dist/external/catalog-block-maintenance.js', command, ...range]);
     assert.doesNotThrow(() => checkWorkerMode(profile, fixed));
