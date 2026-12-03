@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { PublicVehicleQuerySchema, type PublicVehicleQuery } from '@hd/contracts/public';
 import { projectUsdPrice } from '../vehicles/usd-price.js';
 import {
-  BlockCatalog, type BlockFx, type BlockHeader, type BlockManifest, type BlockQueryContext,
+  BlockCatalog, catalogBlockImageFx, catalogBlockFxImageMatches, catalogBlockImageMeta, encodeCatalogBlock, encodeCatalogBlockFx, type BlockFx, type BlockHeader, type BlockManifest, type BlockQueryContext,
   type BlockQueryResult, type BlockRef, type BlockSourceRow
 } from './catalog-block-engine.js';
 import type { FxQuote } from './fx.js';
@@ -176,4 +177,110 @@ test('a bounded transaction overlay replaces old hits before counting and global
   }
   fallback(store.query({...manifest,epoch:'replacement'},q,{...ctx,overlay:{ids,rows:current}}),'version');
   fallback(store.query(manifest,q,{...ctx,deadlineMs:0,overlay:{ids,rows:current}}),'deadline');
+});
+
+test('fact and FX files reproduce exact ranks, totals and shallow pages, including a replacement exchange', () => {
+  const meta={...header,version:'4/8',key:'000',rows:source.length}, manifest={...header,blocks:[meta]};
+  const facts=encodeCatalogBlock(meta,source), original=encodeCatalogBlockFx(meta,facts,fx);
+  const newFx={version:'fx-2',rateCnyPerUsd:'6.121500001'}, replacement=encodeCatalogBlockFx(meta,facts,newFx);
+  const store=open();
+  assert.deepEqual(catalogBlockImageMeta(facts,{locale:'zh',key:'000'}),meta);
+  assert.throws(()=>catalogBlockImageMeta(facts,{locale:'en',key:'000'}));
+  assert.equal(store.putPacked(meta,facts).status,'stored');
+  const price=publicQuery({sort:'price_asc',priceView:'usd'}), newest=publicQuery({sort:'newest',priceView:'usd'});
+  fallback(store.query(manifest,price,context(price)),'fx-version');
+  assert.deepEqual(store.query(manifest,newest,context(newest)),ordinary(source,newest,context(newest)));
+  assert.equal(catalogBlockFxImageMatches(meta,facts,newFx,original),false);
+  assert.equal(store.putPackedFx(meta,newFx,original).status,'fallback');
+  for (const [quote,attachment] of [[fx,original],[newFx,replacement]] as const) {
+    assert.deepEqual(catalogBlockImageFx(attachment),quote);
+    assert.equal(catalogBlockFxImageMatches(meta,facts,quote,attachment),true);
+    assert.equal(store.putPackedFx(meta,quote,attachment).status,'stored');
+    assert.equal(store.footprint().byLocale.zh.payloadBytes,facts.length+attachment.length);
+    for(const sort of ['newest','mileage_asc','year_desc','price_asc','price_desc'] as const) {
+      for(const page of [1,2,3]) for(const word of ['car','宝马','%_','no matches']) {
+        const q=publicQuery({q:word,sort,page,priceView:'usd'}),ctx=context(q,quote);
+        assert.deepEqual(store.query(manifest,q,ctx),ordinary(source,q,ctx));
+      }
+    }
+  }
+  const boundary=publicQuery({priceView:'usd',priceMin:'0.00',priceMax:'0.04',priceCurrency:'USD',sort:'price_asc'});
+  assert.deepEqual(store.query(manifest,boundary,context(boundary,newFx)),ordinary(source,boundary,context(boundary,newFx)));
+});
+
+test('corrupt, unordered, truncated or rehashed malformed blocks leave the loaded revision usable',()=>{
+  const rows=source.slice(0,12),meta={...header,key:'00a',version:'1',rows:rows.length};
+  const good=encodeCatalogBlock(meta,rows),side=encodeCatalogBlockFx(meta,good,fx),store=open();
+  const owned=(src:Buffer)=>{const buf=Buffer.allocUnsafeSlow(src.length);src.copy(buf);return buf;};
+  const resign=(buf:Buffer)=>{createHash('sha256').update(buf.subarray(0,-32)).digest().copy(buf,buf.length-32);return buf;};
+  assert.equal(store.putPacked(meta,good,fx,side).status,'stored');
+  const baseline=store.footprint(),h=good.readUInt32LE(8);
+  assert.equal(store.residentBytes,baseline.residentBytes);
+  const info=JSON.parse(good.toString('utf8',16,16+h)) as {sizes:number[]};
+  const align=(v:number)=>Math.ceil(v/8)*8, offsets=align(align(16+h)+info.sizes[0]!);
+  const wrongOffset=owned(good);wrongOffset.writeUInt32LE(1,offsets+4);
+  const duplicateRank=owned(good);duplicateRank.writeUInt16LE(duplicateRank.readUInt16LE(duplicateRank.length-36),duplicateRank.length-34);
+  const badRank=owned(good);badRank.writeUInt16LE(65535,badRank.length-34);
+  const idx=align(offsets+4*(rows.length+1)),duplicateId=owned(good);duplicateId.copy(duplicateId,idx+16,idx,idx+16);
+  const corrupt=owned(good);corrupt[17]=corrupt[17]!^0xff;
+  for(const bad of [resign(wrongOffset),resign(duplicateRank),resign(badRank),resign(duplicateId),corrupt,owned(good.subarray(0,-1)),good.subarray(1)]){
+    assert.equal(store.putPacked(meta,bad).status,'fallback');assert.deepEqual(store.footprint(),baseline);
+  }
+  assert.equal(store.putPacked({...meta,epoch:'different'},good).status,'fallback');
+  assert.equal(store.putPacked({...meta,key:'008'},good).status,'fallback');
+  const newFacts=encodeCatalogBlock(meta,rows.map((r,i)=>i===0?{...r,priceCny:'0.02'}:r));
+  const wrongPrice=owned(side),at=align(16+wrongPrice.readUInt32LE(8));
+  wrongPrice.writeBigInt64LE(wrongPrice.readBigInt64LE(at)+1n,at);
+  assert.equal(store.putPackedFx(meta,fx,resign(wrongPrice)).status,'fallback');
+  assert.throws(()=>catalogBlockImageFx(good));
+  assert.equal(store.putPacked(meta,newFacts,fx,side).status,'fallback');
+  assert.equal(catalogBlockFxImageMatches(meta,newFacts,fx,side),false);
+  const q=publicQuery({sort:'price_asc',priceView:'usd'}),ctx=context(q);
+  assert.deepEqual(store.query({...header,blocks:[meta]},q,ctx),ordinary(rows,q,ctx));
+  const tight=new BlockCatalog({maxBytes:baseline.residentBytes,maxBuildBytes:cap});
+  assert.equal(tight.putPacked(meta,good,fx,side).status,'stored');
+  assert.equal(tight.putPackedFx(meta,fx,side).status,'fallback');
+  const empty={...meta,key:'001',rows:0},blank=encodeCatalogBlock(empty,[]);
+  assert.equal(store.putPacked(empty,blank,fx,encodeCatalogBlockFx(empty,blank,fx)).status,'stored');
+});
+
+test('binary views combine a transaction withdrawal, reprice and relist with stable pagination',()=>{
+  const store=open(),rows=source.slice(0,43),meta={...header,key:'018',version:'1/9',rows:rows.length};
+  const file=encodeCatalogBlock(meta,rows),old={...header,blocks:[meta]};
+  assert.equal(store.putPacked(meta,file,fx,encodeCatalogBlockFx(meta,file,fx)).status,'stored');
+  const changes=[{...rows[1]!,priceCny:'2.00',mileageKm:0},{...rows[2]!,id:id(9999),priceCny:'0.30'}];
+  const ids=[rows[0]!.id,...changes.map(r=>r.id)];
+  const after=rows.filter(r=>!ids.includes(r.id)).concat(changes).sort((a,b)=>a.id.localeCompare(b.id));
+  const q=publicQuery({sort:'price_asc',priceView:'usd'}),ctx=context(q);
+  assert.deepEqual(store.query(old,q,{...ctx,overlay:{ids,rows:changes}}),ordinary(after,q,ctx));
+  assert.deepEqual(store.query(old,q,ctx),ordinary(rows,q,ctx));
+  const newer={...meta,version:'2/10',rows:after.length},rebuilt=encodeCatalogBlock(newer,after);
+  assert.equal(store.putPacked(newer,rebuilt,fx,encodeCatalogBlockFx(newer,rebuilt,fx)).status,'stored');
+  fallback(store.query(old,q,ctx),'version');
+  const manifest={...header,blocks:[newer]},relist={...rows[0]!,searchDocument:'car relisted',priceCny:'0.11'};
+  assert.deepEqual(store.query(manifest,q,{...ctx,overlay:{ids:[relist.id],rows:[relist]}}),ordinary([...after,relist],q,ctx));
+  fallback(store.query(manifest,q,{...ctx,deadlineMs:0}),'deadline');
+});
+
+test('an empty bucket needs no dollar sidecar; unseen identities use the transaction exchange', () => {
+  const ref = {...header, key:'000', version:'1', rows:0};
+  const manifest = {...header, blocks:[ref]}, store = open();
+  assert.equal(store.putPacked(ref,encodeCatalogBlock(ref,[])).status,'stored');
+  const q = publicQuery({sort:'price_asc', priceView:'usd', priceCurrency:'USD', priceMax:'3.00'});
+  const row = {...source[0]!, id:id(901), searchDocument:'car new', priceCny:'12.00'};
+  const oldFx = {version:'previous',rateCnyPerUsd:'6'}, freshFx = {version:'current',rateCnyPerUsd:'3'};
+  const overlay = {ids:[row.id],rows:[row]};
+  for (const quote of [oldFx,freshFx]) {
+    const ctx = context(q,quote);
+    assert.deepEqual(store.query(manifest,q,ctx),ordinary([],q,ctx));
+    assert.deepEqual(store.query(manifest,q,{...ctx,overlay}),ordinary([row],q,ctx));
+  }
+  const now = {...ref,version:'2',rows:1}, facts = encodeCatalogBlock(now,[row]), next = {...header,blocks:[now]};
+  assert.equal(store.putPacked(now,facts).status,'stored');
+  const ctx = context(q,freshFx);
+  fallback(store.query(next,q,ctx),'fx-version');
+  assert.equal(store.putPackedFx(now,oldFx,encodeCatalogBlockFx(now,facts,oldFx)).status,'stored');
+  fallback(store.query(next,q,ctx),'fx-version');
+  assert.equal(store.putPackedFx(now,freshFx,encodeCatalogBlockFx(now,facts,freshFx)).status,'stored');
+  assert.deepEqual(store.query(next,q,ctx),ordinary([row],q,ctx));
 });

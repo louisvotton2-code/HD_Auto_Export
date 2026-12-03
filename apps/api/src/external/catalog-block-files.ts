@@ -3,7 +3,8 @@ import {constants} from 'node:fs';
 import {mkdir, open, rename, unlink} from 'node:fs/promises';
 import path from 'node:path';
 import type {PoolClient, QueryResult} from 'pg';
-import type {BlockLocale, BlockMeta, BlockSourceRow} from './catalog-block-types.js';
+import type {BlockFx, BlockLocale, BlockMeta, BlockSourceRow} from './catalog-block-types.js';
+import {catalogBlockImageMeta, encodeCatalogBlock, encodeCatalogBlockFx} from './catalog-block-engine.js';
 
 export const blockCount=1024;
 export const blockPolicy='catalog-literal-v1';
@@ -15,9 +16,9 @@ export type CatalogBlockRow={id:string; fields:string[]; publishedAtMicros:strin
   year:number|null; mileage:number|null; make:string|null; model:string|null};
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 
-function location(root:string,locale:BlockLocale,key:string){
+function location(root:string,locale:BlockLocale,key:string,suffix:'block'|'facts'|'usd'='block'){
   if(!path.isAbsolute(root)||!['zh','en','ru'].includes(locale)||!/^[0-3][0-9a-f]{2}$/.test(key))throw Error('Invalid block address');
-  return path.join(root,locale,key+'.block');
+  return path.join(root,locale,key+'.'+suffix);
 }
 export function decodeBlockRow(input:CatalogBlockRow):BlockSourceRow {
   if(!Array.isArray(input.fields)||input.fields.length!==4||input.fields.some(x=>typeof x!=='string'))throw Error('Incomplete public text');
@@ -32,42 +33,83 @@ export function decodeBlockRow(input:CatalogBlockRow):BlockSourceRow {
 }
 
 // The writer owns this directory. The API consumes only its read-only mount.
-export async function readBlockFile(root:string,locale:BlockLocale,key:string):Promise<BlockFile>{
-  const handle=await open(location(root,locale,key),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+async function readSizedFile(name:string):Promise<Buffer>{
+  const handle=await open(name,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
     const info=await handle.stat();
-    if(!info.isFile()||info.size<=65||info.size>maxBlockFileBytes)throw Error('Invalid public block size');
-    const bytes=Buffer.allocUnsafe(info.size);
+    if(!info.isFile()||info.size<1||info.size>maxBlockFileBytes)throw Error('Invalid public block size');
+    // Typed arrays in the packed image require an aligned, independently owned buffer.
+    const bytes=Buffer.allocUnsafeSlow(info.size);
     let at=0;
     while(at<bytes.length){
       const {bytesRead}=await handle.read(bytes,at,bytes.length-at,at);
       if(!bytesRead)throw Error('Incomplete public block');
       at+=bytesRead;
     }
-    const payload=bytes.subarray(65);
-    if(bytes[64]!==10||sha(payload)!==bytes.toString('ascii',0,64))throw Error('Public block checksum mismatch');
-    const file:BlockFile=JSON.parse(payload.toString('utf8'));
-    if(file.meta?.policy!==blockPolicy||file.meta.locale!==locale||file.meta.key!==key||
-        !Array.isArray(file.rows)||file.rows.length!==file.meta.rows||file.rows.length>1024)throw Error('Public block header mismatch');
-    return file;
+    return bytes;
   }finally{await handle.close();}
 }
 
-export async function writeBlockFile(root:string,file:BlockFile){
-  const name=location(root,file.meta.locale,file.meta.key);
-  const bytes=Buffer.from(JSON.stringify(file));
-  if(bytes.length+65>maxBlockFileBytes)throw Error('Public block exceeds byte limit');
+/** Signed JSON format, retained only for bounded migration of existing files. */
+export async function readBlockFile(root:string,locale:BlockLocale,key:string):Promise<BlockFile>{
+  const bytes=await readSizedFile(location(root,locale,key));
+  if(bytes.length<=65)throw Error('Invalid public block size');
+  const payload=bytes.subarray(65);
+  if(bytes[64]!==10||sha(payload)!==bytes.toString('ascii',0,64))throw Error('Public block checksum mismatch');
+  const file:BlockFile=JSON.parse(payload.toString('utf8'));
+  if(file.meta?.policy!==blockPolicy||file.meta.locale!==locale||file.meta.key!==key||
+      !Array.isArray(file.rows)||file.rows.length!==file.meta.rows||file.rows.length>1024)throw Error('Public block header mismatch');
+  return file;
+}
+
+async function replaceFile(name:string,bytes:Buffer){
+  if(!bytes.length||bytes.length>maxBlockFileBytes)throw Error('Public block exceeds byte limit');
   await mkdir(path.dirname(name),{recursive:true,mode:0o700});
   const tmp=name+'.'+randomUUID()+'.tmp';
   const handle=await open(tmp,'wx',0o600);
   try{
     try{
-      await handle.writeFile(Buffer.concat([Buffer.from(sha(bytes)+'\n'),bytes]));
+      await handle.writeFile(bytes);
       await handle.sync();
     }finally{await handle.close();}
     await rename(tmp,name);
   }
   finally{await unlink(tmp).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;});}
+}
+
+export async function writeBlockFile(root:string,file:BlockFile){
+  const bytes=Buffer.from(JSON.stringify(file));
+  await replaceFile(location(root,file.meta.locale,file.meta.key),Buffer.concat([Buffer.from(sha(bytes)+'\n'),bytes]));
+}
+
+export async function readCatalogBlockFx(root:string,locale:BlockLocale,key:string):Promise<Buffer|undefined>{
+  const name=location(root,locale,key,'usd');
+  try{return await readSizedFile(name);}
+  catch{return undefined;}
+}
+
+export async function readCatalogBlockImages(root:string,locale:BlockLocale,key:string,includeFx=true){
+  const facts=await readSizedFile(location(root,locale,key,'facts'));
+  const meta=catalogBlockImageMeta(facts,{locale,key});
+  if(meta.policy!==blockPolicy)throw Error('Unsupported public block policy');
+  const fx=includeFx?await readCatalogBlockFx(root,locale,key):undefined;
+  return {meta,facts,fx};
+}
+
+export async function writeCatalogBlockFx(root:string,meta:BlockMeta,facts:Buffer,fx:NonNullable<BlockFx>){
+  const sidecar=encodeCatalogBlockFx(meta,facts,fx);
+  await replaceFile(location(root,meta.locale,meta.key,'usd'),sidecar);
+}
+
+export async function writeCatalogBlockImages(root:string,file:BlockFile,fx:BlockFx=null){
+  const {meta}=file;
+  const facts=encodeCatalogBlock(meta,file.rows);
+  // Validate and encode both before replacing either. A process crash between
+  // renames may leave an old/missing FX image. Readers bind it to the facts
+  // digest and quote version and can continue serving the other sort orders.
+  const sidecar=fx?encodeCatalogBlockFx(meta,facts,fx):undefined;
+  await replaceFile(location(root,meta.locale,meta.key,'facts'),facts);
+  if(sidecar)await replaceFile(location(root,meta.locale,meta.key,'usd'),sidecar);
 }
 
 // Called only by the bounded maintenance command, after taking read locks

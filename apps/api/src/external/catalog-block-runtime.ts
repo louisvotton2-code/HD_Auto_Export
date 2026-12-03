@@ -1,24 +1,21 @@
 import { Worker } from 'node:worker_threads';
+import { CatalogBlockControl } from './catalog-block-control.js';
 import { watch, type FSWatcher } from 'node:fs';
 import { lstat, opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import type { Database } from '../db/index.js';
-import { readFxQuote, type FxQuote } from './fx.js';
+import type { FxQuote } from './fx.js';
 import { blockCount, blockKey, blockPolicy, blockVersion, decodeBlockRow, type CatalogBlockRow } from './catalog-block-files.js';
 import type { CatalogBlockRead, CatalogBlockReader, CatalogBlockSelection } from './catalog-block-page.js';
-import type { BlockFx, BlockLocale, BlockManifest, BlockMeta, BlockQueryResult } from './catalog-block-types.js';
+import type { BlockFx, BlockLocale, BlockManifest, BlockMeta } from './catalog-block-types.js';
 
 const MiB = 1_048_576;
 const reserve = 64 * MiB;
 const maxRss = 640 * MiB - reserve;
 const locales: BlockLocale[] = ['zh','en','ru'];
-const validName = /^[0-3][0-9a-f]{2}\.block$/;
-type Result = BlockQueryResult | {status:'stored'; meta:BlockMeta} | {status:'released'};
-type Task = {resolve:(value:Result)=>void; timer:NodeJS.Timeout; detach:()=>void};
+const validName = /^[0-3][0-9a-f]{2}\.(facts|usd)$/;
 type ManifestRow = {epoch:string; policy:number; global_versions:(string|null)[]; locale_versions:(string|null)[]; needle:string};
-export type CatalogBlockConfig = {root:string; maxBytes:number};
-const fail = (reason:string) => ({status:'fallback' as const, reason});
+export type CatalogBlockConfig = {root:string; maxBytes:number; locales:BlockLocale[]};
 const fxFor = (quote: FxQuote | null):BlockFx =>
   quote?.rates.CNY ? {version:quote.version,rateCnyPerUsd:quote.rates.CNY} : null;
 
@@ -29,11 +26,9 @@ function headroom(added:number) {
 /** One compute thread per opted-in API process. It reads local, public-only
  * artifacts. The transaction below, never a file timestamp, authorizes a hit. */
 export class CatalogBlockRuntime implements CatalogBlockReader {
-  private worker?:Worker;
-  private nextId=0;
-  private pending=new Map<number,Task>();
+  private control?:CatalogBlockControl;
   private queues=new Set<string>();
-  private fileTokens=new Map<string,string>();
+  private fileTokens=new Map<string,{facts:string;usd:string}>();
   private auditBucket=0;
   private stamps = new Map<BlockLocale,Map<string,BlockMeta>>(locales.map(locale=>[locale,new Map()]));
   private watchers=new Map<BlockLocale,FSWatcher>();
@@ -41,17 +36,14 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
   private loading=false;
   private idleTimer?:NodeJS.Timeout;
   private interval?:NodeJS.Timeout;
-  private fx:BlockFx=null;
   private saturated=new Set<BlockLocale>();
-  private counters={attempts:0,cold:0,changed:0,changedBlocks:0,changedIds:0,overlayHits:0,hits:0,fallback:0,fileLoads:0};
+  private counters={attempts:0,cold:0,changed:0,changedBlocks:0,changedIds:0,overlayHits:0,hits:0,fallback:0,fileLoads:0,fxLoads:0};
   private constructor(private config:CatalogBlockConfig) {}
 
-  static async open(config:CatalogBlockConfig|undefined, db:Database) {
+  static async open(config:CatalogBlockConfig|undefined) {
     if (!config || !headroom(config.maxBytes+16*MiB)) return undefined;
     const runtime = new CatalogBlockRuntime(config);
     try {
-      const initial=await readFxQuote(db.pool);
-      runtime.fx=fxFor(initial);
       const options={workerData:{...config,maxBuildBytes:12*MiB},resourceLimits:{maxOldGenerationSizeMb:64}};
       // Development and repository tests run the TypeScript entry point with
       // tsx. The compiled image uses only Node's worker implementation.
@@ -60,55 +52,28 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
             tsImport(${JSON.stringify(new URL('./catalog-block-worker.ts',import.meta.url).href)},${JSON.stringify(import.meta.url)}))`,
             {...options,eval:true,execArgv:[]})
         : new Worker(new URL('./catalog-block-worker.js',import.meta.url),options);
-      runtime.worker=worker;
-      worker.on('message',({id,result}:{id:number;result:Result})=>runtime.finish(id,result));
-      worker.once('error',()=>runtime.stop());
-      worker.once('exit',()=>runtime.stop());
+      runtime.control=new CatalogBlockControl(worker,{hasHeadroom:()=>headroom(0),
+        onInvalidate:locale=>runtime.invalidate(locale)});
       void runtime.discover();
-      runtime.interval=setInterval(()=>void runtime.refresh(db),60_000).unref();
+      runtime.interval=setInterval(()=>void runtime.discover(),60_000).unref();
       return runtime;
     } catch { await runtime.close(); return undefined; }
-  }
-
-  private finish(id:number,result:Result) {
-    const task=this.pending.get(id);
-    if (!task) return;
-    this.pending.delete(id);
-    clearTimeout(task.timer);
-    task.detach();
-    task.resolve(result);
-  }
-
-  private send(body:object,ms:number,signal?:AbortSignal):Promise<Result> {
-    if (!this.worker || signal?.aborted || ms<=0 || this.pending.size>=4 || !headroom(0))
-      return Promise.resolve(fail('capacity'));
-    const worker=this.worker,id=++this.nextId;
-    return new Promise(resolve=>{
-      // An expired caller releases its HTTP read, but the thread still owns this
-      // slot until it acknowledges its work or exits.
-      const abort=()=>resolve(fail('aborted'));
-      const timer=setTimeout(()=>resolve(fail('deadline')),ms);
-      signal?.addEventListener('abort',abort,{once:true});
-      this.pending.set(id,{resolve,timer,detach:()=>signal?.removeEventListener('abort',abort)});
-      try { worker.postMessage({id,...body,expiresAt:performance.timeOrigin+performance.now()+ms}); }
-      catch { this.finish(id,fail('transfer')); }
-    });
   }
 
   private enqueue(locale:BlockLocale,key:string) {
     if(this.saturated.has(locale))return;
     this.queues.add(locale+'/'+key);
-    if (!this.loading && !this.idleTimer && this.worker) {
+    if (!this.loading && !this.idleTimer && this.control?.active) {
       this.idleTimer=setTimeout(()=>{this.idleTimer=undefined;void this.drain();},5).unref();
     }
   }
 
   private async discover() {
-    if (this.scanning || !this.worker) return;
+    if (this.scanning || !this.control?.active) return;
     this.scanning=true;
     try {
-      for (const locale of locales) {
-        if (!this.worker) break;
+      for (const locale of this.config.locales) {
+        if (!this.control?.active) break;
         if(this.saturated.has(locale))continue;
         const directory=join(this.config.root,locale);
         try {
@@ -123,8 +88,8 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
           const dir=await opendir(directory);
           let count=0;
           for await (const item of dir) {
-            if (!this.worker || ++count>2*blockCount) break;
-            if (!validName.test(item.name)) continue;
+            if (!this.control?.active || ++count>4*blockCount) break;
+            if (!validName.test(item.name) || !item.name.endsWith('.facts')) continue;
             const key=item.name.slice(0,3),bucket=parseInt(key,16);
             if (!this.stamps.get(locale)!.has(key) || bucket>=this.auditBucket && bucket<this.auditBucket+16)
               this.enqueue(locale,key);
@@ -134,59 +99,59 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
     } finally { this.auditBucket=(this.auditBucket+16)%blockCount;this.scanning=false; }
   }
 
-  private async refresh(db:Database) {
-    // Read FX from a new transaction. Two requests may legitimately hold
-    // different quotes with the same provider timestamp.
-    if(this.worker && !this.pending.size && db.pool.idleCount && !db.pool.waitingCount) {
-      try {
-        const fx=fxFor(await db.transaction(async tx=>{
-          await tx.query("SET LOCAL statement_timeout='200ms'");
-          return readFxQuote(tx);
-        }));
-        if(this.worker && (fx?.version!==this.fx?.version || fx?.rateCnyPerUsd!==this.fx?.rateCnyPerUsd)) {
-          this.fx=fx;
-          for(const [locale,blocks] of this.stamps) for(const key of blocks.keys()) this.enqueue(locale,key);
-        }
-      } catch { /* The request-time FX tag forces SQL until the next refresh. */ }
-    }
-    await this.discover();
-  }
-
   private async drain() {
     if (this.loading) return;
     this.loading=true;
     try {
-      while (this.worker && this.queues.size && this.pending.size===0 && headroom(12*MiB)) {
+      if(this.control?.active && !headroom(12*MiB)) {
+        const partial=this.config.locales.findLast(lang=>{
+          const count=this.stamps.get(lang)!.size;
+          return count>0 && count<blockCount;
+        });
+        if(partial){
+          this.saturated.add(partial);
+          await this.control.releaseLocale(partial);
+        } else if(!headroom(0)) await this.close();
+        return;
+      }
+      while (this.control?.active && this.queues.size && this.control.pendingCount===0 && headroom(12*MiB)) {
         const address=this.queues.values().next().value!;
         this.queues.delete(address);
         const [locale,key]=[address.slice(0,2) as BlockLocale,address.slice(3)];
         if(this.saturated.has(locale))continue;
         // The maintenance writer publishes by atomic rename. A duplicate watch
         // notification or the bounded periodic audit only needs file metadata.
-        let token:string;
+        const token=async(file:string)=>{
+          const info=await lstat(join(this.config.root,locale,key+'.'+file),{bigint:true});
+          if(!info.isFile())throw Error('Invalid read block');
+          return [info.dev,info.ino,info.size,info.mtimeNs].join('/');
+        };
+        let facts:string,usd:string;
         try {
-          const info=await lstat(join(this.config.root,locale,key+'.block'),{bigint:true});
-          if(!info.isFile())continue;
-          token=[info.dev,info.ino,info.size,info.mtimeNs,this.fx?.version,this.fx?.rateCnyPerUsd].join('/');
+          facts=await token('facts');
+          usd=await token('usd').catch(()=> 'unavailable');
         } catch { continue; }
-        if(this.fileTokens.get(address)===token)continue;
+        const previous=this.fileTokens.get(address),meta=this.stamps.get(locale)!.get(key);
+        if(previous?.facts===facts && previous.usd===usd)continue;
         this.counters.fileLoads++;
-        const result=await this.send({action:'load',locale,key,fx:this.fx},2000);
+        const onlyFx=previous?.facts===facts && usd!=='unavailable' && meta;
+        if(onlyFx)this.counters.fxLoads++;
+        const result=await this.control.send(onlyFx
+          ? {action:'loadFx',meta} : {action:'load',locale,key},2000);
         if (result.status==='stored') {
-          this.fileTokens.set(address,token);
+          this.fileTokens.set(address,{facts,usd});
           this.stamps.get(locale)!.set(key,result.meta);
         }
         if (result.status==='fallback' && result.reason==='memory-budget') {
           // An incomplete language cannot answer any query. Return its quota
           // to the other languages instead of retaining a partial replica.
           this.saturated.add(locale);
-          this.stamps.get(locale)!.clear();
-          await this.send({action:'release',locale},2000);
+          await this.control.releaseLocale(locale);
         }
       }
     } finally {
       this.loading=false;
-      if (this.worker && this.queues.size && !this.idleTimer)
+      if (this.control?.active && this.queues.size && !this.idleTimer)
         this.idleTimer=setTimeout(()=>{this.idleTimer=undefined;void this.drain();},100).unref();
     }
   }
@@ -194,7 +159,7 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
   async selectSupplier({tx,query,quote,offset,limit,remainingMs,signal}:CatalogBlockRead):Promise<CatalogBlockSelection> {
     this.counters.attempts++;
     const current=this.stamps.get(query.locale);
-    if (!this.worker || current?.size!==blockCount || remainingMs<=400 || signal?.aborted) {
+    if (!this.control?.active || current?.size!==blockCount || remainingMs<=400 || signal?.aborted) {
       this.counters.cold++; this.counters.fallback++;
       return {fallback:'cold'};
     }
@@ -237,7 +202,7 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
       this.counters.changedIds+=overlay.ids.length;
     }
     const ms=Math.floor(Math.min(200,remainingMs-(performance.now()-started)-400));
-    const result=await this.send({action:'query',manifest,query,options:{needle:stamp.needle,fx,offset,limit,overlay}},ms,signal);
+    const result=await this.control.send({action:'query',manifest,query,options:{needle:stamp.needle,fx,offset,limit,overlay}},ms,signal);
     if (result.status==='hit') {
       this.counters.hits++;
       if (overlay) this.counters.overlayHits++;
@@ -248,22 +213,24 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
   }
 
   metrics() {
-    return {...this.counters,saturated:[...this.saturated],loaded:Object.fromEntries(
+    return {...this.counters,control:this.control?.metrics(),saturated:[...this.saturated],loaded:Object.fromEntries(
       [...this.stamps].map(([locale,blocks])=>[locale,blocks.size]))};
   }
 
-  private stop() {
-    this.worker=undefined;
+  private invalidate(locale?:BlockLocale) {
+    for(const lang of locale?[locale]:locales) {
+      this.stamps.get(lang)!.clear();
+      for(const key of this.fileTokens.keys()) if(key.startsWith(lang+'/'))this.fileTokens.delete(key);
+      for(const key of this.queues) if(key.startsWith(lang+'/'))this.queues.delete(key);
+    }
+    if(locale)return;
     clearTimeout(this.idleTimer);
     clearInterval(this.interval);
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
-    this.queues.clear();
-    for (const id of this.pending.keys()) this.finish(id,fail('worker-stopped'));
   }
   async close() {
-    const worker=this.worker;
-    this.stop();
-    if (worker) await worker.terminate();
+    await this.control?.close();
+    this.invalidate();
   }
 }
