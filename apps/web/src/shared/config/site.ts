@@ -25,7 +25,7 @@ export const siteConfig = {
     whatsapp: { display: '+86 182 1593 2610', href: 'https://wa.me/8618215932610' },
     facebook: { display: 'HDAuto', href: 'https://www.facebook.com/HDAuto' },
     instagram: { display: '@hongding_auto', href: 'https://www.instagram.com/hongding_auto/' },
-    tiktok: { display: '@votton.louis', href: 'https://www.tiktok.com/@votton.louis?is_from_webapp=1&sender_device=pc' },
+    tiktok: { display: '@hd_auto_export', href: 'https://www.tiktok.com/@hd_auto_export?is_from_webapp=1&sender_device=pc' },
     telegram: { display: '@HD_Auto_CN', href: 'https://t.me/HD_Auto_CN' },
     wechat: [
       { display: '+86 182 1593 2610', copyValue: '+8618215932610' },

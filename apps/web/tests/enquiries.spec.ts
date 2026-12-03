@@ -6,7 +6,7 @@ const links = {
   Telegram: 'https://t.me/HD_Auto_CN',
   Instagram: 'https://www.instagram.com/hongding_auto/',
   Facebook: 'https://www.facebook.com/HDAuto',
-  TikTok: 'https://www.tiktok.com/@votton.louis?is_from_webapp=1&sender_device=pc',
+  TikTok: 'https://www.tiktok.com/@hd_auto_export?is_from_webapp=1&sender_device=pc',
 };
 
 test('a thirty-second prompt closes, restores scrolling and observes the repeat interval', async ({ page }) => {
