@@ -37,6 +37,10 @@ const Env = z.object({
   EXTERNAL_SYNC_MODE: z.literal('off').default('off'),
   PUBLIC_CATALOG_CACHE: z.enum(['off', 'memory', 'redis']).default('off'),
   PUBLIC_KEYWORD_TERM_POSTINGS: z.enum(['false','true']).default('false'),
+  PUBLIC_LITERAL_GROUPS: z.enum(['false','true']).default('false'),
+  PUBLIC_CATALOG_BLOCK_ROOT: z.string().max(1024).refine(path.isAbsolute).optional(),
+  PUBLIC_CATALOG_BLOCK_MAX_MIB: z.coerce.number().int().min(0).max(384).default(0),
+  PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB: z.coerce.number().int().min(0).max(1_048_576).default(0),
   PUBLIC_BROWSE_CACHE_ENABLED: z.enum(['false','true']).default('false'),
   HD_BROWSE_GENERATION_FILE: z.string().max(1024).refine(path.isAbsolute).optional(),
   PUBLIC_CACHE_NAMESPACE: z.string().regex(/^hd:catalog:[a-z0-9-]{1,48}$/).default('hd:catalog:production'),
@@ -221,6 +225,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, options: {runti
     analyticsAdSourcesEnabled:e.ANALYTICS_AD_SOURCES_ENABLED==='true',
     analyticsV2Enabled:e.ANALYTICS_V2_ENABLED==='true',publicSeoEnabled:e.PUBLIC_SEO_ENABLED==='true',
     publicKeywordTermPostings:e.PUBLIC_KEYWORD_TERM_POSTINGS==='true',
+    publicLiteralGroups:e.PUBLIC_LITERAL_GROUPS==='true',
+    catalogBlocks:e.PUBLIC_CATALOG_BLOCK_ROOT && e.PUBLIC_CATALOG_BLOCK_MAX_MIB>0 &&
+      e.PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB>=2*(e.PUBLIC_CATALOG_BLOCK_MAX_MIB+64)
+      ? {root:e.PUBLIC_CATALOG_BLOCK_ROOT,maxBytes:e.PUBLIC_CATALOG_BLOCK_MAX_MIB*1_048_576} : undefined,
     publicBrowseCacheEnabled:e.PUBLIC_BROWSE_CACHE_ENABLED==='true',publicBrowseGenerationFile:e.HD_BROWSE_GENERATION_FILE,
     mediaRoot: path.resolve(e.MEDIA_ROOT), mediaDelivery: e.MEDIA_DELIVERY, poolMax: e.DB_POOL_MAX,
     trustProxy: parseTrustProxy(e.TRUST_PROXY), externalCatalog, externalScale,

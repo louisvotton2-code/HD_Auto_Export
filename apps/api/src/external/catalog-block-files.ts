@@ -1,0 +1,100 @@
+import {createHash, randomUUID} from 'node:crypto';
+import {constants} from 'node:fs';
+import {mkdir, open, rename, unlink} from 'node:fs/promises';
+import path from 'node:path';
+import type {PoolClient, QueryResult} from 'pg';
+import type {BlockLocale, BlockMeta, BlockSourceRow} from './catalog-block-types.js';
+
+export const blockCount=1024;
+export const blockPolicy='catalog-literal-v1';
+export const blockKey=(bucket:number)=>bucket.toString(16).padStart(3,'0');
+export const blockVersion=(facts:string|null,text:string|null)=>[facts??'initial',text??'initial'].join('/');
+export const maxBlockFileBytes=2*1024*1024;
+export type BlockFile={meta:BlockMeta;rows:BlockSourceRow[]};
+export type CatalogBlockRow={id:string; fields:string[]; publishedAtMicros:string; priceCnyCents:string|null;
+  year:number|null; mileage:number|null; make:string|null; model:string|null};
+const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+
+function location(root:string,locale:BlockLocale,key:string){
+  if(!path.isAbsolute(root)||!['zh','en','ru'].includes(locale)||!/^[0-3][0-9a-f]{2}$/.test(key))throw Error('Invalid block address');
+  return path.join(root,locale,key+'.block');
+}
+export function decodeBlockRow(input:CatalogBlockRow):BlockSourceRow {
+  if(!Array.isArray(input.fields)||input.fields.length!==4||input.fields.some(x=>typeof x!=='string'))throw Error('Incomplete public text');
+  let priceCny:string|null=null;
+  if(input.priceCnyCents!==null){
+    if(!/^\d{1,16}$/.test(input.priceCnyCents))throw Error('Invalid public price');
+    const cents=BigInt(input.priceCnyCents);
+    priceCny=(cents/100n).toString()+'.'+(cents%100n).toString().padStart(2,'0');
+  }
+  return {id:input.id,searchDocument:input.fields.join('\n'),publishedUs:input.publishedAtMicros,
+    priceCny,modelYear:input.year,mileageKm:input.mileage,makeId:input.make,modelId:input.model};
+}
+
+// The writer owns this directory. The API consumes only its read-only mount.
+export async function readBlockFile(root:string,locale:BlockLocale,key:string):Promise<BlockFile>{
+  const handle=await open(location(root,locale,key),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const info=await handle.stat();
+    if(!info.isFile()||info.size<=65||info.size>maxBlockFileBytes)throw Error('Invalid public block size');
+    const bytes=Buffer.allocUnsafe(info.size);
+    let at=0;
+    while(at<bytes.length){
+      const {bytesRead}=await handle.read(bytes,at,bytes.length-at,at);
+      if(!bytesRead)throw Error('Incomplete public block');
+      at+=bytesRead;
+    }
+    const payload=bytes.subarray(65);
+    if(bytes[64]!==10||sha(payload)!==bytes.toString('ascii',0,64))throw Error('Public block checksum mismatch');
+    const file:BlockFile=JSON.parse(payload.toString('utf8'));
+    if(file.meta?.policy!==blockPolicy||file.meta.locale!==locale||file.meta.key!==key||
+        !Array.isArray(file.rows)||file.rows.length!==file.meta.rows||file.rows.length>1024)throw Error('Public block header mismatch');
+    return file;
+  }finally{await handle.close();}
+}
+
+export async function writeBlockFile(root:string,file:BlockFile){
+  const name=location(root,file.meta.locale,file.meta.key);
+  const bytes=Buffer.from(JSON.stringify(file));
+  if(bytes.length+65>maxBlockFileBytes)throw Error('Public block exceeds byte limit');
+  await mkdir(path.dirname(name),{recursive:true,mode:0o700});
+  const tmp=name+'.'+randomUUID()+'.tmp';
+  const handle=await open(tmp,'wx',0o600);
+  try{
+    try{
+      await handle.writeFile(Buffer.concat([Buffer.from(sha(bytes)+'\n'),bytes]));
+      await handle.sync();
+    }finally{await handle.close();}
+    await rename(tmp,name);
+  }
+  finally{await unlink(tmp).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;});}
+}
+
+// Called only by the bounded maintenance command, after taking read locks
+// on both sources before acquiring its read-only, repeatable-read snapshot.
+export async function prepareBlockFile(tx:PoolClient,locale:BlockLocale,bucket:number):Promise<BlockFile>{
+  const {rows:[stamp]}=await tx.query<{epoch:string;global_version:string|null;locale_version:string|null}>(
+    'SELECT * FROM public.catalog_block_version($1,$2)',[locale,bucket]);
+  if(!stamp)throw Error('Catalog block tracking is unavailable');
+  const rows:BlockSourceRow[]=[];
+  let rowBytes=0;
+  let after:string|null=null;
+  for(let page=0;page<32;page++){
+    type Page={usable:boolean;more:boolean;after_id:string|null;rows:CatalogBlockRow[]};
+    const res:QueryResult<Page>=await tx.query<Page>(
+      'SELECT * FROM public.read_catalog_block_page($1,$2,$3,128)',[locale,bucket,after]);
+    const next:Page|undefined=res.rows[0];
+    if(!next?.usable||!Array.isArray(next.rows)||rows.length+next.rows.length>1024)throw Error('Bucket cannot be represented exactly');
+    for(const source of next.rows){
+      const row=decodeBlockRow(source);
+      rowBytes+=Buffer.byteLength(JSON.stringify(row))+1;
+      if(rowBytes>maxBlockFileBytes)throw Error('Public block exceeds byte limit');
+      rows.push(row);
+    }
+    if(!next.more)return {meta:{locale,key:blockKey(bucket),epoch:stamp.epoch,policy:blockPolicy,
+      version:blockVersion(stamp.global_version,stamp.locale_version),rows:rows.length},rows};
+    if(!next.after_id||next.after_id===after)throw Error('The public bucket did not advance');
+    after=next.after_id;
+  }
+  throw Error('Public bucket exceeded its bounded scan');
+}
