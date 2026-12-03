@@ -65,6 +65,18 @@ const adminUploaderJoin = `LEFT JOIN staff uploader ON uploader.id=(SELECT a.act
   WHERE a.vehicle_id=v.id AND a.operation='vehicle.create' ORDER BY a.created_at,a.id LIMIT 1)`;
 const publicLocalizationJoin='LEFT JOIN publication_localizations pl ON pl.publication_id=p.id';
 const publicFrom=`FROM vehicles v JOIN vehicle_publications p ON p.id=v.published_revision_id ${publicLocalizationJoin}`;
+// Keyword matching and the selected cards each read several fields of the same
+// immutable publication and locale projections. An empty-object concatenation materializes each
+// JSON object once per current revision. OFFSET 0 keeps PostgreSQL from inlining it and
+// fetching/decompressing the full TOAST value again for every field.
+const staffKeywordFrom=`FROM vehicles v JOIN LATERAL (
+  SELECT current_publication.id,current_publication.data || '{}'::jsonb AS data
+  FROM vehicle_publications current_publication WHERE current_publication.id=v.published_revision_id OFFSET 0
+) p ON true LEFT JOIN LATERAL (
+  SELECT current_localization.publication_id,current_localization.data,
+    current_localization.projections || '{}'::jsonb AS projections
+  FROM publication_localizations current_localization WHERE current_localization.publication_id=p.id OFFSET 0
+) pl ON true`;
 const publicColumns = `v.*,p.data AS publication_data,${localizationDataSql('pl')} AS published_localization,pl.bindings AS published_bindings,pl.projections`;
 const publicSelect = `SELECT ${publicColumns} ${publicFrom}`;
 // A change to any of these visible rows invalidates the ordinary manual detail.
@@ -126,7 +138,7 @@ function staffEnglishTitle(row: Row, vehicle: PublicVehicle, locale: Locale) {
   return englishCatalogTitle(display, p.facts.modelYear);
 }
 /** Card SQL projects only the selected locale and cover before rows leave PostgreSQL. */
-function staffCardSelect(locale: Locale, params: unknown[]) {
+function staffCardSelect(locale: Locale, params: unknown[], from=publicFrom) {
   params.push(locale);const lang=`$${params.length}::text`;
   const image=`(SELECT image FROM jsonb_array_elements(p.data->'images') WITH ORDINALITY AS media(image,position)
     ORDER BY coalesce((image->>'isCover')::boolean,false) DESC,position LIMIT 1)`;
@@ -145,7 +157,7 @@ function staffCardSelect(locale: Locale, params: unknown[]) {
       AND (value->>'ref' NOT LIKE 'media.%' OR value->>'ref'='media.'||lower((${image})->>'id')||'.alt')),'[]'::jsonb)) END AS published_localization,
     CASE WHEN ${projection} IS NOT NULL THEN jsonb_build_object('policyVersion',${staffProjectionPolicy},${lang},jsonb_build_object('facts',${projection}->'facts','price',${projection}->'price',
       'source',${projection}->'source','images',jsonb_build_array(${cover}),'display',${display})) END AS projections
-    ${publicFrom}`;
+    ${from}`;
 }
 function toCard(row:Row,locale:Locale,view?:'legacy'|'localized',priceView?:'usd',quote:FxQuote|null=null):PublicVehicleCard {
   const p=row.publication_data!;
@@ -321,19 +333,12 @@ function publicConditions(query:Omit<PublicFilterQuery,'projection'>,params:unkn
 const staffPublishedAtSql=`to_char(v.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_published_at`;
 type StaffPageRow=Row & {cursor_published_at:string;cursor_sort_value?:string|null};
 async function readStaffKeywordPage(tx:PoolClient,locale:Locale,where:string,params:unknown[],limit:number,offset:number) {
-  const selection=staffCardSelect(locale,params).replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},`);
+  const selection=staffCardSelect(locale,params,staffKeywordFrom).replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},`);
   params.push(limit,offset);
   const limitParameter=`$${params.length-1}`,offsetParameter=`$${params.length}`;
-  // Keep the publication lookup keyed by current revision. Flattening the join can
-  // scan historical snapshots and evaluate their large JSON fields before joining.
   const result=await tx.query<(StaffPageRow|{id:null}) & {total:number}>(`
     WITH matched_staff AS MATERIALIZED (
-      SELECT v.id,v.published_at FROM vehicles v
-      JOIN LATERAL (
-        SELECT current_publication.id,current_publication.data FROM vehicle_publications current_publication
-        WHERE current_publication.id=v.published_revision_id OFFSET 0
-      ) p ON true
-      ${publicLocalizationJoin}${where}
+      SELECT v.id,v.published_at ${staffKeywordFrom}${where}
     ), staff_total AS MATERIALIZED (
       SELECT count(*)::int AS total FROM matched_staff
     ), picked_staff AS MATERIALIZED (
