@@ -7,6 +7,7 @@ import test from 'node:test';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {blockPolicy,maxBlockFileBytes,prepareBlockFile,readCatalogBlockImages,writeBlockFile} from '../src/external/catalog-block-files.js';
+import {readOverviewImage} from '../src/external/catalog-block-image.js';
 import {catalogBlockFxImageMatches,encodeCatalogBlock} from '../src/external/catalog-block-engine.js';
 import {hasBlockDiskBudget, maintainCatalogBlocks, parseBlockCommand} from '../src/external/catalog-block-maintenance.js';
 import {seedSyntheticFx} from '../src/external/fx.js';
@@ -44,8 +45,8 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
   const env={PUBLIC_CATALOG_BLOCK_ROOT:root,CATALOG_BLOCK_MIN_FREE_BYTES:'1',FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT:'80'};
   // Simulate device capacity only. All DDL, transactions, source locks, files,
   // corruption, atomic renames and metadata comparisons use the real backends.
-  let available=600_000_000n;
-  t.mock.method(fs,'statfs',async()=>({blocks:1_000_000_000n,bsize:1n,bavail:available}));
+  let available=600_000_000n, sideReserve=600_000_000n;
+  t.mock.method(fs,'statfs',async(target:unknown)=>({blocks:1_000_000_000n,bsize:1n,bavail:String(target).startsWith(path.join(root,'overview'))?sideReserve:available}));
   const run=(...args:string[])=>maintainCatalogBlocks(db,parseBlockCommand(args),env);
   const range=(action:string,epoch:string,start:number,count:number)=>run(action,'--expected-epoch',epoch,
     '--locale','en','--start-bucket',String(start),'--count',String(count));
@@ -105,6 +106,15 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
     const args='(text,integer,uuid,integer)';
     await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
     try{
+      const side=path.join(root,'overview','en','000.overview');
+      // Populate the upgraded attachment even while the page extractor is disabled.
+      await assert.rejects(fs.stat(path.join(root,'overview')),{code:'ENOENT'});
+      assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      const beforeSide=await fs.stat(side,{bigint:true});
+      assert.ok(beforeSide.size>0&&beforeSide.size<=2048n);
+      assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[],[0],[],1));
+      assert.equal((await fs.stat(side,{bigint:true})).ino,beforeSide.ino);
+      assert.equal((await fs.stat(file,{bigint:true})).ino,factsInode);
       assert.deepEqual(await range('refresh-fx',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
       let images=await readCatalogBlockImages(root,'en','000');
       assert.ok(images.fx && catalogBlockFxImageMatches(images.meta,images.facts,
@@ -129,6 +139,49 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
     }finally{
       await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');
     }
+
+    await t.test('registered attachments follow price changes and withdrawals while attachment failures keep current facts and FX',async()=>{
+      const side=path.join(root,'overview','en','000.overview');
+      const read=async()=>{
+        const img=await readCatalogBlockImages(root,'en','000');
+        const bytes=await fs.readFile(side);
+        // The format decoder requires an independently owned aligned buffer.
+        const checked=Buffer.allocUnsafeSlow(bytes.length);bytes.copy(checked);
+        const codes=readOverviewImage(checked,img.facts.subarray(-32).toString('hex'),img.meta.rows);
+        return {img,codes};
+      };
+      await seedSyntheticFx(db,'a');
+      const before=await read();
+      await db.pool.query('UPDATE external_catalog SET price_cny=11.13 WHERE listing_id=$1',[id]);
+      const receipt=await range('refresh',epoch,0,1);
+      assert.deepEqual(receipt,expectRange('complete',0,1,[0],[],[0],1));
+      const current=await read();assert.notDeepEqual(current.img.facts,before.img.facts);
+      assert.deepEqual(current.codes,before.codes);assert.ok(current.img.fx);
+      // The annex has a separate disk budget. The complete catalog update must
+      // still publish facts and native FX; an operator can retry just the annex.
+      sideReserve=190_000_000n;
+      await db.pool.query('UPDATE external_catalog SET price_cny=14.55 WHERE listing_id=$1',[id]);
+      assert.deepEqual(await range('refresh',epoch,0,1),{
+        ...expectRange('complete',0,1,[0],[],[0],1),overviewPendingBuckets:[0]});
+      const latest=await readCatalogBlockImages(root,'en','000');
+      assert.notDeepEqual(latest.facts,current.img.facts);
+      const activeQuote=(await seedSyntheticFx(db,'a')).quote;
+      assert.ok(latest.fx&&catalogBlockFxImageMatches(latest.meta,latest.facts,
+        {version:activeQuote.version,rateCnyPerUsd:activeQuote.rates.CNY!},latest.fx));
+      const fxPath=path.join(root,'en','000.usd');
+      const latestInodes=await Promise.all([file,fxPath].map(async path=>(await fs.stat(path,{bigint:true})).ino));
+      await assert.rejects(read);
+      assert.equal((await range('refresh-overview',epoch,0,1)).status,'disk_guard');
+      sideReserve=600_000_000n;
+      assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      assert.deepEqual((await read()).codes,current.codes);
+      assert.deepEqual(await Promise.all([file,fxPath].map(async path=>(await fs.stat(path,{bigint:true})).ino)),latestInodes);
+      await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[id]);
+      assert.deepEqual(await range('refresh',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      assert.equal((await readCatalogBlockImages(root,'en','000')).meta.rows,0);
+      await assert.rejects(fs.stat(side),{code:'ENOENT'});
+      assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[],[0],[],1));
+    });
 
     const holder=await db.pool.connect();
     try {

@@ -8,7 +8,9 @@ import {createDatabase,type Database} from '../db/index.js';
 import {readDatabaseEnvironment} from '../local-secrets.js';
 import {
   blockCount,blockKey,blockPolicy,blockVersion,maxBlockFileBytes,prepareBlockFile,readBlockFile,
-  readCatalogBlockImages,writeCatalogBlockFx,writeCatalogBlockImages,
+  readCatalogBlockImages,writeCatalogBlockFx,writeCatalogBlockImages,prepareCatalogBlockOverview,
+  readCatalogBlockOverviewFile,writeCatalogBlockOverviewFile,registerCatalogBlockOverview,removeCatalogBlockOverviewFile,
+  catalogBlockOverviewDirectory,maxCatalogBlockOverviewFileBytes,
 } from './catalog-block-files.js';
 import {catalogBlockFxImageMatches} from './catalog-block-engine.js';
 import type {BlockLocale,BlockFx} from './catalog-block-types.js';
@@ -16,7 +18,7 @@ import {readFxQuote} from './fx.js';
 import {readHeavyWorkPausePercent,type HeavyWorkPausePercent} from './full-sync/disk-policy.js';
 
 type Switch = {action:'enable'|'disable';expected:string|null};
-type Range = {action:'plan'|'plan-dirty'|'refresh'|'refresh-fx';expected:string;locale:BlockLocale;start:number;count:number};
+type Range = {action:'plan'|'plan-dirty'|'refresh'|'refresh-fx'|'refresh-overview';expected:string;locale:BlockLocale;start:number;count:number};
 type Command = {action:'status'} | Switch | Range;
 type DiskPolicy = {root:string;minFree:bigint;pause:HeavyWorkPausePercent};
 const token=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -38,7 +40,7 @@ export function parseBlockCommand(args:readonly string[]):Command {
     if(action==='disable' && epoch==='absent')return {action,expected:null};
     if(token.test(epoch))return {action,expected:epoch.toLowerCase()};
   }
-  if((action==='plan'||action==='plan-dirty'||action==='refresh'||action==='refresh-fx') && token.test(epoch) && args.length===9 &&
+  if((action==='plan'||action==='plan-dirty'||action==='refresh'||action==='refresh-fx'||action==='refresh-overview') && token.test(epoch) && args.length===9 &&
       l==='--locale' && (locale==='zh'||locale==='en'||locale==='ru') &&
       b==='--start-bucket' && n==='--count' && start && count && natural.test(start) && natural.test(count)) {
     const from=Number(start),size=Number(count);
@@ -59,15 +61,26 @@ function diskPolicy(env:NodeJS.ProcessEnv):DiskPolicy {
   if(!min || !/^[1-9]\d{0,17}$/.test(min))throw Error('Set the positive physical free-byte reserve');
   return {root:directory(env),minFree:BigInt(min),pause:readHeavyWorkPausePercent(env.FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT)};
 }
-export function hasBlockDiskBudget(total:bigint,available:bigint,reserve:bigint,pause:HeavyWorkPausePercent) {
+export function hasBlockDiskBudget(total:bigint,available:bigint,reserve:bigint,pause:HeavyWorkPausePercent,scratch=2*maxBlockFileBytes+maxIndexBytes) {
   // Both fact and FX files may be entirely new; the index also needs a
   // temporary copy until its atomic rename. Old files remain during replacement.
-  const remaining=available-BigInt(2*maxBlockFileBytes+maxIndexBytes);
+  const remaining=available-BigInt(scratch);
   return total>0n && available<=total && remaining>=reserve && (total-remaining)*100n<total*BigInt(pause);
 }
 async function room(policy:DiskPolicy) {
   const disk=await fs.statfs(policy.root,{bigint:true});
   return hasBlockDiskBudget(disk.blocks*disk.bsize,disk.bavail*disk.bsize,policy.minFree,policy.pause);
+}
+// A dedicated attachment mount can have less free space than the facts volume.
+async function overviewRoom(policy:DiskPolicy,locale:BlockLocale) {
+  for(const dir of [catalogBlockOverviewDirectory(policy.root,locale),path.join(policy.root,'overview'),policy.root]){
+    try{
+      if(!(await fs.lstat(dir)).isDirectory())throw Error('Invalid overview directory');
+      const disk=await fs.statfs(dir,{bigint:true});
+      return hasBlockDiskBudget(disk.blocks*disk.bsize,disk.bavail*disk.bsize,policy.minFree,policy.pause,maxCatalogBlockOverviewFileBytes+128);
+    }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+  }
+  return false;
 }
 async function checkDirectories(root:string,locale:BlockLocale) {
   if(!(await fs.lstat(root)).isDirectory())throw Error('The block root must be a provisioned directory');
@@ -195,16 +208,40 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
   const policy=cmd.action==='plan'?undefined:diskPolicy(env);
   const entries=policy?await loadIndex(root,cmd.locale,cmd.expected):undefined;
   let changedIndex=false;
+  const overviewPendingBuckets:number[]=[];
   const updatedBuckets:number[]=[],currentBuckets:number[]=[],dirtyBuckets:number[]=[];
   const end=cmd.start+cmd.count,deadline=performance.now()+8000;
   let slot=cmd.start;
   const receipt=(status:string)=>({status,epoch:cmd.expected,locale:cmd.locale,startBucket:cmd.start,
-    count:cmd.count,nextBucket:slot===blockCount?null:slot,updatedBuckets,currentBuckets,dirtyBuckets});
+    count:cmd.count,nextBucket:slot===blockCount?null:slot,updatedBuckets,currentBuckets,dirtyBuckets,
+    ...(overviewPendingBuckets.length?{overviewPendingBuckets}: {})});
   for(;slot<end;slot++) {
     try {
       if(performance.now()>=deadline)return receipt('batch_deadline');
-      if(policy && !await room(policy))return receipt('disk_guard');
+      if(policy&&!(cmd.action==='refresh-overview'?await overviewRoom(policy,cmd.locale):await room(policy)))return receipt('disk_guard');
       const key=blockKey(slot);
+      if(cmd.action==='refresh-overview'){
+        const prior=await currentFile(()=>readCatalogBlockImages(root,cmd.locale,key,false));
+        if(!prior)return receipt('facts_required');
+        const side=await readCatalogBlockOverviewFile(root,cmd.locale,key);
+        const step=await scoped(tx,true,async()=>{
+          const {rows:[stamp]}=await tx.query<{epoch:string;global_version:string|null;locale_version:string|null}>(
+            'SELECT * FROM public.catalog_block_version($1,$2)',[cmd.locale,slot]);
+          if(!stamp||stamp.epoch!==cmd.expected)return {stop:'stale_epoch'} as const;
+          if(prior.meta.epoch!==stamp.epoch||prior.meta.version!==blockVersion(stamp.global_version,stamp.locale_version))
+            return {stop:'facts_required'} as const;
+          return {bytes:await prepareCatalogBlockOverview(tx,prior.meta,prior.facts,side?.bytes)};
+        });
+        if('stop' in step&&step.stop)return receipt(step.stop);
+        if(!policy||!await overviewRoom(policy,cmd.locale))return receipt('disk_guard');
+        await registerCatalogBlockOverview(root,prior.meta);
+        if(!prior.meta.rows)await removeCatalogBlockOverviewFile(root,prior.meta);
+        if('bytes' in step&&step.bytes){
+          dirtyBuckets.push(slot);
+          await writeCatalogBlockOverviewFile(root,prior.meta,step.bytes);updatedBuckets.push(slot);
+        }else currentBuckets.push(slot);
+        continue;
+      }
       const prior=await currentFile(()=>readCatalogBlockImages(root,cmd.locale,key,!!policy));
       // Adopt old signed JSON only when first installing or recovering packed
       // facts. Never convert on a public request or use an outdated version.
@@ -231,7 +268,9 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
       if(file||updateFx){
         dirtyBuckets.push(slot);
         if(!await room(policy))return receipt('disk_guard');
-        if(file)await writeCatalogBlockImages(root,file,fx);
+        if(file){
+          if(await writeCatalogBlockImages(root,file,fx,()=>overviewRoom(policy,cmd.locale))==='pending')overviewPendingBuckets.push(slot);
+        }
         else if(prior&&fx)await writeCatalogBlockFx(root,prior.meta,prior.facts,fx);
         updatedBuckets.push(slot);
       }else currentBuckets.push(slot);

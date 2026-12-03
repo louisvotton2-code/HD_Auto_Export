@@ -15,9 +15,9 @@ const fixture=`
   const store=(m)=>{
     const meta=m.meta??{locale:m.locale,key:m.key,epoch:'e',policy:'p',version:'v',rows:1};
     blocks.set(meta.locale+meta.key,Buffer.alloc(4096,0xd1));
-    const fx=m.action==='loadFx';
-    reply(m.id,{status:'stored',meta,factsToken:fx?null:'1/2/4096/4',
-      installedFxToken:fx?'1/3/4096/4':null,residentBytes:residentBytes()});
+    const fx=m.action==='loadFx', overview=m.action==='loadOverview';
+    reply(m.id,{status:'stored',meta,factsToken:fx||overview?null:'1/2/4096/4',
+      installedFxToken:fx?'1/3/4096/4':null,installedOverviewToken:overview?m.token:undefined,residentBytes:residentBytes()});
   };
   const confirm=(m)=>{
     for(const k of blocks.keys())if(k.startsWith(m.locale))blocks.delete(k);
@@ -35,7 +35,10 @@ const fixture=`
       Atomics.add(counts,0,1);
       if(workerData.mode==='hold'||workerData.mode==='missing')releases.push(m);
       else confirm(m);
-    }else if(m.action==='loadFx'||m.key.startsWith('h'))tasks.push(m);
+    }else if(m.action==='releaseOverview'){
+      reply(m.id,{status:'overview-released',locale:m.locale,key:m.key,remainingAttachments:workerData.mode==='bad-overview'?1:0,
+        freedBytes:0,residentBytes:residentBytes()});
+    }else if(m.action==='loadFx'||m.action==='loadOverview'||m.key.startsWith('h'))tasks.push(m);
     else store(m);
   });
   port.postMessage('ready');
@@ -146,4 +149,34 @@ test('an unexpected worker error invalidates all languages and settles outstandi
   assert.deepEqual(await pending,{status:'fallback',reason:'worker-stopped'});
   assert.equal((await evict).status,'terminated');
   assert.equal(f.worker.threadId,-1);assert.equal(f.stamps.size,0);assert.equal(f.control.metrics().terminationReason,'worker-error');
+});
+
+test('attachment-only release bypasses all four worker slots and low headroom and validates its ACK',async t=>{
+  const f=await start();t.after(()=>f.control.close().then(()=>{}));
+  await f.put('en','000');
+  const held=Array.from({length:4},(_,i)=>f.put('ru','h'+i,10));
+  await Promise.all(held);assert.equal(f.control.pendingCount,4);f.deny();
+  assert.deepEqual(await f.control.releaseOverview('en','000'),{status:'overview-released',locale:'en',key:'000',
+    remainingAttachments:0,freedBytes:0,residentBytes:4096});
+  assert.equal(f.control.metrics().residentBytes,4096);assert.equal(f.control.metrics().confirmedOverviewReleases,1);
+  assert.equal(f.control.pendingCount,4);assert.deepEqual(f.invalidations,[]);
+
+  const bad=await start('bad-overview');
+  const refused=await bad.control.releaseOverview('en',null);
+  assert.equal(refused.status,'terminated');assert.equal(refused.reason,'invalid-release-ack');
+  assert.equal(bad.worker.threadId,-1);assert.deepEqual(bad.invalidations,[undefined]);
+});
+
+test('a worker which stores a superseded attachment after its ACK is made unavailable',async()=>{
+  const f=await start();
+  try{
+    const before=f.control.send({action:'loadOverview',meta:{locale:'ru',key:'003',epoch:'e',policy:'p',version:'v',rows:1},token:'1/2/4/5'},500);
+    const release=f.control.releaseOverview('ru','003');
+    assert.deepEqual(await before,{status:'fallback',reason:'released-overview'});
+    assert.equal((await release).status,'overview-released');
+    f.worker.postMessage({directive:'finish'});
+    await f.exited;
+    assert.equal(f.control.metrics().terminationReason,'stored-after-release');
+    assert.equal(f.control.metrics().residentBytes,0);assert.deepEqual(f.invalidations,[undefined]);
+  }finally{await f.control.close();}
 });

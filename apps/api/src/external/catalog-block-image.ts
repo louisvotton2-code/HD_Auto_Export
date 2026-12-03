@@ -144,3 +144,33 @@ export function readDollarImage(bytes: Buffer, n: number, factsDigest: string, q
   r.finish();
   return columns;
 }
+
+// Independent public scalar attachment. Its digest binds the row order, source
+// epoch and version through the exact, already verified fact image.
+export const maxCatalogBlockOverviewFileBytes = 2048;
+export const overviewPowertrains = [null,'petrol','diesel','hev','phev','erev','bev','lpg','other','unknown'] as const;
+export const overviewDrivetrains = [null,'fwd','rwd','awd','four_wd'] as const;
+const overviewMagic = 'HDCATO01';
+export function overviewByte(row:{make:unknown;model:unknown;trim?:unknown;generation?:unknown;powertrain?:unknown;drivetrain?:unknown}) {
+  const dimension=(x:unknown)=>x===null||typeof x==='string';
+  if(!dimension(row.make)||!dimension(row.model)||!dimension(row.trim)||!dimension(row.generation))return;
+  const power=overviewPowertrains.findIndex(x=>x===row.powertrain),drive=overviewDrivetrains.findIndex(x=>x===row.drivetrain);
+  if(power<0||drive<0)return;
+  const parents=row.make!==null&&row.model!==null;
+  return ((power*overviewDrivetrains.length+drive)*4) + (parents&&row.trim!==null?1:0) + (parents&&row.generation!==null?2:0);
+}
+export function validOverviewByte(n:unknown):n is number {
+  return typeof n==='number'&&Number.isInteger(n)&&n>=0&&n<overviewPowertrains.length*overviewDrivetrains.length*4;
+}
+export function writeOverviewImage(sig:string, values:Buffer) {
+  requireImage(/^[0-9a-f]{64}$/.test(sig)&&values.length<=1024&&values.every(validOverviewByte),'Invalid overview input');
+  return writeEnvelope(overviewMagic,{sig,n:values.length},[values]);
+}
+export function readOverviewImage(file:Buffer,sig:string,n:number) {
+  requireImage(file.length<=maxCatalogBlockOverviewFileBytes,'Oversized overview');
+  const h=readEnvelope(file,overviewMagic);
+  requireImage(h.json.sig===sig&&h.json.n===n&&bounded(n,1024),'Unexpected overview or fact revision');
+  const r=new ColumnReader(file,h.start,h.end),out=r.bytes(n);r.finish();
+  requireImage(out.every(validOverviewByte),'Invalid overview value');
+  return out;
+}

@@ -4,11 +4,12 @@ import { performance } from 'node:perf_hooks';
 
 import type { PublicVehicleQuery } from '@hd/contracts/public';
 import type {
-  BlockBudget, BlockFallback, BlockFx, BlockHeader, BlockLocale, BlockManifest,
+  BlockBudget, BlockFallback, BlockOverviewCounts, BlockFx, BlockHeader, BlockLocale, BlockManifest,
   BlockMeta, BlockPutResult, BlockQueryContext, BlockQueryResult, BlockRef, BlockSourceRow
 } from './catalog-block-types.js';
 export type * from './catalog-block-types.js';
 import {
+  maxCatalogBlockOverviewFileBytes, readOverviewImage, overviewPowertrains, overviewDrivetrains, validOverviewByte,
   catalogBlockImageLimit, dollarOrders, factOrders, readDollarImage, readDollarTag, readFactImage,
   requireImage, writeDollarImage, writeFactImage
 } from './catalog-block-image.js';
@@ -27,7 +28,7 @@ type FxRate = { tag: string | null; n?: bigint; d?: bigint };
 type Estimate = { bytes: number; buildBytes: number; textBytes: number; dimensionBytes: number; vocabulary: Map<string, number> };
 type Packed = {
   key: string; version: string; epoch: string; policy: string; n: number; first?: string; last?: string;
-  bytes: number; payloadBytes: number; fx: string | null; factsDigest?: string; sideBytes?: number; names: Buffer; nameOffsets: Uint32Array; text: Buffer; off: Uint32Array; ids: Buffer;
+  bytes: number; payloadBytes: number; fx: string | null; factsDigest?: string; sideBytes?: number; overview?:Buffer; overviewBytes?:number; names: Buffer; nameOffsets: Uint32Array; text: Buffer; off: Uint32Array; ids: Buffer;
   stamp: BigInt64Array; cny: BigInt64Array; usd: BigInt64Array; miles: Int32Array; year: Int32Array;
   make: Uint16Array; model: Uint16Array; order: Partial<Record<Order, Uint16Array>>;
 };
@@ -111,7 +112,7 @@ function estimate(rows: readonly BlockSourceRow[]): Estimate | null {
   // two dimension IDs 4, and up to seven Uint16 order entries 14.
   let dimensionBytes = 1;
   for (const s of vocabulary.keys()) dimensionBytes += Buffer.byteLength(s) + 1;
-  const bytes = textBytes + 70 * rows.length + 4 + dimensionBytes + 4 * vocabulary.size + 8192;
+  const bytes = textBytes + (rows.every(row=>validOverviewByte(row.overviewByte))?71:70) * rows.length + 4 + dimensionBytes + 4 * vocabulary.size + 8192;
   // Includes the supplied raw row objects, packed output, and sort/build scratch.
   const buildBytes = bytes + tempStrings + rows.length * 48 + vocabulary.size * 256 + 2 * dimensionBytes + 8192;
   return { bytes, buildBytes, textBytes, dimensionBytes, vocabulary };
@@ -178,7 +179,10 @@ function pack(m: BlockMeta, rows: readonly BlockSourceRow[], fx: FxRate, p: Esti
     order.sort((i, j) => compare(b, i, b, j, sort));
     b.order[sort] = order;
   }
-  const arrays = [b.text, b.off, b.ids, b.stamp, b.cny, b.usd, b.miles, b.year,
+  if(rows.length&&rows.every(row=>validOverviewByte(row.overviewByte))) {
+    b.overview=Buffer.from(rows.map(row=>row.overviewByte!));
+  }
+  const arrays = [...(b.overview?[b.overview]:[]),b.text, b.off, b.ids, b.stamp, b.cny, b.usd, b.miles, b.year,
     b.names, b.nameOffsets, b.make, b.model, ...Object.values(b.order)];
   b.payloadBytes = arrays.reduce((sum, array) => sum + array.byteLength, 0);
   // Array storage is measured, including dimension strings. The extra bound covers JS metadata.
@@ -190,7 +194,8 @@ function plan(q: PublicVehicleQuery, ctx: BlockQueryContext): Plan | null {
     q.catalog !== 'curated' || q.view !== 'localized' || q.projection !== 'card' ||
     !Number.isInteger(q.page) || !Number.isInteger(q.pageSize) || q.page < 1 ||
     q.pageSize < 1 || q.pageSize > 48 || (q.page - 1) * q.pageSize > 48 ||
-    !isSafe(ctx.offset) || ctx.offset > 48 || !isSafe(ctx.limit) || ctx.limit > q.pageSize ||
+    !isSafe(ctx.offset) || ctx.offset > 48 || !isSafe(ctx.limit) ||
+    (ctx.prefix===true ? ctx.offset!==0 || q.pageSize>24 || ctx.limit!==q.page*q.pageSize || ctx.limit>72 : ctx.limit>q.pageSize) ||
     typeof q.q !== 'string' || !q.q.trim() || q.q.includes('\n') || q.q.includes('\0') ||
     loneSurrogate.test(q.q) || /^[hH][xX][0-9]+$/.test(q.q) ||
     typeof ctx.needle !== 'string' || !ctx.needle || ctx.needle.length > 512 ||
@@ -288,6 +293,80 @@ function matchBlock(b: Packed, q: PublicVehicleQuery, p: Plan) {
   }
   return { flags, count };
 }
+type MakeWinner = {count:number; newest:Selected};
+class OverviewCounts {
+  private makes=new Map<string,MakeWinner>();
+  private years=new Map<number,number>();
+  // Every permitted combination fits in one byte. Collapse to the independent
+  // display axes once, after counting all authoritative matched identities.
+  private codes=new Uint32Array(200);
+  add(block:Packed,matched:Uint8Array) {
+    const lookup:(MakeWinner|undefined)[]=[];
+    for(let i=0;i<matched.length;i++){
+      if(!matched[i])continue;
+      const code=block.overview![i]!;
+      this.codes[code]=this.codes[code]!+1;
+      const year=block.year[i]!;
+      if(year!==nullInt){
+        this.years.set(year,(this.years.get(year)??0)+1);
+        if(this.years.size>512)return false;
+      }
+      const make=block.make[i]!;
+      if(!make)continue;
+      let winner=lookup[make];
+      if(!winner){
+        const name=block.names.toString('utf8',block.nameOffsets[make-1]!+1,block.nameOffsets[make]??block.names.length-1);
+        winner=this.makes.get(name);
+        if(!winner){
+          if(this.makes.size>=2048)return false;
+          winner={count:0,newest:[block,i]};this.makes.set(name,winner);
+        }
+        lookup[make]=winner;
+      }
+      winner.count++;
+      if(compare(block,i,...winner.newest,'newest')<0)winner.newest=[block,i];
+    }
+    return true;
+  }
+  finish():BlockOverviewCounts {
+    const power=new Map<string,number>(),drive=new Map<string,number>();let hasTrims=false,hasGenerations=false;
+    for(const [code,count] of this.codes.entries()){
+      if(!count)continue;
+      const axes=code>>2,p=overviewPowertrains[Math.floor(axes/overviewDrivetrains.length)],d=overviewDrivetrains[axes%overviewDrivetrains.length];
+      if(p&&p!=='unknown')power.set(p,(power.get(p)??0)+count);
+      if(d)drive.set(d,(drive.get(d)??0)+count);
+      hasTrims ||= (code&1)!==0;hasGenerations ||= (code&2)!==0;
+    }
+    const counts=<K extends string|number>(m:Map<K,number>)=>Array.from(m,([id,count])=>({id:String(id),count}));
+    return {makes:Array.from(this.makes,([id,{count,newest}])=>({id,count,winner:formatId(...newest),publishedUs:newest[0].stamp[newest[1]]!.toString()})),
+      years:counts(this.years),powertrains:counts(power),drivetrains:counts(drive),hasTrims,hasGenerations};
+  }
+}
+
+const witnessBytes=(rows:number)=>2+Math.ceil(rows/8);
+function saveMatches(target:Uint8Array,at:number,flags:Uint8Array,count:number) {
+  target[at]=count&255;
+  target[at+1]=count>>8;
+  if (!count || count===flags.length) return;
+  for (let row=0;row<flags.length;row++) {
+    if (flags[row]) {
+      const byte=at+2+(row>>3);
+      target[byte]=target[byte]! | (1<<(row&7));
+    }
+  }
+}
+
+function restoreMatches(source:Uint8Array,at:number,rows:number) {
+  const count=source[at]! | (source[at+1]!<<8);
+  if (count>rows) return;
+  const flags=new Uint8Array(count?rows:0);
+  if (count===rows) flags.fill(1);
+  else if (count) {
+    for (let row=0;row<rows;row++) flags[row]=(source[at+2+(row>>3)]!>>(row&7))&1;
+  }
+  return {flags,count};
+}
+
 function mergeTop(existing: Selected[], b: Packed, flags: Uint8Array, p: Plan): Selected[] {
   if (!p.needed) return [];
   const ids = b.order[p.sort]!, out: Selected[] = [];
@@ -419,6 +498,7 @@ export function catalogBlockFxImageMatches(meta: BlockMeta, facts: Buffer, fx: N
 /** maxBytes includes conservatively charged metadata. maxBuildBytes covers ONE actively building block. */
 export class BlockCatalog {
   #blocks = new Map<string, Packed>();
+  #factGeneration={en:0,zh:0,ru:0};
   #bytes = 0;
   readonly #max: number;
   readonly #build: number;
@@ -444,6 +524,7 @@ export class BlockCatalog {
     if (this.#bytes + size.bytes > this.#max || size.buildBytes > this.#build) return deny('memory-budget');
     const block = pack(meta, rows, r, size);
     this.#blocks.set(key, block);
+    this.#factGeneration[meta.locale]++;
     this.#bytes += block.bytes - (previous?.bytes ?? 0);
     return { status: 'stored', bytes: block.bytes };
   }
@@ -460,6 +541,7 @@ export class BlockCatalog {
       const base = fromFacts(meta,facts);
       const next = sidecar === null ? base : withDollars(base,fx,sidecar);
       this.#blocks.set(key,next);
+      this.#factGeneration[meta.locale]++;
       this.#bytes += next.bytes - (previous?.bytes ?? 0);
       return {status:'stored', bytes:next.bytes};
     } catch { return deny('invalid-image'); }
@@ -480,12 +562,48 @@ export class BlockCatalog {
       return {status:'stored', bytes:next.bytes};
     } catch { return deny('invalid-image'); }
   }
+  putPackedOverview(meta:BlockMeta,file:Buffer):BlockPutResult {
+    if(!this.#max||!this.#build)return deny('disabled');
+    if(!header(meta)||!blockRef(meta)||!Buffer.isBuffer(file)||file.length>maxCatalogBlockOverviewFileBytes)return deny('invalid-image');
+    const before=this.#blocks.get(keyOf(meta.locale,meta.key));
+    if(!before?.factsDigest||before.version!==meta.version||before.epoch!==meta.epoch||
+       before.policy!==meta.policy||before.n!==meta.rows)return deny('version');
+    // Until the swap, both complete files can be resident.
+    if(file.length>this.#build||this.#bytes+file.length>this.#max)return deny('memory-budget');
+    try{
+      const bytes=readOverviewImage(file,before.factsDigest,before.n);
+      for(let i=0;i<bytes.length;i++){
+        if((bytes[i]!&3)&&(!before.make[i]||!before.model[i]))return deny('invalid-image');
+      }
+      const delta=file.length-(before.overviewBytes??0);
+      before.overview=bytes;before.overviewBytes=file.length;before.bytes+=delta;before.payloadBytes+=delta;this.#bytes+=delta;
+      return {status:'stored',bytes:before.bytes};
+    }catch{return deny('invalid-image');}
+  }
+  overviewCount(locale:BlockLocale,key:string|null) {
+    if(key!==null)return Number(!!this.#blocks.get(keyOf(locale,key))?.overview);
+    let count=0;
+    for(const [address,block] of this.#blocks)if(address.startsWith(locale+'\0')&&block.overview)count++;
+    return count;
+  }
+  removeOverview(locale:BlockLocale,key:string) {
+    const block=this.#blocks.get(keyOf(locale,key));
+    if(!block?.overview)return 0;
+    const released=block.overviewBytes??block.overview.length;
+    delete block.overview;delete block.overviewBytes;
+    block.bytes-=released;block.payloadBytes-=released;this.#bytes-=released;
+    return released;
+  }
   remove(locale: BlockLocale, key: string) {
     const id = keyOf(locale, key), b = this.#blocks.get(id);
     if (!b) return false;
+    this.#factGeneration[locale]++;
     this.#bytes -= b.bytes; return this.#blocks.delete(id);
   }
-  clear() { this.#blocks.clear(); this.#bytes = 0; }
+  clear() {
+    for(const locale of locales)this.#factGeneration[locale]++;
+    this.#blocks.clear();this.#bytes=0;
+  }
   get residentBytes(): number { return this.#bytes; }
   footprint() {
     const empty = (): Usage => ({ blocks: 0, rows: 0, bytes: 0, payloadBytes: 0 });
@@ -523,13 +641,30 @@ export class BlockCatalog {
       if (b.last) last = b.last;
       checked.push(b);
     }
+    const prior=ctx.reuseMatches;
+    let capture:Uint8Array|undefined,predicate='';
+    if(ctx.captureMatches||prior){
+      predicate=JSON.stringify([manifest.locale,manifest.epoch,manifest.policy,q,ctx.needle,p.tag??null]);
+      if(ctx.overview || checked.length>1024 || (ctx.captureMatches && (!ctx.prefix||ctx.overlay||prior)) ||
+          (prior && (!ctx.overlay||ctx.prefix||prior.generation!==this.#factGeneration[manifest.locale]||prior.predicate!==predicate)))return deny('match-witness');
+      const bytes=checked.reduce((sum,b)=>sum+witnessBytes(b.n),0);
+      if(bytes>this.#build || (prior && (!(prior.data instanceof Uint8Array)||prior.data.length!==bytes)))
+        return deny('match-witness');
+      if(ctx.captureMatches)capture=new Uint8Array(bytes);
+    }
     const overlay = ctx.overlay === undefined ? undefined : prepareOverlay(checked,manifest,ctx,p,this.#build);
     if (overlay === null) return deny('overlay');
     if (overlay?.current) checked.push(overlay.current);
-    let total = 0, top: Selected[] = [];
+    if(ctx.overview&&(ctx.limit!==0||ctx.offset!==0||this.#build<2*1024*1024))return deny('overview-budget');
+    if(ctx.overview&&checked.some(block=>block.n&&!block.overview))return deny('overview-missing');
+    const overview=ctx.overview?new OverviewCounts():undefined;
+    let total = 0, top: Selected[] = [], at=0;
     for (const block of checked) {
       if (!time(ctx.deadlineMs)) return deny('deadline');
-      const matched = matchBlock(block,q,p);
+      const matched = prior && block!==overlay?.current ? restoreMatches(prior.data,at,block.n) : matchBlock(block,q,p);
+      if(!matched)return deny('match-witness');
+      if(capture)saveMatches(capture,at,matched.flags,matched.count);
+      if(capture||prior)at+=witnessBytes(block.n);
       for (const index of overlay?.removed.get(block) ?? []) {
         if (matched.flags[index]) {
           matched.flags[index] = 0;
@@ -537,9 +672,15 @@ export class BlockCatalog {
         }
       }
       total += matched.count;
-      if (matched.count) top = mergeTop(top,block,matched.flags,p);
+      if(matched.count){
+        if(overview&&!overview.add(block,matched.flags))return deny('overview-cardinality');
+        top=mergeTop(top,block,matched.flags,p);
+      }
     }
     if (!time(ctx.deadlineMs)) return deny('deadline');
-    return { status: 'hit', total, ids: top.slice(p.offset, p.offset + p.limit).map(([b, i]) => formatId(b, i)) };
+    const ids=top.slice(p.offset,p.offset+p.limit).map(([b,i])=>formatId(b,i));
+    if(overview) return {status:'hit',total,ids,overview:overview.finish()};
+    return capture ? {status:'hit',total,ids,matches:{generation:this.#factGeneration[manifest.locale],predicate,data:capture}}
+      : {status:'hit',total,ids};
   }
 }

@@ -1,21 +1,24 @@
 import {performance} from 'node:perf_hooks';
 import type {Worker} from 'node:worker_threads';
 import type {PublicVehicleQuery} from '@hd/contracts/public';
-import type {BlockLocale, BlockManifest, BlockMeta, BlockQueryContext, BlockQueryResult} from './catalog-block-types.js';
+import type {BlockFx, BlockLocale, BlockManifest, BlockMeta, BlockQueryContext, BlockQueryResult} from './catalog-block-types.js';
 
 export type CatalogBlockRequest =
   | {action:'load';locale:BlockLocale;key:string}
   | {action:'loadFx';meta:BlockMeta}
+  | {action:'loadOverview';meta:BlockMeta;token:string}
   | {action:'query';manifest:BlockManifest;query:PublicVehicleQuery;options:Omit<BlockQueryContext,'deadlineMs'>};
 export type CatalogBlockReply = BlockQueryResult | {
-  status:'stored';meta:BlockMeta;residentBytes:number;factsToken:string|null;installedFxToken:string|null
+  status:'stored';meta:BlockMeta;residentBytes:number;factsToken:string|null;installedFxToken:string|null;installedFx?:NonNullable<BlockFx>;installedOverviewToken?:string
 };
 type ReleaseAck = {status:'released';locale:BlockLocale;remainingBlocks:0;residentBytes:number};
 type Stopped = {status:'terminated';reason:string;exitCode:number|null} | {status:'termination-failed';reason:string};
+type OverviewReleaseAck = {status:'overview-released';locale:BlockLocale;key:string|null;remainingAttachments:0;freedBytes:number;residentBytes:number};
 export type CatalogBlockRelease = ReleaseAck | Stopped;
-type Options = {hasHeadroom:()=>boolean;onInvalidate:(locale?:BlockLocale)=>void;releaseTimeoutMs?:number};
-type Task = {action:CatalogBlockRequest['action'];locale:BlockLocale;key?:string;respond:(value:CatalogBlockReply)=>void};
-type Release = {id:number;locale:BlockLocale;done:Promise<CatalogBlockRelease>;resolve:(value:CatalogBlockRelease)=>void;timer:NodeJS.Timeout};
+type ManagementResult=CatalogBlockRelease|OverviewReleaseAck;
+type Options = {hasHeadroom:()=>boolean;onInvalidate:(locale?:BlockLocale)=>void;onIdle?:()=>void;releaseTimeoutMs?:number};
+type Task = {action:CatalogBlockRequest['action'];locale:BlockLocale;key?:string;meta?:BlockMeta;token?:string;retirement?:Release;respond:(value:CatalogBlockReply)=>void};
+type Release = {id:number;scope:string;locale:BlockLocale;key?:string|null;confirmed?:boolean;done:Promise<ManagementResult>;resolve:(value:ManagementResult)=>void;timer:NodeJS.Timeout};
 
 const fail=(reason:string)=>({status:'fallback' as const,reason});
 const bytes=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
@@ -27,7 +30,7 @@ export class CatalogBlockControl {
   private accepting=true;
   private seq=0;
   private tasks=new Map<number,Task>();
-  private releases=new Map<BlockLocale,Release>();
+  private releases=new Map<string,Release>();
   private activeRelease?:Release;
   private frozen=new Set<BlockLocale>();
   private confirmed=new Set<BlockLocale>();
@@ -39,6 +42,7 @@ export class CatalogBlockControl {
   private lastResident:number|null=0;
   private peakResident=0;
   private releaseAcks=0;
+  private overviewReleases=0;
   private readonly releaseMs:number;
 
   constructor(private worker:Worker,private options:Options) {
@@ -59,9 +63,11 @@ export class CatalogBlockControl {
   send(body:CatalogBlockRequest,ms:number,signal?:AbortSignal):Promise<CatalogBlockReply> {
     if(signal?.aborted)return Promise.resolve(fail('aborted'));
     if(!Number.isFinite(ms)||ms<=0||ms>2_147_483_647)return Promise.resolve(fail('deadline'));
-    const locale=body.action==='query'?body.manifest.locale:body.action==='loadFx'?body.meta.locale:body.locale;
+    const locale=body.action==='query'?body.manifest.locale:body.action!=='load'?body.meta.locale:body.locale;
     if(!this.accepting)return Promise.resolve(fail('worker-stopped'));
     if(this.frozen.has(locale))return Promise.resolve(fail('released-locale'));
+    if(body.action==='loadOverview'&&(this.releases.has(locale+'/*')||this.releases.has(locale+'/'+body.meta.key)))
+      return Promise.resolve(fail('released-overview'));
     if(this.tasks.size>=4||!this.options.hasHeadroom())return Promise.resolve(fail('capacity'));
 
     const id=++this.seq;
@@ -79,27 +85,48 @@ export class CatalogBlockControl {
       const abort=()=>respond(fail('aborted'));
       const timer=setTimeout(()=>respond(fail('deadline')),ms);
       signal?.addEventListener('abort',abort,{once:true});
-      const key=body.action==='query'?undefined:body.action==='loadFx'?body.meta.key:body.key;
-      this.tasks.set(id,{action:body.action,locale,key,respond});
+      const key=body.action==='query'?undefined:body.action==='load'?body.key:body.meta.key;
+      this.tasks.set(id,{action:body.action,locale,key,respond,meta:'meta' in body?body.meta:undefined,
+        token:body.action==='loadOverview'?body.token:undefined});
       try {this.worker.postMessage({...body,id,expiresAt:performance.timeOrigin+performance.now()+ms});}
       catch {this.tasks.delete(id);respond(fail('transfer'));}
     });
   }
 
   releaseLocale(locale:BlockLocale):Promise<CatalogBlockRelease> {
+    return this.requestRelease(locale);
+  }
+
+  releaseOverview(locale:BlockLocale,key:string|null):Promise<OverviewReleaseAck|Stopped> {
+    if(key!==null&&!/^[0-3][0-9a-f]{2}$/.test(key))return this.shutdown('invalid-release-key');
+    return this.requestRelease(locale,key);
+  }
+
+  private requestRelease(locale:BlockLocale):Promise<CatalogBlockRelease>;
+  private requestRelease(locale:BlockLocale,key:string|null):Promise<OverviewReleaseAck|Stopped>;
+  private requestRelease(locale:BlockLocale,key?:string|null):Promise<ManagementResult> {
     if(this.ending)return this.ending;
-    const existing=this.releases.get(locale);
+    const scope=key===undefined?locale:locale+'/'+(key??'*');
+    const existing=this.releases.get(scope);
     if(existing)return existing.done;
     if(locale!=='en' && locale!=='ru' && locale!=='zh')return this.shutdown('invalid-release-locale');
-    let resolve!:(value:CatalogBlockRelease)=>void;
-    const done=new Promise<CatalogBlockRelease>(settle=>{resolve=settle;});
-    const entry:Release={id:++this.seq,locale,done,resolve,
+    let resolve!:(value:ManagementResult)=>void;
+    const done=new Promise<ManagementResult>(settle=>{resolve=settle;});
+    const entry:Release={id:++this.seq,locale,key,scope,done,resolve,
       timer:setTimeout(()=>{void this.shutdown('release-deadline');},this.releaseMs)};
-    this.releases.set(locale,entry);
-    this.frozen.add(locale);
-    try {this.options.onInvalidate(locale);}
-    catch {void this.shutdown('invalidate-error');return done;}
-    for(const task of this.tasks.values())if(task.locale===locale)task.respond(fail('released-locale'));
+    this.releases.set(scope,entry);
+    if(key===undefined){
+      this.frozen.add(locale);
+      try {this.options.onInvalidate(locale);}
+      catch {void this.shutdown('invalidate-error');return done;}
+    }
+    for(const task of this.tasks.values())if(task.locale===locale){
+      if(key===undefined)task.respond(fail('released-locale'));
+      else if(task.action==='loadOverview'&&(key===null||key===task.key)){
+        task.retirement??=entry;
+        task.respond(fail('released-overview'));
+      }
+    }
     this.dispatchRelease();
     return done;
   }
@@ -109,9 +136,9 @@ export class CatalogBlockControl {
     const next=this.releases.values().next().value;
     if(!next)return;
     this.activeRelease=next;
-    // At most one command on the control lane; other languages are coalesced
-    // in a three-language queue and share the original caller deadline.
-    try {this.worker.postMessage({id:next.id,action:'release',locale:next.locale});}
+    // Full and attachment-only retirements share one acknowledged control lane.
+    try {this.worker.postMessage(next.key===undefined?{id:next.id,action:'release',locale:next.locale}:
+      {id:next.id,action:'releaseOverview',locale:next.locale,key:next.key});}
     catch {void this.shutdown('release-transfer');}
   }
 
@@ -119,19 +146,22 @@ export class CatalogBlockControl {
     if(bytes(value)){this.lastResident=value;this.peakResident=Math.max(this.peakResident,value);}
   }
 
-  private receive=(message:{id:number;residentBytes?:number;result?:CatalogBlockReply|ReleaseAck})=>{
+  private receive=(message:{id:number;residentBytes?:number;result?:CatalogBlockReply|ReleaseAck|OverviewReleaseAck})=>{
     if(!this.accepting||!message||!Number.isSafeInteger(message.id))return;
     const {id,result}=message;
     const release=this.activeRelease;
     if(release && id===release.id){
-      if(result?.status!=='released'||result.locale!==release.locale||result.remainingBlocks!==0||!bytes(result.residentBytes)){
+      const full=release.key===undefined;
+      if(!result||(result.status!=='released'&&result.status!=='overview-released')||result.locale!==release.locale||
+        !bytes(result.residentBytes)||(full?result.status!=='released'||result.remainingBlocks!==0:
+          result.status!=='overview-released'||result.key!==release.key||result.remainingAttachments!==0||!bytes(result.freedBytes))){
         void this.shutdown('invalid-release-ack');return;
       }
-      this.account(result.residentBytes);
-      this.confirmed.add(release.locale);
-      this.releaseAcks++;
+      this.account(result.residentBytes);release.confirmed=true;
+      if(full){this.confirmed.add(release.locale);this.releaseAcks++;}
+      else this.overviewReleases++;
       clearTimeout(release.timer);
-      this.releases.delete(release.locale);
+      this.releases.delete(release.scope);
       this.activeRelease=undefined;
       release.resolve(result);
       this.dispatchRelease();
@@ -143,22 +173,27 @@ export class CatalogBlockControl {
     const valid=result?.status==='fallback' && typeof result.reason==='string'
       || result?.status==='hit' && task.key===undefined && Array.isArray(result.ids) && bytes(result.total)
       || result?.status==='stored' && result.meta?.locale===task.locale && result.meta.key===task.key && bytes(result.residentBytes)
+        && (!task.meta || result.meta.epoch===task.meta.epoch && result.meta.policy===task.meta.policy &&
+          result.meta.rows===task.meta.rows && result.meta.version===task.meta.version)
         && (task.action==='load' && token(result.factsToken) && (result.installedFxToken===null || token(result.installedFxToken))
-          || task.action==='loadFx' && result.factsToken===null && token(result.installedFxToken));
+          || task.action==='loadFx' && result.factsToken===null && token(result.installedFxToken)
+          || task.action==='loadOverview' && result.factsToken===null && result.installedFxToken===null && token(result.installedOverviewToken)
+            && result.installedOverviewToken===task.token);
     if(!valid||!result){
       void this.shutdown('invalid-worker-reply');return;
     }
     if(result.status==='stored'){
-      if(this.confirmed.has(task.locale)){void this.shutdown('stored-after-release');return;}
+      if(this.confirmed.has(task.locale)||task.retirement?.confirmed){void this.shutdown('stored-after-release');return;}
       this.account(result.residentBytes);
     }
     this.tasks.delete(id);
     task.respond(this.frozen.has(task.locale)?fail('released-locale'):result);
+    if (this.tasks.size===0) this.options.onIdle?.();
   };
 
   metrics() {
     return {active:this.active,pendingCount:this.tasks.size,releaseInFlight:this.activeRelease?.locale??null,
-      waitingReleases:this.releases.size-(this.activeRelease?1:0),confirmedReleases:this.releaseAcks,
+      waitingReleases:this.releases.size-(this.activeRelease?1:0),confirmedReleases:this.releaseAcks,confirmedOverviewReleases:this.overviewReleases,
       residentBytes:this.lastResident,peakResidentBytes:this.peakResident,terminated:this.didExit,
       terminationFailed:this.terminationFailed,terminationReason:this.stopReason,exitCode:this.exitCode};
   }
