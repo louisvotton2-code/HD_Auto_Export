@@ -153,7 +153,8 @@ test('retry admission coalesces buckets and has a shared eight-per-five-seconds 
     runtime['retryFile']('en/'+blockKey(i),'same-token');
   }
   assert.equal(runtime.metrics().fileRetries,18);
-  const now=performance.now();
+  // Exact five-second boundaries in the simulated clock must not round a ULP early.
+  const now=Math.ceil(performance.now());
   runtime['retryDueFiles'](now+29_000);assert.equal(admitted.length,0);
   runtime['retryDueFiles'](now+31_000);assert.equal(admitted.length,8);
   runtime['retryDueFiles'](now+32_000);assert.equal(admitted.length,8);

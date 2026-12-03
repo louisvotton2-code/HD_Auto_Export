@@ -767,3 +767,49 @@ test('English title, inline and legacy details cannot share cache entries or in-
  assert.equal((await old()).shape,'legacy');assert.equal((await inline()).shape,'inline');assert.equal((await title()).shape,'title');
  assert.equal(oldLoads,1);assert.equal(newLoads,1);assert.equal(titleLoads,1);await cache.close();
 });
+
+for (const strategy of ['browse','offset'] as const) test(
+  `only an admitted queued owner can prepare a ${strategy} read, with cancellation shared across waiters`, async () => {
+  const cache=new PublicCatalogCache({namespace:'hd:queued-hint',maxConcurrentLoads:1,maxQueuedLoads:1},
+    {readRevision:async()=>version()});
+  const hold=deferred<void>();
+  const admitted=deferred<AbortSignal>();
+  let hints=0, reads=0;
+  const hint=(deadline:number,signal:AbortSignal)=>{
+    assert.ok(deadline>performance.now());
+    hints++;
+    admitted.resolve(signal);
+  };
+  const read=(key:string,signal?:AbortSignal)=>{
+    const load=async()=>{
+      reads++;
+      if(key==='open')await hold.promise;
+      return {revision:version(),value:key};
+    };
+    return strategy==='browse' ? cache.getBrowseSnapshot('list',key,load,signal,undefined,hint)
+      : cache.getOffsetListSnapshot(key,load,false,signal,1,undefined,hint);
+  };
+  const open=read('open');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(hints,0);
+  const owner=new AbortController();
+  const first=assert.rejects(read('queued',owner.signal),{status:503});
+  const flightSignal=await admitted.promise;
+  const joiner=read('queued');
+  await new Promise(resolve=>setImmediate(resolve));
+  await assert.rejects(read('over-capacity'),{reason:'load-capacity'});
+  assert.equal(hints,1);
+  assert.equal(reads,1);
+  owner.abort();
+  await first;
+  assert.equal(flightSignal.aborted,false);
+  hold.resolve();
+  await open;
+  assert.equal((await joiner).value,'queued');
+  assert.equal(flightSignal.aborted,true);
+  assert.equal((await read('queued')).value,'queued');
+  assert.equal(hints,1);
+  assert.equal(reads,2);
+  assert.equal(cache.metrics().activeLoads,0);
+  await cache.close();
+});

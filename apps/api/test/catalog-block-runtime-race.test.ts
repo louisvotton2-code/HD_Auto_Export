@@ -91,3 +91,38 @@ for (const event of ['release', 'close'] as const) {
     assert.deepEqual(sent, []);
   });
 }
+
+test('missing selected-language overview coverage returns before the manifest read',async()=>{
+  const {runtime,meta,sent}=fixture();
+  const zh={...meta('zh','000',initial),rows:1};
+  runtime['rememberStamp'](zh);
+  runtime['overviewTokens'].zh.set(zh.key,'1/2/3/4');
+  runtime['rememberStamp']({...meta('en','000',initial),rows:1});
+  let manifestCalls=0;
+  const result=await runtime.selectSupplier({
+    tx:{query:async()=>{manifestCalls++;return {rows:[databaseManifest]};}} as unknown as PoolClient,
+    query,quote:null,offset:0,limit:0,remainingMs:3000,overview:true
+  });
+  assert.deepEqual(result,{fallback:'overview-unavailable'});
+  assert.equal(manifestCalls,0);assert.deepEqual(sent,[]);
+});
+
+for(const changeAt of ['manifest','worker'] as const) {
+  test('overview withdrawn while waiting for '+changeAt+' is discarded',async()=>{
+    const {runtime,meta}=fixture();
+    runtime['rememberStamp']({...meta('en','000',initial),rows:1});
+    runtime['overviewTokens'].en.set('000','1/2/3/4');
+    const entered=gate(),deliver=gate();
+    const wait=async(stage:'manifest'|'worker')=>{if(changeAt===stage){entered.open();await deliver.wait;}};
+    let workerCalls=0;
+    runtime['control']!.send=async()=>{workerCalls++;await wait('worker');return {status:'hit',ids:[],total:0};};
+    const result=runtime.selectSupplier({
+      tx:{query:async()=>{await wait('manifest');return {rows:[databaseManifest]};}} as unknown as PoolClient,
+      query,quote:null,offset:0,limit:0,remainingMs:3000,overview:true
+    });
+    await entered.wait;
+    runtime['forgetOverview']('en','000');deliver.open();
+    assert.deepEqual(await result,{fallback:'changed-cache'});
+    assert.equal(workerCalls,changeAt==='worker'?1:0);
+  });
+}
