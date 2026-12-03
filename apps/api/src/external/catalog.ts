@@ -487,6 +487,8 @@ const filterFrom = (query: CatalogMatchQuery, table:'external_catalog_filter'|'s
 const visibleLocaleMasks = `(CASE $1::text WHEN 'zh' THEN ARRAY[1,3,5,7] WHEN 'en' THEN ARRAY[2,3,6,7]
   WHEN 'ru' THEN ARRAY[4,5,6,7] ELSE ARRAY[]::integer[] END)::smallint[]`;
 const filterVisible = `WHERE f.active AND f.locale_mask<>0 AND f.locale_mask=ANY(${visibleLocaleMasks})`;
+export const activeSupplierLocaleCountSql = `SELECT sum(s.locale_counts[visible.mask])::int AS total
+  FROM external_catalog_state s CROSS JOIN unnest(${visibleLocaleMasks}) AS visible(mask) WHERE s.id=1`;
 function scopedSearchJoin(query:CatalogMatchQuery,keywordMatch:boolean) {
   const table=keywordMatch?'external_catalog_keyword_match':'external_catalog_search';
   const fields=query.q?.includes('\n')?',stock_text,make_text,model_text,title_text':'';
@@ -647,8 +649,7 @@ export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quot
   const match=matches(query,quote,indexedHan),{where,values}=match;
   if (!where) {
     // Count the same active locale masks in the caller's catalog snapshot.
-    const result = await tx.query<{total:number|null}>(`SELECT sum(s.locale_counts[visible.mask])::int AS total
-      FROM external_catalog_state s CROSS JOIN unnest(${visibleLocaleMasks}) AS visible(mask) WHERE s.id=1`, values);
+    const result = await tx.query<{total:number|null}>(activeSupplierLocaleCountSql, values);
     const total = result.rows[0]?.total;
     if (total == null) throw new ApiError(503,'SERVICE_UNAVAILABLE','Public catalog is temporarily unavailable.',undefined,true);
     return total;

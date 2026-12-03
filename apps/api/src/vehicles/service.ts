@@ -1016,7 +1016,7 @@ export class InventoryService {
         ? await readLiteralCoverage(tx,query) : undefined;
       // If every supplier in the actual language and make/model scope matches,
       // structured filters can use their original indexes without a text join.
-      const coversScope=coverage!==undefined && coverage.matches===coverage.members;
+      const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
       const supplierQuery=coversScope?{...query,q:undefined}:query;
       const sourceMode=coversScope?'legacy':countMode;
       const supplierHan=!coversScope && indexedHan;
