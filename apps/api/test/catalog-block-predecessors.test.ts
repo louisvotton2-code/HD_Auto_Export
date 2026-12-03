@@ -7,13 +7,14 @@ import path from 'node:path';
 import {migrate} from 'drizzle-orm/node-postgres/migrator';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
+import {lockCatalogBlockSources} from '../src/external/catalog-block-page.js';
 
 test('bounded real ledger reconciles two and three consecutive commits without changing source eligibility',async t=>{
   const url=new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   if(url.hostname!=='127.0.0.1'||url.pathname!=='/postgres'||url.search||url.hash||!['postgres:','postgresql:'].includes(url.protocol))throw Error('Expected explicitly isolated local PostgreSQL admin URL');
   const root=createDatabase(url.href,1),name='hd_delta_edges_'+randomBytes(8).toString('hex');
   url.pathname='/'+name;
-  const db=createDatabase(url.href,3),input=(bucket:number,globalVersion:string|null,localeVersion:string|null)=>({bucket,globalVersion,localeVersion});
+  const db=createDatabase(url.href,2),input=(bucket:number,globalVersion:string|null,localeVersion:string|null)=>({bucket,globalVersion,localeVersion});
   const key=(bucket:number,i:number)=>(bucket<<6).toString(16).padStart(4,'0')+'0000-0000-4000-8000-'+String(i).padStart(12,'0');
   const A=key(0,1),B=key(0,2),C=key(0,3),group=(bucket:number,n:number)=>Array.from({length:n},(_,i)=>key(bucket,i+1));
   const localized={en:{title:{text:'green'}},zh:{title:{text:'公开'}},ru:{title:{text:'машина'}}};
@@ -32,11 +33,53 @@ test('bounded real ledger reconciles two and three consecutive commits without c
     const disabled=(await db.pool.query('SELECT public.set_catalog_block_tracking($1,false) epoch',[epoch])).rows[0]!.epoch;
     return (await db.pool.query('SELECT public.set_catalog_block_tracking($1,true) epoch',[disabled])).rows[0]!.epoch as string;
   };
+  // A file built with no ledger row still has one public vehicle. Withdraw it
+  // before the reader starts, then interleave ledger reset between snapshot
+  // acquisition and the reader's first manifest query on a second connection.
+  const checkConcurrentReset=async(bucket:number,fenced:boolean)=>{
+    const before=await now(bucket),id=key(bucket,1);
+    assert.deepEqual(before.ref,input(bucket,null,null));
+    const oldFile=(await db.pool.query("SELECT rows FROM public.read_catalog_block_page('en',$1,NULL,128)",[bucket])).rows[0]!.rows;
+    assert.deepEqual(oldFile.map((row:{id:string})=>row.id),[id]);
+    await db.pool.query("UPDATE public.external_listings SET upstream_state='withdrawn' WHERE id=$1",[id]);
+    await db.transaction(async tx=>{
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+      assert.equal(await lockCatalogBlockSources(tx,1000),true);
+      await tx.query('SELECT pg_current_snapshot()');
+      const truncate=()=>db.transaction(async writer=>{
+        await writer.query("SET LOCAL lock_timeout='1s'");
+        await writer.query('TRUNCATE public.external_catalog_read_block_versions');
+      });
+      if(fenced)await assert.rejects(truncate(),{code:'55P03'});
+      else await truncate();
+      const manifest=(await tx.query("SELECT epoch,global_versions[$1] AS v FROM public.catalog_block_manifest('en')",[bucket+1])).rows[0]!;
+      assert.equal(manifest.epoch,before.epoch);
+      assert.equal(manifest.v===null,!fenced);
+      assert.deepEqual((await tx.query("SELECT rows FROM public.read_catalog_block_page('en',$1,NULL,128)",[bucket])).rows[0]!.rows,[]);
+      if(fenced){
+        const delta=(await tx.query("SELECT * FROM public.read_catalog_block_delta('en',$1,$2)",[before.epoch,JSON.stringify([before.ref])])).rows[0]!;
+        assert.deepEqual(delta,{usable:true,ids:[id],rows:[]});
+      }
+    });
+    if(fenced){
+      // A reset already in flight fences old readers as well. Once it commits,
+      // a fresh manifest cannot authorize the former files.
+      await db.transaction(async writer=>{
+        await writer.query('TRUNCATE public.external_catalog_read_block_versions');
+        await db.transaction(async tx=>{
+          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+          assert.equal(await lockCatalogBlockSources(tx,1000),false);
+        });
+      });
+    }
+    assert.deepEqual((await db.pool.query("SELECT * FROM public.catalog_block_manifest('en')")).rows,[]);
+  };
   const historic=await mkdtemp(path.join(tmpdir(),'hd-signed-0069-'));
   const source=new URL('../migrations/',import.meta.url);
   let created=false;
   try{
-    await root.pool.query('CREATE DATABASE "'+name+'"');created=true;
+    const admin=await root.pool.connect();
+    try{await admin.query('CREATE DATABASE "'+name+'"');created=true;}finally{admin.release(true);}
     const journal=JSON.parse(await readFile(new URL('meta/_journal.json',source),'utf8'));
     const entries=(journal.entries as {idx:number;tag:string}[]).filter(e=>e.idx<=69);
     assert.equal(entries.length,70);assert.equal(entries.at(-1)?.tag,'0069_external_catalog_read_blocks');
@@ -46,7 +89,7 @@ test('bounded real ledger reconciles two and three consecutive commits without c
     await migrate(db.orm,{migrationsFolder:historic});
     const priorLedger=(await db.pool.query('SELECT hash,created_at FROM drizzle.__drizzle_migrations ORDER BY created_at')).rows;
     assert.equal(priorLedger.length,70);
-    const all=[A,B,C,...group(1,33),...group(2,32),...group(3,32),...group(4,32),...group(5,32),...group(6,1)];
+    const all=[A,B,C,...group(1,33),...group(2,32),...group(3,32),...group(4,32),...group(5,32),...group(6,1),key(7,1),key(8,1)];
     await db.transaction(async tx=>{
       await tx.query(`INSERT INTO public.external_listings(id,provider,platform_id,external_id,source_revision,source_hash,source_data,upstream_state,fetched_at,published_at)
         SELECT id,'synthetic','synthetic',id::text,1,repeat('c',64),'{}','active',now(),now() FROM unnest($1::uuid[]) i(id)`,[all]);
@@ -54,6 +97,8 @@ test('bounded real ledger reconciles two and three consecutive commits without c
         SELECT id,now(),'Synthetic','https://catalog.example.invalid/car','{"make":{"id":"a","name":"A"},"model":{"id":"b","name":"B"}}',
         1234.50,'[]',$2::jsonb,'{}' FROM unnest($1::uuid[]) i(id)`,[all,JSON.stringify(localized)]);
     });
+    await db.pool.query('SELECT public.set_catalog_block_tracking(epoch,true) FROM public.external_catalog_read_block_state');
+    await t.test('signed 0069 reset exposes the stale null token to an earlier snapshot',()=>checkConcurrentReset(7,false));
     const epoch=(await db.pool.query('SELECT public.set_catalog_block_tracking(epoch,true) e FROM public.external_catalog_read_block_state')).rows[0]!.e;
     const initial=await now();
     await price([A]);const first=await now();
@@ -125,6 +170,10 @@ test('bounded real ledger reconciles two and three consecutive commits without c
       assert.equal((await proof(epoch2,[second.ref])).usable,false);
       await db.pool.query('TRUNCATE public.external_catalog_read_block_versions');
       assert.equal((await proof(epoch2,[sameToken.ref])).usable,false);
+    });
+    await t.test('reader-first and reset-first interleavings both protect the old file',async()=>{
+      await db.pool.query('SELECT public.set_catalog_block_tracking(epoch,true) FROM public.external_catalog_read_block_state');
+      await checkConcurrentReset(8,true);
     });
   }finally{
     await db.close();

@@ -4,6 +4,21 @@ SET LOCAL lock_timeout='250ms';
 SET LOCAL statement_timeout='5s';
 SELECT public.guard_external_keyword_term_writer();
 --> statement-breakpoint
+-- TRUNCATE can erase rows even for a repeatable-read snapshot that has not
+-- opened the ledger yet. Every block reader, including 0069 readers, locks
+-- the filter before its first SELECT. Fence the rare ledger reset against
+-- that lock before commit. If a reader holds it, the whole TRUNCATE rolls back.
+-- Ordinary sync writes and read-only requests use their existing lock modes.
+CREATE OR REPLACE FUNCTION public.reset_catalog_read_blocks() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF TG_RELID='public.external_catalog_read_block_versions'::regclass THEN
+    LOCK TABLE ONLY public.external_catalog_filter IN ACCESS EXCLUSIVE MODE NOWAIT;
+  END IF;
+  UPDATE public.external_catalog_read_block_state SET epoch=gen_random_uuid(),enabled=false WHERE singleton;
+  RETURN NULL;
+END $$;
+--> statement-breakpoint
 -- A NULL predecessor is the genuine initial token. A present UUID list
 -- certifies the edge to the immediately following version. A NULL list
 -- means this predecessor was never observed or deliberately discarded.
