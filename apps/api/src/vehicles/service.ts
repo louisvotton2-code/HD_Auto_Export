@@ -25,7 +25,7 @@ import {emptyLocalization,syncLocalization,applyLocalizationInput,projectDisplay
 import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
-import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -1008,10 +1008,9 @@ export class InventoryService {
       const countMode=includeExternal&&!indexedHan?await externalKeywordMatchMode(tx,query,'count'):'legacy';
       // An exact count is independent of offset, cursor and sort. The ordered
       // memberships contain publication time, but no mileage or price values.
-      const pageMode=isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query)?countMode:'legacy';
       const term=this.publicKeywordTermPostings&&includeExternal
         ? await readRegisteredKeywordTerm(tx,query,countMode) : undefined;
-      const countWithSearchPage=includeExternal&&(!term||term.total!==undefined)&&canCountExternalSearchPage(query,indexedHan,pageMode);
+      const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(query,countMode,indexedHan,term);
       let externalTotal=term?.total;
       if(includeExternal&&!countWithSearchPage&&externalTotal===undefined) {
         phase?.('supplier_count');
@@ -1059,7 +1058,7 @@ export class InventoryService {
       if(includeExternal&&items.length<limit) {
         phase?.('supplier_page');
         const external=await listExternalPage(tx,query,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
-          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,pageMode,sort==='newest'&&term?.total!==undefined?term:undefined);
+          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,pageMode,pageTerm);
         items.push(...external.items);anchors.push(...external.anchors.map(after=>({stream:'external' as const,after})));
         externalTotal=external.total??externalTotal;
       }
