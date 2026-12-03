@@ -3,7 +3,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/'production'))
-from catalog_block_refresh_step import Binding, Command, FX, FACTS, LOCALES, OVERVIEW, PLAN, ScanState, run_round, step
+from catalog_block_refresh_step import (Binding, Command, FX, FACTS, LOCALES, OVERVIEW, PLAN, ScanState,
+                                        mark_overview_registration_gaps, run_round, step)
 
 BINDING = Binding('hd_release_abcde1234567', 'd2f9756c-37b7-41db-b6ee-bfd8b31b09a0')
 
@@ -193,6 +194,50 @@ class SelectorTests(unittest.TestCase):
                 ScanState.from_dict(legacy | {'overviewPending': full | altered})
         with self.assertRaises(ValueError):
             ScanState.from_dict(legacy | {'overviewPending': {'zh': []}})
+
+    def test_registration_gap_preserves_order_and_cursors_and_is_idempotent(self):
+        initial = ScanState(BINDING, (37, 55, 324), 'ru', overview_pending=((1023, 7), (6,), (4, 2)))
+        stored = initial.to_dict()
+        args = dict(database=BINDING.database, epoch=BINDING.epoch, missing_locales=('ru', 'zh'))
+        marked = mark_overview_registration_gaps(stored=stored, **args)
+        pending = marked['overviewPending']
+        self.assertEqual(pending['zh'], [1023, 7] + [bucket for bucket in range(1024) if bucket not in (1023, 7)])
+        self.assertEqual(pending['ru'], [4, 2] + [bucket for bucket in range(1024) if bucket not in (4, 2)])
+        self.assertEqual(pending['en'], [6])
+        self.assertEqual({key: value for key, value in marked.items() if key != 'overviewPending'},
+                         {key: value for key, value in stored.items() if key != 'overviewPending'})
+        self.assertEqual(mark_overview_registration_gaps(stored=marked, **args), marked)
+        self.assertEqual(stored, initial.to_dict())
+
+    def test_registration_gap_rejects_wrong_binding_or_locales_and_leaves_normal_state_untouched(self):
+        stored = ScanState(BINDING).to_dict() | {'overviewPending': {locale: [] for locale in LOCALES}}
+        args = dict(stored=stored, database=BINDING.database, epoch=BINDING.epoch, missing_locales=())
+        self.assertEqual(mark_overview_registration_gaps(**args), stored)
+        for mismatch in ({'database': 'hd_release_other'}, {'epoch': 'e2f9756c-37b7-41db-b6ee-bfd8b31b09a0'}):
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, 'database/epoch'):
+                mark_overview_registration_gaps(**(args | mismatch | {'missing_locales': ('zh',)}))
+        for invalid in (('fr',), ('en', 'en'), 'zh'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Invalid locales'):
+                mark_overview_registration_gaps(**(args | {'missing_locales': invalid}))
+
+    def test_registration_gap_survives_a_plain_facts_receipt_until_an_exact_overview_receipt(self):
+        stored = ScanState(BINDING, overview_pending=((7,), (), ())).to_dict()
+        marked = mark_overview_registration_gaps(stored=stored, database=BINDING.database, epoch=BINDING.epoch,
+                                                 missing_locales=('zh',))
+        journal = []
+        limits = dict(max_calls=3, range_limit=4, overview_locales=('zh',), checkpoint=journal.append)
+        result, calls = self.run_fake(lambda c: planned(c, facts=[0], fx=[1]), state=ScanState.from_dict(marked), **limits)
+        self.assertEqual([c.action for c in calls], [PLAN, FACTS, FX])
+        self.assertEqual(result.state.overview_pending[0], tuple(marked['overviewPending']['zh']))
+        self.assertTrue(journal)
+        self.assertTrue(all(state.overview_pending[0] == result.state.overview_pending[0] for state in journal))
+
+        # The caller persists the marked record before the next scheduled turn.
+        recovered = ScanState.from_dict(result.state.to_dict() | {'nextLocale': 'zh'})
+        repaired, calls = self.run_fake(planned, lambda c: written(c, current=True), recovered, **limits)
+        self.assertEqual([(c.action, c.start, c.count) for c in calls[1:]], [(OVERVIEW, 7, 1), (OVERVIEW, 0, 4)])
+        self.assertEqual(repaired.overview_completed_buckets, 5)
+        self.assertEqual(repaired.state.overview_pending[0], result.state.overview_pending[0][5:])
 
     def test_primary_facts_and_fx_take_priority_and_known_overview_debt_is_preserved(self):
         initial = ScanState(BINDING, overview_pending=((11, 20), (), ()))

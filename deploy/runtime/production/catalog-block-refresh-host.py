@@ -301,13 +301,29 @@ def require_data_mount(c, block_path, locale=None):
          and mount['maj:min'] != volume(Path('/'))['maj:min'], 'block_mount_must_be_the_bound_data_device')
     if locale is not None:
         overview = block_path / 'overview'
-        for child in (overview, overview / locale):
+        for child in (block_path / locale, overview, overview / locale):
             try:
                 directory = child.lstat()
             except FileNotFoundError:
-                break  # The CLI may create a missing directory beneath the bound mount.
-            need(stat.S_ISDIR(directory.st_mode) and volume(child) == mount, 'overview_mount_must_be_the_bound_data_device')
+                continue  # The CLI may create a missing directory beneath the bound mount.
+            need(stat.S_ISDIR(directory.st_mode) and volume(child) == mount, 'locale_mount_must_be_the_bound_data_device')
     return mount['maj:min']
+
+
+def overview_registered(c, block_path, locale):
+    marker = block_path / 'overview' / locale / '.registered-epoch'
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (c['uid'], c['gid'])
+             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 36,
+             'overview_marker_permissions_or_shape')
+        raw = stream.read(37).decode('ascii')
+        need(UUID.fullmatch(raw), 'overview_marker_epoch_invalid')
+        return raw == c['epoch']
 
 
 def worker_disk_policy(worker):
@@ -605,11 +621,23 @@ def once():
         state_file = STATE / 'resume.json'
         stored = read_json(state_file, private=True)
         need(isinstance(stored, dict), 'invalid_existing_maintenance_state')
-        from catalog_block_refresh_step import step
+        from catalog_block_refresh_step import mark_overview_registration_gaps, step
         deadline = time.monotonic() + 90
         pause_more = False
         last_guard = None
         overview_locales = tuple(c.get('overviewLocales', ()))
+        registration_gaps = []
+        for locale in overview_locales:
+            require_data_mount(c, block_path, locale)
+            if not overview_registered(c, block_path, locale):
+                registration_gaps.append(locale)
+        if registration_gaps:
+            repaired = mark_overview_registration_gaps(stored=stored, database=c['database'], epoch=c['epoch'],
+                                                        missing_locales=tuple(registration_gaps))
+            if repaired != stored:
+                require_data_mount(c, block_path)
+                atomic_state(repaired)
+                stored = repaired
 
         def save_progress(state):
             require_data_mount(c, block_path)
@@ -626,11 +654,14 @@ def once():
             try:
                 require_backup_window()
                 worker_disk_policy(current_worker)
-                last_guard = storage_and_io(c, runtime, block_path, count, argv[4] if count else None)
+                last_guard = storage_and_io(c, runtime, block_path, count, argv[4])
                 supplier(c)
             except Pause:
                 return {'status':'operator_pause'}
             result = invoke_maintenance(compose, argv, c)
+            if argv[0] == 'refresh' and argv[4] in overview_locales and argv[4] not in registration_gaps:
+                require_data_mount(c, block_path, argv[4])
+                need(overview_registered(c, block_path, argv[4]), 'overview_registration_changed_during_facts')
             if count and result.get('status') in ('complete','batch_deadline'):
                 try:
                     supplier(c)

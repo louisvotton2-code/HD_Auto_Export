@@ -208,8 +208,68 @@ class HostTest(unittest.TestCase):
             site.mkdir()
             (site/'en').symlink_to(blocks)
             with patch.object(host,'volume',side_effect=[DATA_MOUNT]*3+[ROOT_MOUNT, DATA_MOUNT]), \
-                 self.assertRaisesRegex(host.Pause,'overview_mount'):
+                 self.assertRaisesRegex(host.Pause,'locale_mount'):
                 host.require_data_mount(BOUND_DATA,blocks,'en')
+
+    def test_fact_and_dollar_directory_must_not_be_a_nested_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocks=Path(tmp)
+            (blocks/'en').mkdir()
+            nested={**DATA_MOUNT,'id':'34','target':str(blocks/'en')}
+            with patch.object(host,'volume',side_effect=[DATA_MOUNT]*3+[ROOT_MOUNT,nested]), \
+                 self.assertRaisesRegex(host.Pause,'locale_mount'):
+                host.require_data_mount(BOUND_DATA,blocks,'en')
+
+    def test_overview_registration_is_derived_from_the_current_exact_private_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocks=Path(tmp)
+            cfg={'epoch':EPOCH,'uid':os.getuid(),'gid':os.getgid()}
+            folder=blocks/'overview'/'en'
+            marker=folder/'.registered-epoch'
+            self.assertFalse(host.overview_registered(cfg,blocks,'en'))
+            folder.mkdir(parents=True)
+            marker.write_text('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
+            marker.chmod(0o600)
+            self.assertFalse(host.overview_registered(cfg,blocks,'en'))
+            marker.write_text(EPOCH)
+            self.assertTrue(host.overview_registered(cfg,blocks,'en'))
+            marker.chmod(0o644)
+            with self.assertRaisesRegex(host.Pause,'marker_permissions_or_shape'):
+                host.overview_registered(cfg,blocks,'en')
+            marker.unlink()
+            marker.symlink_to('/dev/null')
+            with self.assertRaises(OSError):
+                host.overview_registered(cfg,blocks,'en')
+
+    def test_missing_enrolled_registration_is_saved_before_facts_and_only_overview_clears_it(self):
+        cfg={'database':'hd_release_aaaaaaaaaaaaaaaa','epoch':EPOCH,'overviewLocales':['zh']}
+        initial={'database':cfg['database'],'epoch':EPOCH,'cursors':{'zh':0,'en':0,'ru':0},
+                 'nextLocale':'zh','staleEpoch':False}
+        api={'State':{'StartedAt':'api'}}
+        worker={'State':{'StartedAt':'worker'}}
+        receipts=[
+            {'status':'complete','epoch':EPOCH,'locale':'zh','dirtyBuckets':[7],'fxBuckets':[],
+             'scanned':1024,'nextBucket':None},
+            {'status':'complete','epoch':EPOCH,'locale':'zh','startBucket':7,'count':1,'nextBucket':8,
+             'updatedBuckets':[7],'dirtyBuckets':[7],'currentBuckets':[]},
+            {'status':'complete','epoch':EPOCH,'locale':'zh','startBucket':0,'count':4,'nextBucket':4,
+             'updatedBuckets':[0,1,2,3],'dirtyBuckets':[0,1,2,3],'currentBuckets':[]},
+        ]
+        with patch.object(host,'AUTOMATION_INTEGRATED',True), patch.object(host.os,'geteuid',return_value=0), \
+             patch.object(host,'bounded',return_value=b'catalog-block-refresh-v1'), patch.object(host,'trusted'), \
+             patch.object(host,'require_backup_window'), patch.object(host,'held',side_effect=lambda _p: contextlib.nullcontext()), \
+             patch.object(host,'require_clear'), patch.object(host,'active_disk_policy'), patch.object(host,'require_data_mount'), \
+             patch.object(host,'config_inputs',return_value=(cfg,ROOT,ROOT,('docker','compose'))), \
+             patch.object(host,'identity',return_value=(api,worker)), patch.object(host,'worker_disk_policy'), \
+             patch.object(host,'verify_compose'), patch.object(host,'read_json',return_value=initial), \
+             patch.object(host,'storage_and_io'), patch.object(host,'supplier'), \
+             patch.object(host,'overview_registered',return_value=False), patch.object(host,'atomic_state') as save, \
+             patch.object(host,'invoke_maintenance',side_effect=receipts) as docker:
+            result=host.once()
+        self.assertEqual([call.args[1][0] for call in docker.call_args_list],['plan-dirty','refresh','refresh-overview'])
+        self.assertEqual(save.call_args_list[0].args[0]['overviewPending']['zh'],list(range(1024)))
+        self.assertEqual(save.call_args.args[0]['overviewPending']['zh'],list(range(4,1024)))
+        self.assertEqual((result['updatedBuckets'],result['overviewUpdatedBuckets'],result['overviewPending']),(1,4,1020))
 
     def durable_case(self, directory):
         marker = Path(directory)/'inflight.json'

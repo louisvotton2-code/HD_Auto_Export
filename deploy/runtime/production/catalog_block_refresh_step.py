@@ -82,6 +82,25 @@ class ScanState:
                    tuple(tuple(pending[locale]) for locale in LOCALES))
 
 
+def mark_overview_registration_gaps(*, stored, database, epoch, missing_locales):
+    """Return a checkpoint for the caller to persist before dispatching maintenance."""
+    state = ScanState.from_dict(stored)
+    if state.binding != Binding(database, epoch):
+        raise ValueError('External database/epoch does not match persisted scan state')
+    if (not isinstance(missing_locales, (tuple, list)) or any(locale not in LOCALES for locale in missing_locales)
+            or len(set(missing_locales)) != len(missing_locales)):
+        raise ValueError('Invalid locales with missing overview registration')
+    if not missing_locales:
+        return dict(stored)
+
+    queues = list(state.overview_pending)
+    for locale in missing_locales:
+        index = LOCALES.index(locale)
+        existing = set(queues[index])
+        queues[index] += tuple(bucket for bucket in range(BUCKETS) if bucket not in existing)
+    return replace(state, overview_pending=tuple(queues)).to_dict()
+
+
 @dataclass(frozen=True)
 class Command:
     binding: Binding
