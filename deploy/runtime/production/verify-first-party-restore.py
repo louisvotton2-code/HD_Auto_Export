@@ -15,14 +15,16 @@ import subprocess
 import tarfile
 
 from first_party_data import (
-    BACKUP_SCHEMA_SQL, MARKET_PROJECTION_TABLES, NOTE_MEDIA_TABLE, SCOPE, analytics_restore_retention_sql, backup_schema,
-    fingerprint_sql,
+    BACKUP_SCHEMA_SQL, DICTIONARY_PROJECTION_TABLES, MARKET_PROJECTION_TABLES, NOTE_MEDIA_TABLE, SCOPE,
+    VARIANT_PROJECTION_TABLES, analytics_restore_retention_sql, backup_schema, fingerprint_sql,
 )
 
 HERE = Path(__file__).resolve().parent
 COMPONENTS = {'database.dump', 'media.tar.gz', 'first-party.sql', 'controls.tar.gz'}
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 MARKET_PROJECTION_MIGRATION = 1794182400058
+VARIANT_PROJECTION_MIGRATION = 1794182400065
+DICTIONARY_PROJECTION_MIGRATION = 1794182400066
 
 
 def safety_sql(note_media):
@@ -114,17 +116,26 @@ def verify_media(archive, expected, required):
     return len(originals)
 
 
-def verify_empty_market_projection(read):
-    relations = ','.join(f"to_regclass('public.{table}')" for table in MARKET_PROJECTION_TABLES)
+def verify_empty_supplier_projection(read, migration, tables, name):
+    relations = ','.join(f"to_regclass('public.{table}')" for table in tables)
     actual = json.loads(read(f"""SELECT jsonb_build_object(
-      'migrated', EXISTS (SELECT FROM drizzle.__drizzle_migrations WHERE created_at={MARKET_PROJECTION_MIGRATION}),
+      'migrated', EXISTS (SELECT FROM drizzle.__drizzle_migrations WHERE created_at={migration}),
       'tables', (SELECT count(oid) FROM unnest(ARRAY[{relations}]) AS relation(oid)))"""))
     need(actual == {'migrated': False, 'tables': 0}
-         or actual == {'migrated': True, 'tables': len(MARKET_PROJECTION_TABLES)},
-         'Unexpected market projection schema in first-party restore')
+         or actual == {'migrated': True, 'tables': len(tables)},
+         f'Unexpected {name} projection schema in first-party restore')
     if actual['migrated']:
-        empty = ' AND '.join(f'NOT EXISTS (SELECT FROM public.{table})' for table in MARKET_PROJECTION_TABLES)
-        need(read('SELECT ' + empty).strip() == b't', 'The first-party restore contains supplier market projection data')
+        empty = ' AND '.join(f'NOT EXISTS (SELECT FROM public.{table})' for table in tables)
+        need(read('SELECT ' + empty).strip() == b't', f'The first-party restore contains supplier {name} projection data')
+
+
+def verify_empty_market_projection(read):
+    verify_empty_supplier_projection(read, MARKET_PROJECTION_MIGRATION, MARKET_PROJECTION_TABLES, 'market')
+
+
+def verify_empty_catalog_projections(read):
+    verify_empty_supplier_projection(read, VARIANT_PROJECTION_MIGRATION, VARIANT_PROJECTION_TABLES, 'variant')
+    verify_empty_supplier_projection(read, DICTIONARY_PROJECTION_MIGRATION, DICTIONARY_PROJECTION_TABLES, 'dictionary')
 
 
 def verify_database(point, container, user, manifest):
@@ -165,6 +176,7 @@ def verify_database(point, container, user, manifest):
             need(read('SELECT NOT EXISTS (SELECT FROM public.external_catalog_overview_groups)').strip() == b't',
                  'The first-party restore contains supplier overview groups')
         verify_empty_market_projection(read)
+        verify_empty_catalog_projections(read)
         read(analytics_restore_retention_sql())
         return retained, safety
     finally:

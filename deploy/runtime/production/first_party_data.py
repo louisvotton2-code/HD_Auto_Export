@@ -20,6 +20,8 @@ def scope(value):
 
 
 MARKET_PROJECTION_TABLES = ('external_market_quote_models', 'external_market_quote_pending', 'external_market_quote_rows')
+VARIANT_PROJECTION_TABLES = ('external_variant_scopes', 'external_variant_members')
+DICTIONARY_PROJECTION_TABLES = ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members')
 NOTE_MEDIA_TABLE = 'vehicle_internal_note_media'
 NOTE_MEDIA_MIGRATION = 1794182400062
 
@@ -44,7 +46,7 @@ _SUPPLIER_TABLES = tuple('''
     external_translation_reservations external_translation_simulation_results external_translation_trials
     external_translation_work external_trim_documents external_vehicle_evidence external_vehicle_evidence_sets
     external_vehicle_extras
-'''.split()) + MARKET_PROJECTION_TABLES
+'''.split()) + MARKET_PROJECTION_TABLES + VARIANT_PROJECTION_TABLES + DICTIONARY_PROJECTION_TABLES
 
 _AD_VISIT_KEYS = 'analytics_ad_visit_keys'
 _ANALYTICS_TRANSIENT = (

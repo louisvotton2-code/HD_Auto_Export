@@ -117,6 +117,64 @@ class FirstPartyMarketProjection(unittest.TestCase):
             restore.verify_empty_market_projection(lambda _sql: next(results))
 
 
+class FirstPartyCatalogProjections(unittest.TestCase):
+    PROJECTIONS = (
+        (1794182400065, ('external_variant_scopes', 'external_variant_members'), 'variant'),
+        (1794182400066, ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members'),
+         'dictionary'),
+    )
+
+    def test_first_party_omits_only_data_and_full_retains_all_five_tables(self):
+        options = data.dump_options()
+        full = data.dump_options(data.FULL_SCOPE)
+        schema_gate = data._validate_supplier_tables_sql()
+        measurement = data.measurement_sql()
+        supplement = data._supplement_sql(True, seo_selection=True)
+        for _, tables, _ in self.PROJECTIONS:
+            for table in tables:
+                with self.subTest(table=table):
+                    self.assertIn(f'--exclude-table-data=public.{table}', options)
+                    self.assertNotIn(f'--exclude-table=public.{table}', options)
+                    self.assertNotIn(f'--exclude-table-data=public.{table}', full)
+                    self.assertIn(f"'{table}'", schema_gate)
+                    self.assertIn(f"'{table}'", measurement)
+                    self.assertNotIn(table, supplement)
+
+    def test_restore_accepts_0064_0065_and_empty_0066(self):
+        for applied in (0, 1, 2):
+            with self.subTest(applied=applied):
+                expected = []
+                for index, (migration, tables, _) in enumerate(self.PROJECTIONS):
+                    present = index < applied
+                    expected.append((f'created_at={migration}', json.dumps({
+                        'migrated': present, 'tables': len(tables) if present else 0,
+                    }).encode()))
+                    if present:
+                        expected.append((' AND '.join(
+                            f'NOT EXISTS (SELECT FROM public.{table})' for table in tables
+                        ), b't\n'))
+
+                def read(sql):
+                    expected_sql, result = expected.pop(0)
+                    self.assertIn(expected_sql, sql)
+                    return result
+
+                restore.verify_empty_catalog_projections(read)
+                self.assertEqual(expected, [])
+
+    def test_restore_rejects_partial_and_nonempty_catalog_projections(self):
+        for migration, tables, name in self.PROJECTIONS:
+            for migrated, count in ((False, 1), (True, 0), (True, len(tables) - 1)):
+                with self.subTest(name=name, migrated=migrated, count=count):
+                    result = json.dumps({'migrated': migrated, 'tables': count}).encode()
+                    with self.assertRaisesRegex(ValueError, f'Unexpected {name} projection schema'):
+                        restore.verify_empty_supplier_projection(lambda _sql: result, migration, tables, name)
+            with self.subTest(name=name, contains_data=True):
+                results = iter((json.dumps({'migrated': True, 'tables': len(tables)}).encode(), b'f\n'))
+                with self.assertRaisesRegex(ValueError, f'contains supplier {name} projection data'):
+                    restore.verify_empty_supplier_projection(lambda _sql: next(results), migration, tables, name)
+
+
 class FirstPartyPixelSettings(unittest.TestCase):
     def test_supplier_settings_are_staged_and_staff_settings_remain_in_the_dump(self):
         options = data.dump_options()
