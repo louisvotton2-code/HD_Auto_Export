@@ -70,6 +70,29 @@ test('write permission is checked before direct entry into the editor', async ({
   expect(api.creates).toHaveLength(0);
 });
 
+test('vehicle editor downloads only after authorized entry and offers recovery on a failed load', async ({ page }) => {
+  const current = vehicle();
+  await installApi(page, { items: [current] });
+  const chunk = /\/admin\/assets\/vehicle-editor-page-[^/]+\.js$/;
+  const requests: string[] = [];
+  await page.route(chunk, route => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto('/admin/vehicles');
+  await expect(page.getByText(current.stockCode, { exact: true })).toBeVisible();
+  expect(requests).toHaveLength(0);
+
+  await page.getByRole('link', { name: 'Example Sample vehicle' }).click();
+  await expect(page.getByText('车辆编辑页面加载失败', { exact: true })).toBeVisible();
+  expect(requests.length).toBeGreaterThan(0);
+  await expect(page.getByRole('navigation', { name: '后台导航' })).toBeVisible();
+
+  await page.unroute(chunk);
+  await page.getByRole('button', { name: '重新加载页面' }).click();
+  await expect(await notes(page)).toHaveValue(current.draft.internal.notes!);
+});
+
 test('editing preserves unrelated media and translations while saving only a draft', async ({ page }) => {
   const original = vehicle();
   const before = structuredClone(original);

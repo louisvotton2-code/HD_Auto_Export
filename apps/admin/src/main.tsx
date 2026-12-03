@@ -9,9 +9,11 @@ import { createBrowserRouter, Navigate, RouterProvider, useOutletContext, usePar
 import type { StaffMe, StaffPermission } from '@hd/contracts/admin';
 import { Workspace, AccessDenied } from './modules/auth';
 import { StaffManagementPage } from './modules/staff/staff-management-page';
-import { VehiclesPage, VehicleEditorPage, PublicCatalogPage } from './modules/vehicles';
+import { VehiclesPage } from './modules/vehicles/vehicles-page';
+import { PublicCatalogPage } from './modules/vehicles/public-catalog-page';
 import './styles.css';
 
+const VehicleEditorPage = lazy(async () => ({ default: (await import('./modules/vehicles/vehicle-editor-page')).VehicleEditorPage }));
 const SiteAnalyticsPage = lazy(async () => ({ default: (await import('./modules/analytics/site-analytics-page')).SiteAnalyticsPage }));
 const VehiclePixelPage = lazy(async () => ({ default: (await import('./modules/vehicle-pixel/vehicle-pixel-page')).VehiclePixelPage }));
 
@@ -21,7 +23,7 @@ function RequirePermission({ permission, children }: { permission: StaffPermissi
 }
 function VehicleEditorRoute() {
   const { id } = useParams();
-  return <RequirePermission permission="vehicles:write"><VehicleEditorPage key={id ?? 'new'} /></RequirePermission>;
+  return <RequirePermission permission="vehicles:write"><Suspense fallback={<Spin description="正在打开车辆编辑…" />}><VehicleEditorPage key={id ?? 'new'} /></Suspense></RequirePermission>;
 }
 function VehiclePixelRoute() {
   const staff = useOutletContext<StaffMe>();
@@ -29,8 +31,8 @@ function VehiclePixelRoute() {
     ? <Suspense fallback={<Spin description="正在打开 Pixel 推广…" />}><VehiclePixelPage /></Suspense>
     : <AccessDenied>只有管理员可以管理车辆的 Facebook Pixel。</AccessDenied>;
 }
-function AnalyticsRouteError() {
-  return <Alert type="error" showIcon title="网站分析页面加载失败" action={<Space wrap>
+function RouteLoadError({ title }: { title: string }) {
+  return <Alert type="error" showIcon title={title} action={<Space wrap>
     <Button onClick={() => window.location.reload()}>重新加载页面</Button>
     <Link to="/vehicles">返回精品车辆管理</Link>
   </Space>} />;
@@ -41,12 +43,12 @@ const router = createBrowserRouter([{
     { index: true, element: <Navigate to="/vehicles" replace /> },
     { path: 'vehicles', element: <RequirePermission permission="vehicles:read"><VehiclesPage key="active" /></RequirePermission> },
     { path: 'recycle-bin', element: <RequirePermission permission="vehicles:read"><VehiclesPage key="deleted" deleted /></RequirePermission> },
-    { path: 'vehicles/new', element: <VehicleEditorRoute /> },
-    { path: 'vehicles/:id', element: <VehicleEditorRoute /> },
+    { path: 'vehicles/new', element: <VehicleEditorRoute />, errorElement: <RouteLoadError title="车辆编辑页面加载失败" /> },
+    { path: 'vehicles/:id', element: <VehicleEditorRoute />, errorElement: <RouteLoadError title="车辆编辑页面加载失败" /> },
     { path: 'home-sections', element: <RequirePermission permission="home:write"><HomeSectionsPage /></RequirePermission> },
     { path: 'public-catalog', element: <RequirePermission permission="vehicles:read"><ExternalCatalogPage /></RequirePermission> },
     { path: 'public-catalog/verification', element: <RequirePermission permission="vehicles:read"><PublicCatalogPage /></RequirePermission> },
-    { path: 'analytics', errorElement: <AnalyticsRouteError />,
+    { path: 'analytics', errorElement: <RouteLoadError title="网站分析页面加载失败" />,
       element: <RequirePermission permission="staff:manage"><Suspense fallback={<Spin description="正在打开网站分析…" />}><SiteAnalyticsPage /></Suspense></RequirePermission> },
     { path: 'vehicle-pixel', element: <VehiclePixelRoute />, errorElement: <Alert type="error" showIcon title="Pixel 推广页面加载失败"
       action={<Button onClick={() => window.location.reload()}>重新加载页面</Button>} /> },
