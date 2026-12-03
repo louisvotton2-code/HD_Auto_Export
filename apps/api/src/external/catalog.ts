@@ -154,7 +154,7 @@ function toCard(row: CatalogRow, photos: ImageRow[], locale: Locale, priceView?:
 /** Escape LIKE metacharacters; query text always means a literal substring. */
 export const literalPattern = (text: string) => `%${text.replace(/[\\%_]/g, value => `\\${value}`)}%`;
 type CatalogMatchQuery = Omit<PublicFilterQuery,'projection'>;
-type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover'|'chinese-projection';
+type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover'|'chinese-projection'|'model-price';
 const hasThreeSearchCharacters=(q:string)=>/[\p{L}\p{N}]{3}/u.test(q);
 
 export function isScopedShortKeywordSearch(query:CatalogMatchQuery) {
@@ -170,8 +170,11 @@ function needsExternalFilterRecord(query:CatalogMatchQuery) {
 export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery,operation?:'count'):Promise<KeywordMatchMode> {
   if(query.locale==='zh') {
     if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
-    const filters=matches({...query,q:undefined});
-    const pair=isChineseHanPair(query)&&!filters.structured;
+    if(operation==='count'&&isChineseHanPair(query)&&query.make&&query.model&&
+        query.priceMin!==undefined&&query.priceMax!==undefined&&(!query.exportStatus||query.exportStatus==='all'))return 'model-price';
+    const boundedPrice=operation==='count'&&query.priceMin!==undefined&&query.priceMax!==undefined;
+    const filters=matches({...query,q:undefined,...(boundedPrice?{priceMin:undefined,priceMax:undefined}:{})});
+    const pair=isChineseHanPair(query)&&!filters.structured&&!boundedPrice;
     // The original text index is useful for rare terms. Only scan the compact
     // Chinese projection for additional count shapes when the planner's own
     // document statistics show a broad literal. Statistics select a path,
@@ -202,7 +205,11 @@ export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQu
   }
   if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
   const scoped=isScopedShortKeywordSearch(query);
-  if(!scoped&&(!hasThreeSearchCharacters(query.q)||needsExternalFilterRecord(query)))return 'legacy';
+  if(!scoped) {
+    if(!hasThreeSearchCharacters(query.q))return 'legacy';
+    const canJoinFacts=operation==='count'&&(!query.exportStatus||query.exportStatus==='all');
+    if(needsExternalFilterRecord(query)&&!canJoinFacts)return 'legacy';
+  }
   const privileges=await tx.query<{readable:boolean;child:boolean}>(`SELECT
     has_table_privilege(to_regclass('public.external_catalog_keyword_match_state'),'SELECT')
     AND has_table_privilege(to_regclass('public.external_catalog_keyword_match'),'SELECT') AS readable,
@@ -488,9 +495,32 @@ function scopedSearchJoin(query:CatalogMatchQuery,keywordMatch:boolean) {
     WHERE locale=$1::text AND listing_id=f.listing_id OFFSET 0) s ON true`;
 }
 type MatchSourceOptions = {scope?:string;selected?:boolean;mode?:KeywordMatchMode;needsFilter?:boolean};
+
+function modelPriceMatches(match:ReturnType<typeof matches>) {
+  const criteria=filterVisible+match.structured;
+  // Migration 0011 requires a publication time for every nonzero locale
+  // mask. Its generated label_order ends in that listing's non-null UUID.
+  // The make/price covering index has this key and the other filter facts.
+  return `FROM (
+    WITH eligible AS MATERIALIZED (
+      SELECT right(f.label_order,36)::uuid AS listing_id,f.price_cny FROM external_catalog_filter f ${criteria}
+    ), batches AS (
+      SELECT array_agg(listing_id) AS ids FROM (
+        SELECT listing_id,(row_number() OVER (ORDER BY listing_id)-1)/512 AS batch FROM eligible
+      ) numbered GROUP BY batch
+    ), documents AS MATERIALIZED (
+      SELECT matched.listing_id FROM batches CROSS JOIN LATERAL (
+        SELECT s.listing_id FROM external_catalog_search s
+        WHERE s.locale=$1::text AND s.listing_id=ANY(batches.ids)${match.search} OFFSET 0
+      ) matched
+    )
+    SELECT e.listing_id,e.price_cny FROM eligible e JOIN documents d USING(listing_id)
+  ) f WHERE true`;
+}
 function matchSource(query:CatalogMatchQuery,match:ReturnType<typeof matches>,{
   scope='',selected=false,mode='legacy',needsFilter=false,
 }:MatchSourceOptions={}) {
+  if(mode==='model-price'&&!selected)return modelPriceMatches(match);
   if(isScopedShortKeywordSearch(query)) {
     if(mode==='scoped-cover'&&!selected&&query.locale!=='zh') {
       const hits=keywordScopeHits(query.locale,match.keywordScope,match.search);
@@ -507,6 +537,12 @@ function matchSource(query:CatalogMatchQuery,match:ReturnType<typeof matches>,{
   if(mode==='projection'||mode==='chinese-projection') {
     const search=match.search.replace('s.search_document','f.search_document');
     const table=mode==='chinese-projection'?'public.external_catalog_keyword_match_zh':'external_catalog_keyword_match';
+    if(needsFilter||needsExternalFilterRecord(query)) {
+      // The compact row proves the complete localized literal. Prices and
+      // mileage remain on the live scalar filter in this same snapshot.
+      return `FROM ${table} s JOIN external_catalog_filter f ON f.listing_id=s.listing_id${exportJoin(query)}
+        ${filterVisible} AND s.locale=$1::text${match.structured}${match.search}${scope}`;
+    }
     return `FROM ${table} f WHERE f.locale=$1::text${match.structured}${search}${scope}`;
   }
   if(match.indexedHan&&query.make&&!selected) {
@@ -537,9 +573,11 @@ function canUseExternalPowerYearGroups(query:CatalogMatchQuery) {
     && (!query.exportStatus||query.exportStatus==='all');
 }
 
+function isShallowOffsetCardPage(query:PublicVehicleQuery) {
+  return query.projection==='card'&&!query.cursor&&!query.pagination&&(query.page-1)*query.pageSize<=48;
+}
 export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
-  return query.projection==='card' && !query.cursor && !query.pagination && (query.sort??'newest')==='newest'
-    && (query.page-1)*query.pageSize<=48;
+  return isShallowOffsetCardPage(query)&&(query.sort??'newest')==='newest';
 }
 
 type RegisteredKeywordTerm = { id: number; total?: number; dictionary?: true };
@@ -565,6 +603,25 @@ Promise<RegisteredKeywordTerm|undefined> {
     FROM public.external_dictionary_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
   if(!term)return undefined;
   return factRange?{id:term.id,dictionary:true}:{...term,dictionary:true};
+}
+
+export function externalListReadPlan(query:PublicVehicleQuery,countMode:KeywordMatchMode,indexedHan:boolean,term?:RegisteredKeywordTerm) {
+  const sort=query.sort??'newest';
+  if(countMode==='model-price'){
+    const combined=isShallowOffsetCardPage(query)&&sort.startsWith('price_');
+    const pageMode:KeywordMatchMode=combined?countMode:'legacy';
+    return {pageMode,pageTerm:undefined,countWithSearchPage:combined};
+  }
+  const numericPage=!term&&isShallowOffsetCardPage(query)&&numericSort(sort)&&Boolean(query.q)&&
+    (countMode==='projection'||countMode==='chinese-projection')&&
+    (needsExternalFilterRecord(query)||(sort.startsWith('price_')&&query.priceView==='usd'));
+  const filteredTerm=term!==undefined&&term.total===undefined;
+  const pageMode=!filteredTerm&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query)||numericPage)?countMode:'legacy';
+  // A ready term already supplies either an exact total or an indexed count
+  // within current bounds. Keep its ordinary ordered index for selecting cards.
+  const pageTerm=sort==='newest'&&term?.total!==undefined?term:undefined;
+  const countWithSearchPage=!term&&(numericPage||canCountExternalSearchPage(query,indexedHan,pageMode));
+  return {pageMode,pageTerm,countWithSearchPage};
 }
 
 export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
@@ -614,6 +671,37 @@ function externalUsdSort(quote:FxQuote|null, values:unknown[]) {
     THEN ${exactUsdSortValue('f.price_cny',`$${last}::numeric`)} END`;
 }
 
+// A complete prefix in the global public order also proves the localized
+// page. If too few exact matches occur among these keys, materialize the
+// ordinary full match once for both count and page.
+function newestMatchCtes(matched:string,literal:string,needed:number,values:unknown[]) {
+  const probeSize=384;
+  const word=`$${values.push(literal)}::text`,need=`$${values.push(needed)}::integer`;
+  return `eligible AS NOT MATERIALIZED (${matched}),
+    observed AS MATERIALIZED (
+      SELECT recent.listing_id,recent.published_at FROM (
+        SELECT f.listing_id,f.published_at FROM external_catalog_filter f WHERE f.active AND f.locale_mask<>0
+        ORDER BY f.published_at DESC,f.listing_id LIMIT ${probeSize}
+      ) recent CROSS JOIN LATERAL (
+        SELECT 1 FROM eligible item WHERE item.listing_id=recent.listing_id OFFSET 0
+      ) exact WHERE EXISTS (
+        SELECT 1 FROM pg_catalog.pg_stats stats CROSS JOIN LATERAL (
+          SELECT count(*) AS sample_count,count(*) FILTER(WHERE strpos(doc,lower(${word}))>0) AS hits
+          FROM unnest((stats.histogram_bounds::text::text[])[1:128]) sample(doc)
+        ) density WHERE stats.schemaname='public' AND stats.tablename='external_catalog_keyword_match_'||$1::text
+          AND stats.attname='search_document' AND NOT stats.inherited AND density.sample_count>=20
+          AND density.hits*${probeSize} >= density.sample_count*${need}*1.5
+      ) ORDER BY recent.published_at DESC,recent.listing_id LIMIT ${need}
+    ), proof AS MATERIALIZED (SELECT count(*)>=${need} AS complete FROM observed),
+    remaining AS MATERIALIZED (SELECT * FROM eligible WHERE NOT (SELECT complete FROM proof)),
+    matching AS NOT MATERIALIZED (
+      SELECT * FROM observed WHERE (SELECT complete FROM proof) UNION ALL SELECT * FROM remaining
+    ), totals AS MATERIALIZED (
+      SELECT CASE WHEN complete THEN (SELECT count(*)::int FROM eligible)
+        ELSE (SELECT count(*)::int FROM remaining) END AS total FROM proof
+    )`;
+}
+
 export async function listExternalPage(tx: Queryable, query: PublicVehicleQuery, limit: number, offset: number, time: number, after?: CatalogAnchor,quote:FxQuote|null=null, countMatches=false,
   selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm):
 Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];total?:number}> {
@@ -634,19 +722,19 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
       : 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
     : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
       needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
-  const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
-  // A verified compact match needs one scan even for broad terms. Reuse only
-  // listing IDs and publication times for the exact count and bounded top-N.
+  const includeTotal=!term&&countMatches&&!selectedIds&&!after&&
+    externalListReadPlan(query,mode,indexedHan,term).countWithSearchPage;
+  // The verified projection can give an exact count at any literal frequency.
   // Keep the capped probe for the legacy search/filter join.
   const compact=mode==='projection'||mode==='chinese-projection';
-  const matchLimit=includeTotal&&!compact
+  const matchLimit=includeTotal&&!compact&&mode!=='model-price'
     ? query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q})
       ? 49_152 : maxCombinedSearchMatches
     : undefined;
   const matchBound=matchLimit===undefined?'':` LIMIT ${matchLimit+1}`;
   const withinBound=matchLimit===undefined?'':` WHERE (SELECT total FROM totals)<=${matchLimit}`;
   const selection=includeTotal?`SELECT f.* FROM matching f${withinBound}`:matched;
-  const order=numeric?`ORDER BY ${catalogOrder(column,'f.listing_id',sort)}`:filterOrdered;
+  const order=numeric?`ORDER BY ${catalogOrder(includeTotal?'f.sort_value':column,'f.listing_id',sort)}`:filterOrdered;
   let picked:string;
   if(after && !numeric) {
     values.push(after.publishedAt,after.id);
@@ -670,11 +758,17 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     FROM picked JOIN external_catalog c ON c.listing_id=picked.listing_id
     JOIN external_listings l ON l.id=c.listing_id${localeJoin}${extrasJoin}
     ${visible}`;
+  // Numeric top-N and COUNT use the same snapshot. Let PostgreSQL discard
+  // the price conversion in the count branch and use an ordered fact index
+  // for the page when cheaper, without spooling all matched numeric keys.
+  const materialization=numeric&&mode!=='model-price'?'NOT MATERIALIZED':'MATERIALIZED';
+  const countCtes=includeTotal&&!numeric&&compact&&query.q&&!needsExternalFilterRecord(query)&&!isScopedShortKeywordSearch(query)
+    ? newestMatchCtes(matched,query.q,limit+offset,values)
+    : `matching AS ${materialization} (${matched}${matchBound}), totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching)`;
   const result=await tx.query<CatalogRow & {cursor_published_at:string;cursor_sort_value?:string|null;total?:number}>(includeTotal
-    ? `WITH matching AS MATERIALIZED (${matched}${matchBound}),
-      totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching), picked AS MATERIALIZED (${picked})
+    ? `WITH ${countCtes}, picked AS MATERIALIZED (${picked})
       SELECT page.*, totals.total FROM totals
-      LEFT JOIN (${page}) page ON true ORDER BY page.published_at DESC,page.listing_id`
+      LEFT JOIN (${page}) page ON true ORDER BY ${numeric?catalogOrder('page.cursor_sort_value::numeric','page.listing_id',sort):'page.published_at DESC,page.listing_id'}`
     : `WITH ${selected}picked AS MATERIALIZED (${picked}) ${page}
       ${numeric?`ORDER BY ${catalogOrder('picked.sort_value','c.listing_id',sort)}`:ordered}`,values);
   const total=result.rows[0]?.total;
@@ -845,9 +939,10 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   const overview=isFacetOverview(projection);
   const shortScoped=isScopedShortKeywordSearch(query);
   const indexedHan=await preferIndexedHanPair(tx,query);
-  // The verified keyword projection carries every dictionary dimension and
-  // its authoritative label order. Full facets additionally need live prices.
-  const mode=!indexedHan&&(shortScoped||projection!==undefined&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
+  // Full English/Russian facets can match verified compact text and use the
+  // same live filter join as the list to count eligible prices.
+  const probeKeyword=!pairs&&(projection!==undefined||Boolean(query.q&&query.locale!=='zh'));
+  const mode=!indexedHan&&(shortScoped||probeKeyword) ? await externalKeywordMatchMode(tx,query) : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
   if(projection==='variants' && !pairs && match.makeModelOnly) {
