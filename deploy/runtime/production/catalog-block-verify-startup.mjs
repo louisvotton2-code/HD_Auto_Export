@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
+import { pathToFileURL } from 'node:url';
 
 const root = '/private/catalog-blocks';
 const external = '/app/apps/api/dist/external/';
@@ -11,6 +12,16 @@ const maxReadBytes = 512 * 2 ** 20;
 
 function require(ok, reason) {
   if (!ok) throw Error(reason);
+}
+
+export async function requireMissingArtifact(path, reason) {
+  try {
+    await lstat(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw Error(reason);
 }
 
 function verifyMount(text) {
@@ -51,7 +62,6 @@ async function verify() {
       require(meta.epoch === epoch && meta.locale === locale && meta.key === key && meta.policy === blockPolicy,
         'facts epoch or identity differs');
       const fact = readFactImage(facts, meta);
-      const side = await readCatalogBlockOverviewFile(root, locale, key);
       const files = { facts };
       if (fx) {
         require(quote && catalogBlockFxImageMatches(meta, facts, quote, fx), 'FX binding differs');
@@ -59,17 +69,16 @@ async function verify() {
         row.matchingUsdQuote++;
         row.boundUsd++;
       } else {
-        const exists = await lstat(`${root}/${locale}/${key}.usd`).then(() => true).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-          return false;
-        });
-        require(!exists, 'unreadable FX artifact');
+        await requireMissingArtifact(`${root}/${locale}/${key}.usd`, 'unreadable FX artifact');
       }
       if (meta.rows) {
+        const side = await readCatalogBlockOverviewFile(root, locale, key);
         require(side && readOverviewImage(side.bytes, fact.digest, meta.rows).length === meta.rows, 'overview binding differs');
         files.overview = side.bytes;
         row.boundOverview++;
-      } else require(!side, 'empty facts have an unexpected overview file');
+      } else {
+        await requireMissingArtifact(`${root}/overview/${locale}/${key}.overview`, 'empty facts have an unexpected overview file');
+      }
       for (const [name, data] of Object.entries(files)) {
         bytesRead += data.length;
         require(bytesRead <= maxReadBytes, 'verifier byte limit exceeded');
@@ -89,9 +98,11 @@ async function verify() {
     sourceRows: Object.fromEntries(locales.map(locale => [locale, byLanguage[locale].rows])) };
 }
 
-try {
-  console.log(JSON.stringify(await verify()));
-} catch {
-  process.exitCode = 1;
-  console.log('{"complete":false}');
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    console.log(JSON.stringify(await verify()));
+  } catch {
+    process.exitCode = 1;
+    console.log('{"complete":false}');
+  }
 }
