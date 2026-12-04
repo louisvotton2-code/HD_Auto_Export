@@ -18,6 +18,7 @@ spec = importlib.util.spec_from_file_location('catalog_host', PRODUCTION / 'cata
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 sys.path.insert(0, str(PRODUCTION))
+from catalog_block_refresh_step import Binding, ScanState, merge_dirty_operation
 EPOCH = '12345678-aaaa-4abc-8abc-123456789011'
 DATA_MOUNT = {'target':str(host.MIN_FREE_VOLUME),'uuid':EPOCH,'fsroot':'/data','maj:min':'254:1','id':'31'}
 ROOT_MOUNT = {'target':'/','uuid':None,'fsroot':'/','maj:min':'253:1','id':'32'}
@@ -49,6 +50,15 @@ class HostTest(unittest.TestCase):
         with self.assertRaises(host.Pause):
             host.command_shape(self.command(), 'wrong-epoch')
 
+    def test_round_reserves_three_lanes_and_rejects_aliases_or_out_of_bounds(self):
+        args = ('refresh-dirty-round','--expected-epoch',EPOCH,'--lanes','ru:1023,zh:0,en:28','--count','32')
+        self.assertEqual(host.command_shape(args,EPOCH), (args,96))
+        for invalid in ('en:0,ru:0', 'en:0,ru:0,en:1', 'en:00,ru:0,zh:0', 'en:1024,ru:0,zh:0', 'EN:0,ru:0,zh:0'):
+            with self.subTest(invalid=invalid), self.assertRaises(host.Pause):
+                host.command_shape((*args[:4],invalid,*args[5:]),EPOCH)
+        with self.assertRaises(host.Pause):
+            host.command_shape((*args[:-1],'31'),EPOCH)
+
     def test_same_separate_mount_and_two_quiet_windows(self):
         device = '254:1'
         text = '254 1 data 0 0 0 0 0 0 0 0 1 40'
@@ -70,6 +80,16 @@ class HostTest(unittest.TestCase):
              patch.object(host.time, 'sleep') as sleep:
             with self.assertRaisesRegex(host.Pause, 'data_capacity_pause'):
                 host.storage_and_io({'minFreeBytes':1,'otherPeakBytes':630_000_000,**BOUND_DATA},ROOT,ROOT,4)
+        sleep.assert_not_called()
+
+    def test_round_validates_all_three_mounts_and_full_budget_before_sampling(self):
+        with patch.object(host,'active_disk_policy',return_value=(80,90)), patch.object(host,'output'), \
+             patch.object(host,'require_data_mount',return_value='254:1') as mounts, \
+             patch.object(host.os,'statvfs',return_value=SimpleNamespace(f_blocks=1_000_000,f_bavail=260_000,f_frsize=4096)), \
+             patch.object(host.time,'sleep') as sleep:
+            with self.assertRaisesRegex(host.Pause,'data_capacity_pause'):
+                host.storage_and_io({'minFreeBytes':1,'otherPeakBytes':230_000_000},ROOT,ROOT,96,lanes=('zh','en','ru'))
+        mounts.assert_called_once_with({'minFreeBytes':1,'otherPeakBytes':230_000_000},ROOT,None,locales=('zh','en','ru'))
         sleep.assert_not_called()
 
     def test_rejects_nonapproved_capacity_policy_without_touching_storage(self):
@@ -131,11 +151,11 @@ class HostTest(unittest.TestCase):
              patch.object(host,'require_data_mount'), \
              patch.object(host,'identity',return_value=(api,worker)), patch.object(host,'verify_compose'), \
              patch.object(host,'storage_and_io',side_effect=host.Pause('independent_disk_io_pause')), \
-             patch.object(host,'invoke_maintenance') as run, patch.object(host,'atomic_state') as persist:
+             patch.object(host,'invoke_dirty_round') as run, patch.object(host,'atomic_state') as persist:
             result = host.once()
         self.assertEqual(tuple(called),host.LOCKS)
         self.assertEqual(result['status'],'operator_pause')
-        self.assertEqual(persist.call_args.args[0]['cursors'],{'zh':0,'en':0,'ru':0})
+        persist.assert_not_called()
         run.assert_not_called()
 
     def test_once_stops_before_loading_runtime_or_persisting_at_85(self):
@@ -247,29 +267,53 @@ class HostTest(unittest.TestCase):
                  'nextLocale':'zh','staleEpoch':False}
         api={'State':{'StartedAt':'api'}}
         worker={'State':{'StartedAt':'worker'}}
-        receipts=[
-            {'status':'complete','epoch':EPOCH,'locale':'zh','dirtyBuckets':[7],'fxBuckets':[],
-             'scanned':1024,'nextBucket':None},
-            {'status':'complete','epoch':EPOCH,'locale':'zh','startBucket':7,'count':1,'nextBucket':8,
-             'updatedBuckets':[7],'dirtyBuckets':[7],'currentBuckets':[]},
-            {'status':'complete','epoch':EPOCH,'locale':'zh','startBucket':0,'count':4,'nextBucket':4,
-             'updatedBuckets':[0,1,2,3],'dirtyBuckets':[0,1,2,3],'currentBuckets':[]},
-        ]
+        repair_receipt = {'status':'complete','epoch':EPOCH,'locale':'zh','startBucket':0,'count':4,'nextBucket':4,
+                          'updatedBuckets':[0,1,2,3],'dirtyBuckets':[0,1,2,3],'currentBuckets':[]}
+        registered = set()
+        state = initial
+
+        def persist(value):
+            nonlocal state
+            state = value
+
+        def dirty(_compose, argv, _config, _block, _registered, _registration):
+            self.assertEqual(argv[0], 'refresh-dirty-round')
+            current = ScanState.from_dict(state)
+            self.assertEqual(current.overview_pending[0], tuple(range(1024)))
+            result = merge_dirty_operation(current, 'a'*32, (('zh', 0), ('en', 0), ('ru', 0)),
+                                           [('zh', 0, [7], [], [7]), ('en', 0, [], [], []), ('ru', 0, [], [], [])], ())
+            persist(result.state.to_dict())
+            return result
+
+        def repair(_compose, argv, _config):
+            self.assertEqual(argv[0], 'refresh-overview')
+            registered.add(argv[4])
+            return repair_receipt
+
         with patch.object(host,'AUTOMATION_INTEGRATED',True), patch.object(host.os,'geteuid',return_value=0), \
              patch.object(host,'bounded',return_value=b'catalog-block-refresh-v1'), patch.object(host,'trusted'), \
              patch.object(host,'require_backup_window'), patch.object(host,'held',side_effect=lambda _p: contextlib.nullcontext()), \
-             patch.object(host,'require_clear'), patch.object(host,'active_disk_policy'), patch.object(host,'require_data_mount'), \
+             patch.object(host,'outstanding_intent',return_value=None), patch.object(host,'active_disk_policy'), \
+             patch.object(host,'require_data_mount'), \
              patch.object(host,'config_inputs',return_value=(cfg,ROOT,ROOT,('docker','compose'))), \
              patch.object(host,'identity',return_value=(api,worker)), patch.object(host,'worker_disk_policy'), \
-             patch.object(host,'verify_compose'), patch.object(host,'read_json',return_value=initial), \
-             patch.object(host,'storage_and_io'), patch.object(host,'supplier'), \
-             patch.object(host,'overview_registered',return_value=False), patch.object(host,'atomic_state') as save, \
-             patch.object(host,'invoke_maintenance',side_effect=receipts) as docker:
+             patch.object(host,'verify_compose'), patch.object(host,'read_json',side_effect=lambda *_a,**_k:state), \
+             patch.object(host,'storage_and_io') as guard, patch.object(host,'supplier'), \
+             patch.object(host,'overview_registered',side_effect=lambda _c,_p,locale:locale in registered), \
+             patch.object(host,'atomic_state',side_effect=persist) as save, \
+             patch.object(host,'invoke_dirty_round',side_effect=dirty) as round_call, \
+             patch.object(host,'invoke_maintenance',side_effect=repair) as repair_call:
+            first=host.once()
+            round_call.assert_called_once()
+            repair_call.assert_not_called()
             result=host.once()
-        self.assertEqual([call.args[1][0] for call in docker.call_args_list],['plan-dirty','refresh','refresh-overview'])
+            round_call.assert_called_once()
+            repair_call.assert_called_once()
+        self.assertEqual((guard.call_args_list[0].args[3],guard.call_args_list[0].kwargs['lanes']),(96,('zh','en','ru')))
         self.assertEqual(save.call_args_list[0].args[0]['overviewPending']['zh'],list(range(1024)))
+        self.assertEqual(first['overviewPending'],1024)
         self.assertEqual(save.call_args.args[0]['overviewPending']['zh'],list(range(4,1024)))
-        self.assertEqual((result['updatedBuckets'],result['overviewUpdatedBuckets'],result['overviewPending']),(1,4,1020))
+        self.assertEqual((first['updatedBuckets'],result['overviewUpdatedBuckets'],result['overviewPending']),(1,4,1020))
 
     def durable_case(self, directory):
         marker = Path(directory)/'inflight.json'
@@ -282,6 +326,126 @@ class HostTest(unittest.TestCase):
 
     def intent_inputs(self):
         return {'release':'a'*40,'database':'hd_release_aaaaaaaaaaaaaaaa','apiImage':'sha256:'+'b'*64,'epoch':EPOCH}
+
+    def operation_case(self, directory):
+        context, marker = self.durable_case(directory)
+        blocks = Path(directory)/'blocks'
+        blocks.mkdir(mode=0o700)
+        config = {**self.intent_inputs(), **BOUND_DATA, 'uid':blocks.stat().st_uid, 'gid':blocks.stat().st_gid}
+        command = ('refresh-dirty-round', '--expected-epoch', EPOCH, '--lanes', 'zh:0,en:40,ru:21', '--count', '32')
+        registered = {'zh':True,'en':True,'ru':True}
+        resume = Path(directory)/'resume.json'
+        resume.write_text(json.dumps(ScanState(Binding(config['database'],EPOCH), (0,40,21)).to_dict()))
+        context.enter_context(patch.object(host,'require_data_mount'))
+        return context, marker, resume, blocks, config, command, registered
+
+    def write_operation(self, blocks, config, token, progress):
+        record = blocks/host.OPERATION_FILE
+        record.write_text(json.dumps({'version':1,'operationId':token,'release':config['release'],
+                                      'database':config['database'],'epoch':EPOCH,'count':32,
+                                      'lanes':[{'locale':'zh','startBucket':0},{'locale':'en','startBucket':40},
+                                               {'locale':'ru','startBucket':21}], 'progress':progress}))
+        record.chmod(0o600)
+        return record
+
+    def test_timeout_consumes_only_the_prepared_targets_after_exact_removal(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            context, marker, resume, blocks, config, command, registered = self.operation_case(directory)
+            ident = 'c'*64
+            exited = {'Running':False,'Restarting':False,'Status':'exited','FinishedAt':'2026-12-04T03:10:00Z','ExitCode':137}
+
+            def timeout(_args, timeout):
+                token = json.loads(marker.read_bytes())['token']
+                self.write_operation(blocks,config,token,[{'locale':'zh','state':'prepared','buckets':[8,16]}])
+                raise subprocess.TimeoutExpired('compose', timeout)
+
+            with context, patch.object(host,'launch_group',side_effect=timeout), \
+                 patch.object(host,'matching_oneshots',side_effect=[[ident],[],[]]), \
+                 patch.object(host,'attest_oneshot',return_value=exited), patch.object(host,'output',return_value=ident) as docker:
+                result = host.invoke_dirty_round(('docker','compose'),command,config,blocks,registered,lambda _lanes: registered)
+            self.assertEqual(docker.call_args.args[0][-2:],('rm',ident))
+            self.assertEqual((result.status,result.state.cursors,result.state.overview_pending),
+                             ('interrupted',(0,40,21),((8,16),(),())))
+            self.assertEqual(ScanState.from_dict(json.loads(resume.read_bytes())),result.state)
+            self.assertFalse(marker.exists())
+            self.assertFalse((blocks/host.OPERATION_FILE).exists())
+
+    def test_restart_after_resume_commit_does_not_apply_same_operation_twice(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            context, marker, resume, blocks, config, command, registered = self.operation_case(directory)
+            with context, patch.object(host,'matching_oneshots',return_value=[]):
+                with host.operation_root(config,blocks) as (_fd, anchor):
+                    intent = host.create_intent(config,command,operation={**anchor,'registered':registered})
+                ident = 'c'*64
+                intent = host.save_intent(intent,phase='container_removed',containerId=ident,exitCode=137,
+                                          finishedAt='2026-12-04T03:10:00Z')
+                record = self.write_operation(blocks,config,intent['token'],[{'locale':'zh','state':'prepared','buckets':[8]}])
+                real_unlink = os.unlink
+
+                def crash_before_unlink(path, *args, **kwargs):
+                    if path==host.OPERATION_FILE:
+                        raise OSError('supervisor stopped after persisting resume')
+                    return real_unlink(path,*args,**kwargs)
+
+                with patch.object(host.os,'unlink',side_effect=crash_before_unlink), self.assertRaises(OSError):
+                    host.consume_operation(intent,config,blocks,registered)
+                saved = resume.read_bytes()
+                self.assertTrue(record.exists())
+                self.assertTrue(marker.exists())
+                durable = []
+                real_sync = host.sync_parent
+
+                def sync_resume_directory():
+                    durable.append(record.exists())
+                    return real_sync()
+
+                with patch.object(host.os,'kill',side_effect=ProcessLookupError), \
+                     patch.object(host,'sync_parent',side_effect=sync_resume_directory):
+                    result = host.recover_dirty_round(intent,config,blocks,registered)
+                self.assertEqual(result.status,'already_recovered')
+                self.assertEqual(durable,[True,True,False])
+                self.assertEqual(resume.read_bytes(),saved)
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.exists())
+
+    def test_foreign_file_keeps_fence_and_previous_resume(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            context, marker, resume, blocks, config, command, registered = self.operation_case(directory)
+            with context, patch.object(host,'matching_oneshots',return_value=[]):
+                with host.operation_root(config,blocks) as (_fd, anchor):
+                    intent = host.create_intent(config,command,operation={**anchor,'registered':registered})
+                intent = host.save_intent(intent,phase='container_removed',containerId='c'*64,exitCode=0)
+                record = self.write_operation(blocks,config,'f'*32,[{'locale':'zh','state':'prepared','buckets':[8]}])
+                original = resume.read_bytes()
+                with self.assertRaisesRegex(ValueError,'Foreign or malformed'):
+                    host.consume_operation(intent,config,blocks,registered)
+                self.assertEqual(resume.read_bytes(),original)
+                self.assertTrue(record.exists())
+                self.assertTrue(marker.exists())
+
+    def test_successful_exit_without_three_sealed_lanes_cannot_clear_fence(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            context, marker, resume, blocks, config, command, registered = self.operation_case(directory)
+            with context, patch.object(host,'matching_oneshots',return_value=[]):
+                with host.operation_root(config,blocks) as (_fd, anchor):
+                    intent = host.create_intent(config,command,operation={**anchor,'registered':registered})
+                intent = host.save_intent(intent,phase='container_removed',containerId='c'*64,exitCode=0)
+                original = resume.read_bytes()
+                for items in (None, [{'locale':'zh','state':'prepared','buckets':[8]}]):
+                    if items:
+                        self.write_operation(blocks,config,intent['token'],items)
+                    with self.assertRaisesRegex(host.Pause,'successful_maintenance_record_incomplete'):
+                        host.consume_operation(intent,config,blocks,registered)
+                    self.assertEqual(resume.read_bytes(),original)
+                    self.assertTrue(marker.exists())
+
+    def test_only_exact_bound_application_failure_is_reported(self):
+        receipt = {'status':'stale_epoch','epoch':EPOCH,'results':[]}
+        good = subprocess.CompletedProcess([],1,json.dumps(receipt).encode())
+        self.assertEqual(host.application_stop(good,EPOCH),'stale_epoch')
+        self.assertIsNone(host.application_stop(good,'other'))
+        self.assertIsNone(host.application_stop(subprocess.CompletedProcess([],0,good.stdout),EPOCH))
+        self.assertIsNone(host.application_stop(subprocess.CompletedProcess([],1,b''),EPOCH))
 
     def test_created_container_owns_the_expected_resource_limits(self):
         c = self.intent_inputs()

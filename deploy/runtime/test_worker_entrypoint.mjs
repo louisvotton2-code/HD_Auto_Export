@@ -207,6 +207,12 @@ test('catalog-block maintenance is a fixed program with its own private one-shot
     assert.doesNotThrow(() => checkWorkerMode(profile, fixed));
     assert.throws(() => checkWorkerMode({}, fixed));
   }
+  const round = workerInvocation(['catalog-block', 'refresh-dirty-round', '--expected-epoch', range[1],
+    '--lanes', 'en:0,ru:15,zh:1', '--count', '32']);
+  assert.deepEqual(round.argv, ['dist/external/catalog-block-maintenance.js', 'refresh-dirty-round',
+    '--expected-epoch', range[1], '--lanes', 'en:0,ru:15,zh:1', '--count', '32']);
+  assert.doesNotThrow(() => checkWorkerMode(profile, round));
+  assert.throws(() => checkWorkerMode({}, round));
   assert.throws(() => workerInvocation(['catalog-block', 'fx-refresh']));
   assert.throws(() => workerInvocation(['catalog-block', 'dist/main.js']));
 });

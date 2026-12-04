@@ -4,9 +4,104 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/'production'))
 from catalog_block_refresh_step import (Binding, Command, FX, FACTS, LOCALES, OVERVIEW, PLAN, ScanState,
-                                        mark_overview_registration_gaps, run_round, step)
+                                        dirty_lanes, journal_progress, mark_overview_registration_gaps,
+                                        merge_dirty_operation, run_round, step, step_dirty_round)
 
 BINDING = Binding('hd_release_abcde1234567', 'd2f9756c-37b7-41db-b6ee-bfd8b31b09a0')
+
+
+def dirty_lane(locale, *, start=0, status='complete', planned=(), updated=(), current=(), pending=(), next_bucket=None):
+    result = {'status':status,'epoch':BINDING.epoch,'locale':locale,'startBucket':start,'count':32,
+              'nextBucket':next_bucket,'plannedBuckets':list(planned),'updatedBuckets':list(updated),
+              'currentBuckets':list(current),'dirtyBuckets':list(updated)}
+    if pending:
+        result['overviewPendingBuckets']=list(pending)
+    return result
+
+
+class DirtyRoundTests(unittest.TestCase):
+    token = '3' * 32
+    release = 'a' * 40
+
+    def journal(self, state, progress):
+        return {
+            'version': 1, 'operationId': self.token, 'release': self.release,
+            'database': BINDING.database, 'epoch': BINDING.epoch, 'count': 32,
+            'lanes': [{'locale': locale, 'startBucket': start} for locale, start in dirty_lanes(state)],
+            'progress': progress,
+        }
+
+    def parse(self, state, journal):
+        return journal_progress(journal, operation=self.token, binding=BINDING, release=self.release,
+                                lanes=dirty_lanes(state))
+
+    def merge(self, state, progress, locales=()):
+        return merge_dirty_operation(state, self.token, dirty_lanes(state),
+                                     self.parse(state, self.journal(state, progress)), locales)
+
+    def test_complete_round_rotates_first_lane_and_preserves_proven_ring_boundary(self):
+        previous = ScanState(BINDING, (5, 91, 1004), next_locale='ru')
+        planned = (*range(1004, 1024), *range(12))
+        result = self.merge(previous, [
+            {'locale': 'ru', 'state': 'sealed', 'buckets': list(planned),
+             'receipt': dirty_lane('ru', start=1004, planned=planned, updated=planned, next_bucket=12)},
+            {'locale': 'zh', 'state': 'sealed', 'buckets': [], 'receipt': dirty_lane('zh', start=5)},
+            {'locale': 'en', 'state': 'sealed', 'buckets': [], 'receipt': dirty_lane('en', start=91)},
+        ])
+        self.assertEqual((result.status, result.calls, result.updated_buckets), ('complete', 1, 32))
+        self.assertEqual((result.state.cursors, result.state.next_locale), ((0, 0, 12), 'zh'))
+        self.assertEqual(ScanState.from_dict(result.state.to_dict()).last_operation, self.token)
+
+    def test_partial_round_marks_only_real_plans_and_keeps_unsealed_cursor(self):
+        previous = ScanState(BINDING, (5, 40, 21), overview_pending=((99,), (), ()))
+        result = self.merge(previous, [
+            {'locale': 'zh', 'state': 'sealed', 'buckets': [7],
+             'receipt': dirty_lane('zh', start=5, planned=(7,), updated=(7,), pending=(7,))},
+            {'locale': 'en', 'state': 'prepared', 'buckets': [42, 45]},
+        ], ('zh', 'en', 'ru'))
+        self.assertEqual(result.status, 'interrupted')
+        self.assertEqual((result.state.cursors, result.state.next_locale), ((0, 40, 21), 'en'))
+        self.assertEqual(result.state.overview_pending, ((99, 7), (42, 45), ()))
+        self.assertTrue(result.state.overview_repair_due)
+
+    def test_no_journal_progress_leaves_resumption_and_pending_unchanged(self):
+        previous = ScanState(BINDING, (0, 40, 21), overview_pending=((50,), (), ()))
+        result = self.merge(previous, [], ('zh',))
+        self.assertEqual(result.status, 'no_writes_recorded')
+        self.assertEqual((result.state.cursors, result.state.next_locale, result.state.overview_pending),
+                         (previous.cursors, previous.next_locale, previous.overview_pending))
+
+    def test_attested_stop_preserves_dispatched_cursors_and_latches_stale_epoch(self):
+        state = ScanState(BINDING, (0, 40, 21))
+        for reason in ('busy', 'disk_guard', 'stale_epoch'):
+            with self.subTest(reason=reason):
+                result = merge_dirty_operation(state, self.token, dirty_lanes(state), [], (), reported_status=reason)
+                self.assertEqual(result.status, reason)
+                self.assertEqual(result.state.cursors, state.cursors)
+                self.assertEqual(result.state.stale, reason == 'stale_epoch')
+
+    def test_foreign_journal_or_forged_lane_rejected(self):
+        state = ScanState(BINDING, (0, 40, 21))
+        valid = self.journal(state, [{'locale': 'zh', 'state': 'prepared', 'buckets': [8]}])
+        invalid = [
+            {**valid, 'release': 'b' * 40}, {**valid, 'epoch': 'other'},
+            {**valid, 'progress': [{'locale': 'en', 'state': 'prepared', 'buckets': [8]}]},
+            {**valid, 'progress': [{'locale': 'zh', 'state': 'prepared', 'buckets': [8, 8]}]},
+            {**valid, 'progress': [{'locale': 'zh', 'state': 'prepared', 'buckets': list(range(33))}]},
+            {**valid, 'progress': [*valid['progress'], {'locale': 'en', 'state': 'prepared', 'buckets': []}]},
+            {**valid, 'progress': [{'locale': 'zh', 'state': 'sealed', 'buckets': [8],
+                                   'receipt': dirty_lane('zh', planned=(7,), updated=(7,))}]},
+        ]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.parse(state, value)
+
+    def test_pre_dispatch_pause_leaves_state_unchanged(self):
+        state = ScanState(BINDING, (0, 40, 21))
+        result = step_dirty_round(run_command=lambda _args: {'status': 'operator_pause'},
+                                  database=BINDING.database, epoch=BINDING.epoch, stored=state.to_dict(),
+                                  overview_locales=('zh',), repair_limit=4)
+        self.assertEqual((result.status, result.state), ('operator_pause', state))
 
 
 def planned(command, facts=(), fx=(), scanned=1024):

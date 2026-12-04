@@ -10,6 +10,8 @@ PLAN = 'plan-dirty'
 FACTS = 'refresh'
 FX = 'refresh-fx'
 OVERVIEW = 'refresh-overview'
+DIRTY_ROUND = 'refresh-dirty-round'
+DIRTY_COUNT = 32
 RETRY_CODES = frozenset((
     'busy', 'source_busy', 'database_deadline', 'batch_deadline', 'disk_guard',
     'bucket_failed', 'facts_required', 'fx_unavailable', 'index_pending',
@@ -17,6 +19,7 @@ RETRY_CODES = frozenset((
 ))
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _DB = re.compile(r'[a-z][a-z0-9_]{0,62}')
+_OPERATION = re.compile(r'[0-9a-f]{32}')
 
 
 def _integer(value, low, high):
@@ -41,6 +44,8 @@ class ScanState:
     next_locale: str = LOCALES[0]
     stale: bool = False
     overview_pending: tuple[tuple[int, ...], ...] = ((), (), ())
+    overview_repair_due: bool = False
+    last_operation: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.binding, Binding)
@@ -53,6 +58,11 @@ class ScanState:
                        or not all(_integer(bucket, 0, BUCKETS - 1) for bucket in buckets)
                        or len(set(buckets)) != len(buckets) for buckets in self.overview_pending)):
             raise ValueError('Malformed pending overview buckets')
+        if type(self.overview_repair_due) is not bool:
+            raise ValueError('Malformed overview repair turn')
+        if self.last_operation is not None and (not isinstance(self.last_operation, str)
+                or not _OPERATION.fullmatch(self.last_operation)):
+            raise ValueError('Malformed last maintenance operation')
 
     def to_dict(self):
         document = {
@@ -63,12 +73,16 @@ class ScanState:
         if any(self.overview_pending):
             document['overviewPending'] = {locale: list(buckets)
                                            for locale, buckets in zip(LOCALES, self.overview_pending)}
+        if self.overview_repair_due:
+            document['overviewRepairDue'] = True
+        if self.last_operation is not None:
+            document['lastOperation'] = self.last_operation
         return document
 
     @classmethod
     def from_dict(cls, document):
         fields = {'database', 'epoch', 'cursors', 'nextLocale', 'staleEpoch'}
-        if (not isinstance(document, Mapping) or set(document) - {'overviewPending'} != fields
+        if (not isinstance(document, Mapping) or set(document) - {'overviewPending', 'overviewRepairDue', 'lastOperation'} != fields
                 or not isinstance(document['cursors'], Mapping)
                 or set(document['cursors']) != set(LOCALES)):
             raise ValueError('Malformed persisted maintenance state')
@@ -79,7 +93,8 @@ class ScanState:
         return cls(Binding(document['database'], document['epoch']),
                    tuple(document['cursors'][locale] for locale in LOCALES),
                    document['nextLocale'], document['staleEpoch'],
-                   tuple(tuple(pending[locale]) for locale in LOCALES))
+                   tuple(tuple(pending[locale]) for locale in LOCALES), document.get('overviewRepairDue', False),
+                   document.get('lastOperation'))
 
 
 def mark_overview_registration_gaps(*, stored, database, epoch, missing_locales):
@@ -372,3 +387,157 @@ def step(*, run_command, database, epoch, stored, max_calls=5, plan_count=32, ra
     return run_round(state, binding, lambda command: run_command(command.argv()),
                      max_calls=max_calls, plan_count=plan_count, range_limit=range_limit,
                      overview_locales=overview_locales, checkpoint=checkpoint)
+
+
+def _dirty_lane(receipt, binding, locale, start):
+    if (not isinstance(receipt, Mapping) or receipt.get('epoch') != binding.epoch
+            or receipt.get('locale') != locale or type(receipt.get('startBucket')) is not int
+            or receipt['startBucket'] != start or type(receipt.get('count')) is not int
+            or receipt['count'] != DIRTY_COUNT):
+        raise ValueError('Unexpected dirty lane binding')
+    status = receipt.get('status')
+    if not isinstance(status, str) or status not in RETRY_CODES | {'complete', 'stale_epoch'}:
+        raise ValueError('Unsupported dirty lane status')
+    planned = _bucket_list(receipt, 'plannedBuckets')
+    updated = _bucket_list(receipt, 'updatedBuckets')
+    current = _bucket_list(receipt, 'currentBuckets')
+    dirty = _bucket_list(receipt, 'dirtyBuckets')
+    pending = _bucket_list(receipt, 'overviewPendingBuckets') if 'overviewPendingBuckets' in receipt else []
+    offsets = [(bucket - start) % BUCKETS for bucket in planned]
+    processed = planned[:len(updated) + len(current)]
+    if (offsets != sorted(offsets) or set(updated) & set(current) or len(updated) + len(current) != len(processed)
+            or set(updated) | set(current) != set(processed) or dirty != updated
+            or not set(pending) <= set(processed)
+            or any(items != [bucket for bucket in processed if bucket in items] for items in (updated, current, pending))):
+        raise ValueError('Inconsistent dirty lane accounting')
+    remainder = planned[len(processed):]
+    finished = ((planned[-1] + 1) % BUCKETS if len(planned) == DIRTY_COUNT and offsets[-1] < BUCKETS - 1 else None)
+    successor = remainder[0] if remainder else finished
+    cursor = receipt['nextBucket']
+    if cursor is not None and not _integer(cursor, 0, BUCKETS - 1):
+        raise ValueError('Invalid dirty lane cursor')
+    if (status == 'complete' and (remainder or cursor != finished)
+            or status != 'complete' and cursor not in (start, successor)):
+        raise ValueError('Unproven dirty lane cursor')
+    # A failed write may have replaced a file before being accounted for.
+    return status, cursor if cursor is not None else 0, processed, updated, pending + remainder
+
+
+def dirty_lanes(state):
+    first = LOCALES.index(state.next_locale)
+    order = (*LOCALES[first:], *LOCALES[:first])
+    return tuple((locale, state.cursors[LOCALES.index(locale)]) for locale in order)
+
+
+def journal_progress(value, *, operation, binding, release, lanes):
+    if (not isinstance(value, Mapping)
+            or set(value) != {'version', 'operationId', 'release', 'database', 'epoch', 'count', 'lanes', 'progress'}
+            or type(value['version']) is not int or value['version'] != 1
+            or value['operationId'] != operation or value['release'] != release
+            or value['database'] != binding.database or value['epoch'] != binding.epoch
+            or type(value['count']) is not int or value['count'] != DIRTY_COUNT
+            or not isinstance(value['lanes'], list) or len(value['lanes']) != len(lanes)
+            or not isinstance(value['progress'], list) or len(value['progress']) > len(lanes)):
+        raise ValueError('Foreign or malformed maintenance journal')
+    for actual, (locale, start) in zip(value['lanes'], lanes):
+        if (not isinstance(actual, Mapping) or actual != {'locale': locale, 'startBucket': start}
+                or type(actual.get('startBucket')) is not int):
+            raise ValueError('Foreign maintenance lane request')
+
+    progress = []
+    for item, (locale, start) in zip(value['progress'], lanes):
+        if not isinstance(item, Mapping) or item.get('locale') != locale:
+            raise ValueError('Maintenance journal does not follow the input order')
+        buckets = _bucket_list(item, 'buckets')
+        offsets = [(bucket - start) % BUCKETS for bucket in buckets]
+        if len(buckets) > DIRTY_COUNT or offsets != sorted(offsets):
+            raise ValueError('Invalid prepared maintenance range')
+        if item.get('state') == 'prepared' and set(item) == {'locale', 'state', 'buckets'}:
+            if len(progress) + 1 != len(value['progress']):
+                raise ValueError('A later lane cannot follow an unsealed lane')
+            progress.append((locale, start, None, buckets, []))
+        elif item.get('state') == 'sealed' and set(item) == {'locale', 'state', 'buckets', 'receipt'}:
+            status, cursor, processed, updated, pending = _dirty_lane(item['receipt'], binding, locale, start)
+            if status != 'complete' or buckets != processed:
+                raise ValueError('The durable receipt does not seal the prepared range')
+            progress.append((locale, cursor, processed, pending, updated))
+        else:
+            raise ValueError('Unknown maintenance journal phase')
+    return progress
+
+
+def merge_dirty_operation(state, operation, lanes, progress, overview_locales, *, reported_status=None):
+    if dirty_lanes(state) != lanes:
+        raise ValueError('Current resume position does not match the dispatched lanes')
+    next_locale = lanes[1][0] if progress else state.next_locale
+    cursors = list(state.cursors)
+    pending = list(state.overview_pending)
+    completed = changed = 0
+    for locale, cursor, processed, unresolved, updated in progress:
+        index = LOCALES.index(locale)
+        if processed is not None:
+            cursors[index] = cursor
+            completed += len(processed)
+            changed += len(updated)
+        if locale in overview_locales:
+            pending[index] = tuple(dict.fromkeys((*pending[index], *unresolved)))
+    status = 'complete' if len(progress) == len(lanes) and progress[-1][2] is not None else 'interrupted'
+    if not progress:
+        status = 'no_writes_recorded'
+    if status != 'complete' and reported_status in RETRY_CODES | {'stale_epoch'}:
+        status = reported_status
+    result = replace(state, cursors=tuple(cursors), next_locale=next_locale, overview_pending=tuple(pending),
+                     overview_repair_due=any(pending), last_operation=operation, stale=state.stale or status=='stale_epoch')
+    return RoundResult(result, status, 1, state.next_locale, completed, changed)
+
+
+def step_dirty_round(*, run_command, database, epoch, stored, overview_locales, repair_limit):
+    """Use one normal three-lane invocation, or one explicit side repair turn."""
+    binding = Binding(database, epoch)
+    state = ScanState.from_dict(stored)
+    if state.binding != binding:
+        raise ValueError('External database/epoch does not match persisted scan state')
+    if (not isinstance(overview_locales, tuple) or any(locale not in LOCALES for locale in overview_locales)
+            or len(set(overview_locales)) != len(overview_locales)
+            or not _integer(repair_limit, 1, 4)):
+        raise ValueError('Overview recovery requires enrolled locales and bounded durable work')
+    first = LOCALES.index(state.next_locale)
+    order = tuple((first + offset) % len(LOCALES) for offset in range(len(LOCALES)))
+    eligible = tuple(index for index in order if LOCALES[index] in overview_locales)
+    pending = list(state.overview_pending)
+    if state.stale:
+        return RoundResult(state, 'stale_epoch', 0, state.next_locale, 0, 0)
+
+    repair = next((index for index in eligible if pending[index]), None) if state.overview_repair_due else None
+    if repair is not None:
+        locale = LOCALES[repair]
+        start, count, _ = next(_ranges([(bucket, OVERVIEW) for bucket in pending[repair][:repair_limit]], repair_limit))
+        command = Command(binding, OVERVIEW, locale, start, count)
+        try:
+            receipt = run_command(command.argv())
+        except TimeoutError:
+            receipt = {'status': 'transport_error'}
+        status = _outcome(command, receipt)
+        done = updated = 0
+        if status == 'complete':
+            try:
+                if _reported_overview_pending(command, receipt):
+                    raise ValueError('Unexpected pending overview repair')
+                updated = _write_count(command, receipt)
+                done = count
+                pending[repair] = pending[repair][count:]
+            except (KeyError, ValueError):
+                status = 'invalid_receipt'
+        elif status in RETRY_CODES and status != 'operator_pause':
+            pending[repair] = pending[repair][count:] + pending[repair][:count]
+        return RoundResult(replace(state, stale=status == 'stale_epoch', overview_pending=tuple(pending),
+                                   overview_repair_due=False), status, 1, locale, 0, 0, done, updated)
+
+    lanes = ','.join(f'{locale}:{start}' for locale, start in dirty_lanes(state))
+    args = (DIRTY_ROUND, '--expected-epoch', epoch, '--lanes', lanes, '--count', str(DIRTY_COUNT))
+    outcome = run_command(args)
+    if outcome == {'status': 'operator_pause'}:
+        return RoundResult(state, 'operator_pause', 0, state.next_locale, 0, 0)
+    if not isinstance(outcome, RoundResult):
+        raise ValueError('A dispatched dirty round requires its durable write record')
+    return outcome

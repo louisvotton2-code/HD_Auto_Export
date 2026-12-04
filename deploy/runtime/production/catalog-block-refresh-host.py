@@ -42,9 +42,13 @@ SHA = re.compile(r'sha256:[0-9a-f]{64}')
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 FS_ROOT = re.compile(r'/|(/[A-Za-z0-9_.-]+)+')
 DB = re.compile(r'hd_release_[a-f0-9]{16}')
-MAX_CALLS = 3
 WRITE_BUCKETS = 4
 PLAN_BUCKETS = 8
+DIRTY_ROUND = 'refresh-dirty-round'
+DIRTY_COUNT = 32
+LOCALES = ('zh', 'en', 'ru')
+OPERATION_FILE = '.packed-refresh-operation-v1'
+OPERATION_LIMIT = 16 * 1024
 BACKUP_START_WINDOW_SECONDS = 180
 FILE_LIMIT = 2 * 1024 * 1024
 INDEX_LIMIT = 256 * 1024
@@ -143,12 +147,18 @@ def atomic_state(value, target=None):
             os.unlink(temporary)
 
 
-def require_clear():
+def outstanding_intent():
     try:
         INFLIGHT.lstat()
     except FileNotFoundError:
-        return
-    raise Pause('catalog_maintenance_inflight_reconciliation_required')
+        return None
+    value = read_json(INFLIGHT, private=True)
+    need(isinstance(value,dict), 'invalid_durable_maintenance_intent')
+    return value
+
+
+def require_clear():
+    need(outstanding_intent() is None, 'catalog_maintenance_inflight_reconciliation_required')
 
 
 def daemon_invocation():
@@ -161,13 +171,17 @@ def same_daemon(intent):
     need(daemon_invocation() == intent['dockerInvocation'], 'docker_daemon_restarted_during_maintenance')
 
 
-def create_intent(c, argv):
+def create_intent(c, argv, *, operation=None):
     token = secrets.token_hex(16)
+    if operation is not None:
+        argv = (*argv, '--operation-id', token)
     value = {'schema':1,'phase':'launcher_may_contact_docker','token':token,'container':CONTAINER+token,
              'startedAt':time.time(),'ownerPid':os.getpid(),'invocation':os.environ.get('INVOCATION_ID'),
              'dockerInvocation':daemon_invocation(),
              'release':c['release'],'database':c['database'],
              'image':c['apiImage'],'epoch':c['epoch'],'command':list(argv)}
+    if operation is not None:
+        value['operation'] = operation
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(INFLIGHT, flags, 0o600), 'w', encoding='utf-8') as handle:
         json.dump(value, handle, separators=(',', ':'))
@@ -240,7 +254,7 @@ def config_inputs():
         content = bounded(source / 'apps/api/src/external' / relative)
         need(hashlib.sha256(content).hexdigest() == c.get(key) and marker in content, 'unsigned_write_bound')
         if key == 'maintenanceSourceSha256':
-            need(all(command in content for command in (b'plan-dirty', b'refresh-fx', b'refresh-overview')),
+            need(all(command in content for command in (b'refresh-dirty-round', b'refresh-overview', b'--operation-id')),
                  'bounded_maintenance_not_in_release')
     return c, runtime, block_path, [*DOCKER, 'compose', '--project-name', 'hd-auto', '--env-file',
                                     str(env_file), *(part for name in files for part in ('-f', str(runtime / name)))]
@@ -294,14 +308,16 @@ def volume(path):
     return mount
 
 
-def require_data_mount(c, block_path, locale=None):
+def require_data_mount(c, block_path, locale=None, *, locales=()):
     mount = volume(MIN_FREE_VOLUME)
     need(mount['target'] == str(MIN_FREE_VOLUME) and (mount['uuid'] or '').lower() == c['dataVolumeUuid']
          and mount['fsroot'] == c['dataFsRoot'] and mount == volume(block_path) == volume(STATE)
          and mount['maj:min'] != volume(Path('/'))['maj:min'], 'block_mount_must_be_the_bound_data_device')
-    if locale is not None:
+    checked_locales = (locale,) if locale is not None else locales
+    if checked_locales:
         overview = block_path / 'overview'
-        for child in (block_path / locale, overview, overview / locale):
+        for child in (*[block_path / lang for lang in checked_locales], overview,
+                      *[overview / lang for lang in checked_locales]):
             try:
                 directory = child.lstat()
             except FileNotFoundError:
@@ -353,10 +369,10 @@ def require_backup_window():
     need(int(next_due[1]) / 1_000_000 - time.time() >= BACKUP_START_WINDOW_SECONDS, 'scheduled_backup_has_priority')
 
 
-def storage_and_io(c, runtime, block_path, write_count, locale=None):
+def storage_and_io(c, runtime, block_path, write_count, locale=None, *, lanes=()):
     actual, peak = active_disk_policy()
     output((sys.executable, str(runtime / 'production/storage-alert.py'), '--release-gate'), timeout=12)
-    device = require_data_mount(c, block_path, locale)
+    device = require_data_mount(c, block_path, locale, locales=lanes)
     info = os.statvfs(block_path)
     block = info.f_frsize
     need(block > 0 and 0 < info.f_bavail <= info.f_blocks, 'invalid_filesystem_stats')
@@ -365,6 +381,8 @@ def storage_and_io(c, runtime, block_path, write_count, locale=None):
     # A facts refresh can also write FX and overview. Cover atomic temp data,
     # a registration marker, the maintenance index and filesystem bookkeeping.
     reserve = write_count * (2 * FILE_LIMIT + INDEX_LIMIT + OVERVIEW_LIMIT + 128 + 5 * block)
+    if len(lanes) == len(LOCALES):
+        reserve += 2 * (OPERATION_LIMIT + block)  # Current journal plus its atomic replacement.
     need(used * 100 < total * actual and (used + reserve) * 100 < total * actual
          and free - reserve - c['otherPeakBytes'] >= c['minFreeBytes']
          and (used + reserve + c['otherPeakBytes']) * 100 < total * peak, 'data_capacity_pause')
@@ -479,6 +497,15 @@ ROLLBACK;
 
 def command_shape(argv, epoch):
     argv = tuple(argv)
+    if argv and argv[0] == DIRTY_ROUND:
+        need(len(argv) == 7 and argv[1:4] == ('--expected-epoch', epoch, '--lanes')
+             and argv[5:] == ('--count', str(DIRTY_COUNT)) and isinstance(argv[4], str)
+             and re.fullmatch(r'(?:en|ru|zh):(?:0|[1-9][0-9]{0,3})(?:,(?:en|ru|zh):(?:0|[1-9][0-9]{0,3})){2}', argv[4]),
+             'invalid_dirty_round_command')
+        lanes = [part.split(':') for part in argv[4].split(',')]
+        need({lang for lang, _ in lanes} == set(LOCALES) and all(int(cursor) < 1024 for _, cursor in lanes),
+             'unsupported_dirty_round_lanes')
+        return argv, len(lanes) * DIRTY_COUNT
     need(len(argv) == 9 and argv[0] in ('plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview')
          and argv[1:3] == ('--expected-epoch', epoch) and argv[3] == '--locale' and argv[4] in ('zh','en','ru')
          and argv[5] == '--start-bucket' and argv[7] == '--count'
@@ -554,10 +581,20 @@ def settle_oneshot(intent, call=None):
     assert_intent(intent)
     same_daemon(intent)
     ids = matching_oneshots(intent)
+    if 'operation' in intent and intent['phase']=='container_removed':
+        need(not ids, 'maintenance_container_reappeared_after_removal')
+    if 'operation' in intent and intent['phase'] in ('container_exited','container_removed') and not ids:
+        # A recorded, immutable exited ID could only have disappeared after
+        # its exit was saved. A fresh failed launch with no ID cannot use this.
+        need(HEX64.fullmatch(intent.get('containerId','')) and type(intent.get('exitCode')) is int
+             and bool(intent.get('finishedAt')), 'maintenance_container_exit_not_proven')
+        return save_intent(intent,phase='container_removed')
     # A request delivered before client exit can still create an object. No
     # object observed is never an acknowledgement that dispatch was cancelled.
     need(len(ids) == 1 and HEX64.fullmatch(ids[0]), 'maintenance_container_id_not_proven')
     ident = ids[0]
+    if 'containerId' in intent:
+        need(ident == intent['containerId'], 'maintenance_container_identity_changed')
     state = attest_oneshot(ident,intent)
     intent = save_intent(intent, phase='container_observed', containerId=ident)
     if call is None and state['Running'] is True:
@@ -575,8 +612,9 @@ def settle_oneshot(intent, call=None):
     same_daemon(intent)
     # An interrupted daemon request may escape the launcher. Retain the fence
     # even after successful cleanup, including an exact removal receipt.
-    if call is not None:
+    if call is not None and 'operation' not in intent:
         clear_intent(intent)
+    return intent
 
 
 def invoke_maintenance(compose, argv, c):
@@ -600,6 +638,165 @@ def invoke_maintenance(compose, argv, c):
     return value
 
 
+def operation_file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate operation record key')
+    return result
+
+
+def read_operation(root_fd, config):
+    try:
+        fd = os.open(OPERATION_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+    except FileNotFoundError:
+        return None, None
+    with os.fdopen(fd, 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        need(stat.S_ISREG(opened.st_mode) and (opened.st_uid, opened.st_gid) == (config['uid'],config['gid'])
+             and opened.st_dev == os.fstat(root_fd).st_dev and opened.st_nlink == 1
+             and stat.S_IMODE(opened.st_mode) == 0o600 and 0 < opened.st_size <= OPERATION_LIMIT,
+             'maintenance_record_ownership_or_size')
+        data = stream.read(OPERATION_LIMIT+1)
+        identity = operation_file_identity(opened)
+        need(len(data)==opened.st_size and identity==operation_file_identity(os.fstat(stream.fileno()))
+             and identity==operation_file_identity(os.stat(OPERATION_FILE,dir_fd=root_fd,follow_symlinks=False)),
+             'maintenance_record_changed_while_open')
+    return json.loads(data,object_pairs_hook=unique_fields), identity
+
+
+@contextlib.contextmanager
+def operation_root(config, block_path):
+    require_data_mount(config,block_path,locales=LOCALES)
+    fd = os.open(block_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        need((info.st_uid, info.st_gid) == (config['uid'],config['gid']) and stat.S_IMODE(info.st_mode) == 0o700
+             and (info.st_dev,info.st_ino)==(block_path.stat().st_dev,block_path.stat().st_ino),
+             'maintenance_record_root_changed')
+        yield fd, {'root':str(block_path),'inode':info.st_ino,'volumeUuid':config['dataVolumeUuid'],
+                   'fsRoot':config['dataFsRoot']}
+    finally:
+        os.close(fd)
+
+
+def operation_lanes(intent, config):
+    need((intent['release'],intent['database'],intent['epoch'],intent['image'])
+         == (config['release'],config['database'],config['epoch'],config['apiImage']),
+         'maintenance_record_is_for_another_release')
+    token = intent['token']
+    command = intent['command']
+    need(isinstance(token,str) and re.fullmatch(r'[0-9a-f]{32}',token) and intent['container']==CONTAINER+token
+         and isinstance(command,list)
+         and command[-2:]==['--operation-id',token], 'invalid_durable_operation_identity')
+    argv, _ = command_shape(command[:-2],config['epoch'])
+    need(argv[0]==DIRTY_ROUND, 'durable_operation_is_not_a_dirty_round')
+    return tuple((locale,int(cursor)) for locale,cursor in (item.split(':') for item in argv[4].split(',')))
+
+
+def consume_operation(intent, config, block_path, registered, *, reported_status=None):
+    from catalog_block_refresh_step import Binding, RoundResult, ScanState, journal_progress, merge_dirty_operation
+
+    assert_intent(intent)
+    same_daemon(intent)
+    need(intent['phase']=='container_removed' and not matching_oneshots(intent), 'maintenance_operation_still_live')
+    lanes = operation_lanes(intent,config)
+    token = intent['token']
+    state = ScanState.from_dict(read_json(STATE/'resume.json',private=True))
+    binding = Binding(config['database'],config['epoch'])
+    need(state.binding==binding, 'maintenance_resume_epoch_changed')
+    with operation_root(config,block_path) as (fd, anchor):
+        need(intent['operation']=={**anchor,'registered':registered}, 'maintenance_recovery_mount_or_registration_changed')
+        record, identity = read_operation(fd,config)
+        progress = journal_progress(record,operation=token,binding=binding,release=config['release'],lanes=lanes) if identity else []
+        if state.last_operation!=token:
+            result = merge_dirty_operation(state,token,lanes,progress,tuple(k for k,v in registered.items() if v),
+                                           reported_status=reported_status)
+            need(intent['exitCode']!=0 or result.status=='complete','successful_maintenance_record_incomplete')
+            # The token makes a crash between this commit and either unlink
+            # idempotent. An absent record after exact container removal means
+            # no sealed writer reached its required write-ahead publication.
+            atomic_state(result.state.to_dict())
+        else:
+            # The previous launcher may have stopped after rename but before
+            # syncing the resume directory. Persist that entry before retiring
+            # the write record on the other filesystem directory.
+            sync_parent()
+            result = RoundResult(state,'already_recovered',0,state.next_locale,0,0)
+        if identity:
+            need(identity==operation_file_identity(os.stat(OPERATION_FILE,dir_fd=fd,follow_symlinks=False)),
+                 'maintenance_record_changed_before_consumption')
+            os.unlink(OPERATION_FILE,dir_fd=fd)
+        os.fsync(fd)
+    same_daemon(intent)
+    clear_intent(intent)
+    return result
+
+
+def application_stop(call, epoch):
+    from catalog_block_refresh_step import RETRY_CODES
+
+    if call.returncode != 1 or not 0 < len(call.stdout) <= 64*1024:
+        return None
+    try:
+        value = json.loads(call.stdout,object_pairs_hook=unique_fields)
+    except (UnicodeError, ValueError):
+        return None
+    if (isinstance(value,dict) and set(value)=={'epoch','status','results'} and value['epoch']==epoch
+            and isinstance(value['status'],str) and value['status'] in RETRY_CODES | {'stale_epoch'}
+            and isinstance(value['results'],list) and len(value['results']) <= len(LOCALES)):
+        return value['status']
+    return None
+
+
+def invoke_dirty_round(compose, argv, config, block_path, registered, checked_registration):
+    require_clear()
+    with operation_root(config,block_path) as (fd, anchor):
+        _, identity = read_operation(fd,config)
+        need(identity is None,'unowned_maintenance_record')
+        intent = create_intent(config,argv,operation={**anchor,'registered':registered})
+    args = (*compose,'run','--no-deps','-T','--name',intent['container'],
+            '--label',f"{OWNERSHIP_LABEL}={intent['token']}",SERVICE,'catalog-block',*intent['command'])
+    try:
+        call = launch_group(args,timeout=19)
+    except (subprocess.TimeoutExpired, InterruptedError, MaintenanceInterrupted, KeyboardInterrupt) as error:
+        settled = settle_oneshot(intent)
+        result = consume_operation(settled,config,block_path,checked_registration(LOCALES))
+        if not isinstance(error,subprocess.TimeoutExpired):
+            raise
+        return result
+    settled = settle_oneshot(intent,call)
+    return consume_operation(settled,config,block_path,checked_registration(LOCALES),
+                             reported_status=application_stop(call,config['epoch']))
+
+
+def recover_dirty_round(intent, config, block_path, registered):
+    need(isinstance(intent.get('operation'),dict), 'catalog_maintenance_inflight_reconciliation_required')
+    need(type(intent.get('ownerPid')) is int and intent['ownerPid']>1, 'maintenance_launcher_identity_not_proven')
+    try:
+        os.kill(intent['ownerPid'],0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise Pause('previous_maintenance_launcher_still_present')
+    operation_lanes(intent,config)
+    with operation_root(config,block_path) as (_fd, anchor):
+        need(intent['operation']=={**anchor,'registered':registered}, 'maintenance_recovery_mount_or_registration_changed')
+    return consume_operation(settle_oneshot(intent),config,block_path,registered)
+
+
+def round_report(result,last_guard=None,supplier_pressure=False):
+    return {'status':result.status,'calls':result.calls,'locale':result.locale,
+            'completedBuckets':result.completed_buckets,'updatedBuckets':result.updated_buckets,
+            'overviewCompletedBuckets':result.overview_completed_buckets,
+            'overviewUpdatedBuckets':result.overview_updated_buckets,
+            'overviewPending':sum(map(len,result.state.overview_pending)),
+            'supplierPressureAfterWrite':supplier_pressure,'storageGuard':last_guard}
+
+
 def once():
     need(os.geteuid() == 0, 'existing_host_operator_required')
     need(AUTOMATION_INTEGRATED, 'shared_release_backup_coverage_not_enabled')
@@ -609,8 +806,10 @@ def once():
     with contextlib.ExitStack() as held_locks:
         for path in LOCKS:
             held_locks.enter_context(held(path))
-        require_clear()
         require_backup_window()
+        inflight = outstanding_intent()
+        if inflight is not None:
+            need(isinstance(inflight.get('operation'), dict), 'catalog_maintenance_inflight_reconciliation_required')
         active_disk_policy()
         c, runtime, block_path, compose = config_inputs()
         require_data_mount(c, block_path)
@@ -621,16 +820,23 @@ def once():
         state_file = STATE / 'resume.json'
         stored = read_json(state_file, private=True)
         need(isinstance(stored, dict), 'invalid_existing_maintenance_state')
-        from catalog_block_refresh_step import mark_overview_registration_gaps, step
+        from catalog_block_refresh_step import mark_overview_registration_gaps, step_dirty_round
         deadline = time.monotonic() + 90
-        pause_more = False
         last_guard = None
+        merged_dirty = False
+        supplier_pressure_after_write = False
         overview_locales = tuple(c.get('overviewLocales', ()))
-        registration_gaps = []
-        for locale in overview_locales:
-            require_data_mount(c, block_path, locale)
-            if not overview_registered(c, block_path, locale):
-                registration_gaps.append(locale)
+        def checked_registration(lanes):
+            require_data_mount(c, block_path, locales=lanes)
+            result = {locale:overview_registered(c, block_path, locale) for locale in lanes}
+            need(all(not value or locale in overview_locales for locale, value in result.items()),
+                 'overview_locale_not_registered')
+            return result
+
+        registered = checked_registration(LOCALES)
+        if inflight is not None:
+            return round_report(recover_dirty_round(inflight,c,block_path,registered))
+        registration_gaps = tuple(locale for locale in overview_locales if not registered[locale])
         if registration_gaps:
             repaired = mark_overview_registration_gaps(stored=stored, database=c['database'], epoch=c['epoch'],
                                                         missing_locales=tuple(registration_gaps))
@@ -639,46 +845,49 @@ def once():
                 atomic_state(repaired)
                 stored = repaired
 
-        def save_progress(state):
-            require_data_mount(c, block_path)
-            atomic_state(state.to_dict())
-
         def run_command(raw):
-            nonlocal pause_more, last_guard
+            nonlocal last_guard, merged_dirty, supplier_pressure_after_write
             argv, count = command_shape(raw, c['epoch'])
-            need(argv[0] != 'refresh-overview' or argv[4] in overview_locales, 'overview_locale_not_registered')
-            if pause_more or time.monotonic() >= deadline:
+            packed = argv[0] == DIRTY_ROUND
+            need(packed or argv[0] == 'refresh-overview' and argv[4] in overview_locales, 'unexpected_maintenance_command')
+            lanes = tuple(part.partition(':')[0] for part in argv[4].split(',')) if packed else (argv[4],)
+            if time.monotonic() >= deadline:
                 return {'status':'operator_pause'}
             current_api, current_worker = identity(c, block_path)
             need((current_api['State']['StartedAt'], current_worker['State']['StartedAt']) == baseline, 'running_slot_restarted')
             try:
                 require_backup_window()
                 worker_disk_policy(current_worker)
-                last_guard = storage_and_io(c, runtime, block_path, count, argv[4])
+                last_guard = storage_and_io(c, runtime, block_path, count, lanes=lanes)
                 supplier(c)
             except Pause:
                 return {'status':'operator_pause'}
-            result = invoke_maintenance(compose, argv, c)
-            if argv[0] == 'refresh' and argv[4] in overview_locales and argv[4] not in registration_gaps:
-                require_data_mount(c, block_path, argv[4])
-                need(overview_registered(c, block_path, argv[4]), 'overview_registration_changed_during_facts')
-            if count and result.get('status') in ('complete','batch_deadline'):
+            before = checked_registration(lanes)
+            if packed:
+                need(before == registered, 'overview_registration_changed_before_facts')
+            if time.monotonic() >= deadline:
+                return {'status':'operator_pause'}
+            if packed:
+                result = invoke_dirty_round(compose,argv,c,block_path,before,checked_registration)
+                merged_dirty = True
+            else:
+                result = invoke_maintenance(compose,argv,c)
+                after = checked_registration(lanes)
+                if result.get('status') == 'complete':
+                    need(after[argv[4]], 'overview_repair_registration_not_proven')
+            if count:
                 try:
                     supplier(c)
                 except Pause:
-                    pause_more = True
+                    supplier_pressure_after_write = True
             return result
 
-        result = step(run_command=run_command, database=c['database'], epoch=c['epoch'], stored=stored,
-                      max_calls=MAX_CALLS, plan_count=PLAN_BUCKETS, range_limit=WRITE_BUCKETS,
-                      overview_locales=overview_locales, checkpoint=save_progress)
-        save_progress(result.state)
-        return {'status':result.status,'calls':result.calls,'locale':result.locale,
-                'completedBuckets':result.completed_buckets,'updatedBuckets':result.updated_buckets,
-                'overviewCompletedBuckets':result.overview_completed_buckets,
-                'overviewUpdatedBuckets':result.overview_updated_buckets,
-                'overviewPending':sum(map(len,result.state.overview_pending)),
-                'storageGuard':last_guard}
+        result = step_dirty_round(run_command=run_command, database=c['database'], epoch=c['epoch'], stored=stored,
+                                  overview_locales=overview_locales, repair_limit=WRITE_BUCKETS)
+        if not merged_dirty and result.state.to_dict()!=stored:
+            require_data_mount(c,block_path)
+            atomic_state(result.state.to_dict())
+        return round_report(result,last_guard,supplier_pressure_after_write)
 
 
 if __name__ == '__main__':

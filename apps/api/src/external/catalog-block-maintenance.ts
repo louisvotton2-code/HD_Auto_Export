@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import {constants} from 'node:fs';
+import {constants,type BigIntStats} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -20,10 +20,13 @@ import {readHeavyWorkPausePercent,type HeavyWorkPausePercent} from './full-sync/
 
 type Switch = {action:'enable'|'disable';expected:string|null};
 type Range = {action:'plan'|'plan-dirty'|'refresh-dirty'|'refresh'|'refresh-fx'|'refresh-overview';expected:string;locale:BlockLocale;start:number;count:number};
-type DirtyRound = {action:'refresh-dirty-round';expected:string;lanes:{locale:BlockLocale;start:number}[];count:number};
+type DirtyRound = {action:'refresh-dirty-round';expected:string;lanes:{locale:BlockLocale;start:number}[];count:number;operationId?:string};
 type Command = {action:'status'} | Switch | Range | DirtyRound;
 type DiskPolicy = {root:string;minFree:bigint;pause:HeavyWorkPausePercent};
+type DirtyReceipt = Awaited<ReturnType<typeof refreshDirty>>;
+type OperationProgress = {locale:BlockLocale;buckets:number[]} & ({state:'prepared'}|{state:'sealed';receipt:DirtyReceipt});
 const token=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const operationToken=/^[0-9a-f]{32}$/;
 const natural=/^(0|[1-9][0-9]*)$/;
 // Dedicated session lease covers the DB snapshots and atomic file replacements
 // across transactions. It never takes the supplier synchronization lease.
@@ -31,6 +34,8 @@ const lease="hashtextextended('hd-auto/catalog-block-maintenance/v1',0)";
 const limits=(ms:number)=>`SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='${Math.min(1200,ms)}ms'; SET LOCAL transaction_timeout='${Math.min(3000,ms)}ms'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0`;
 const sourceLock='LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE NOWAIT';
 const maxIndexBytes=256*1024;
+const operationFile='.packed-refresh-operation-v1';
+const maxOperationBytes=16*1024;
 type Entry=[factsVersion:string,fxTag:string|null]|null;
 const quoteTag=(fx:BlockFx)=>fx?fx.version+'/'+fx.rateCnyPerUsd:null;
 
@@ -43,8 +48,9 @@ export function parseBlockCommand(args:readonly string[]):Command {
     if(token.test(epoch))return {action,expected:epoch.toLowerCase()};
   }
   if(action==='refresh-dirty-round'){
-    const [laneFlag,laneList,countFlag,countValue]=args.slice(3);
-    if(!token.test(epoch)||args.length!==7||laneFlag!=='--lanes'||!laneList||laneList.length>23||
+    const [laneFlag,laneList,countFlag,countValue,operationFlag,operationId]=args.slice(3);
+    const withOperation=args.length===9&&operationFlag==='--operation-id'&&operationId&&operationToken.test(operationId);
+    if(!token.test(epoch)||(args.length!==7&&!withOperation)||laneFlag!=='--lanes'||!laneList||laneList.length>23||
         countFlag!=='--count'||!countValue||!natural.test(countValue))throw Error('Invalid dirty round arguments');
     const size=Number(countValue),lanes:DirtyRound['lanes']=[];
     if(size<1||size>32)throw Error('Invalid dirty round count');
@@ -54,7 +60,7 @@ export function parseBlockCommand(args:readonly string[]):Command {
           !cursor||!natural.test(cursor)||Number(cursor)>=blockCount||rest.length)throw Error('Invalid dirty round lanes');
       lanes.push({locale:lang,start:Number(cursor)});
     }
-    return {action,expected:epoch.toLowerCase(),lanes,count:size};
+    return {action,expected:epoch.toLowerCase(),lanes,count:size,...(withOperation?{operationId}:{})};
   }
   if((action==='plan'||action==='plan-dirty'||action==='refresh-dirty'||action==='refresh'||action==='refresh-fx'||action==='refresh-overview') && token.test(epoch) && args.length===9 &&
       l==='--locale' && (locale==='zh'||locale==='en'||locale==='ru') &&
@@ -83,9 +89,76 @@ export function hasBlockDiskBudget(total:bigint,available:bigint,reserve:bigint,
   const remaining=available-BigInt(scratch);
   return total>0n && available<=total && remaining>=reserve && (total-remaining)*100n<total*BigInt(pause);
 }
-async function room(policy:DiskPolicy) {
+async function room(policy:DiskPolicy,scratch?:number) {
   const disk=await fs.statfs(policy.root,{bigint:true});
-  return hasBlockDiskBudget(disk.blocks*disk.bsize,disk.bavail*disk.bsize,policy.minFree,policy.pause);
+  return hasBlockDiskBudget(disk.blocks*disk.bsize,disk.bavail*disk.bsize,policy.minFree,policy.pause,scratch);
+}
+
+async function operationFileStat(name:string) {
+  try{return await fs.lstat(name,{bigint:true});}
+  catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+}
+
+async function openDirtyOperation(tx:PoolClient,cmd:DirtyRound,env:NodeJS.ProcessEnv,deadline:number) {
+  const policy=diskPolicy(env),{root}=policy,operationId=cmd.operationId;
+  const release=env.HD_RELEASE_ID,database=env.HD_DATABASE_NAME;
+  if(!operationId||!operationToken.test(operationId)||!release||!/^[0-9a-f]{40}$/.test(release)||!database||
+      !/^[a-z][a-z0-9_]{0,62}$/.test(database))throw new MaintenanceStop('invalid_configuration_or_connection');
+  const {rows:[actual]}=await scoped(tx,false,()=>tx.query<{database:string}>('SELECT current_database() AS database'),deadline);
+  if(actual?.database!==database)throw new MaintenanceStop('invalid_configuration_or_connection');
+  const name=path.join(root,operationFile);
+  const lanes=cmd.lanes.map(({locale,start})=>({locale,startBucket:start}));
+  const progress:OperationProgress[]=[];
+  const rootIdentity=await fs.lstat(root,{bigint:true});
+  if(!rootIdentity.isDirectory())throw Error('Invalid operation directory');
+  let previous:BigIntStats|undefined;
+
+  async function save() {
+    timeLeft(deadline);
+    if(!await room(policy,maxOperationBytes))throw new MaintenanceStop('disk_guard');
+    const bytes=Buffer.from(JSON.stringify({version:1,operationId,release,database,epoch:cmd.expected,count:cmd.count,lanes,progress}));
+    if(bytes.length>maxOperationBytes)throw Error('Operation record exceeded its byte limit');
+    const dir=await fs.open(root,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+    const tmp=name+'.'+randomUUID()+'.tmp';
+    let created=false;
+    try {
+      const actualRoot=await dir.stat({bigint:true});
+      if(actualRoot.dev!==rootIdentity.dev||actualRoot.ino!==rootIdentity.ino)throw Error('Operation directory changed');
+      const file=await fs.open(tmp,'wx',0o600);
+      created=true;
+      let next:BigIntStats;
+      try{await file.chmod(0o600);await file.writeFile(bytes);await file.sync();next=await file.stat({bigint:true});}
+      finally{await file.close();}
+      // Every supported writer and this atomic replacement hold the same lease.
+      // An unconsumed record (including an unexpected file) must never be replaced.
+      const current=await operationFileStat(name);
+      if(previous ? !current||!current.isFile()||current.nlink!==1n||(current.mode&0o7777n)!==0o600n||
+          current.dev!==previous.dev||current.ino!==previous.ino||current.uid!==previous.uid : current)
+        throw new MaintenanceStop('busy');
+      timeLeft(deadline);
+      await fs.rename(tmp,name);
+      await dir.sync();
+      previous=next;
+    } finally {
+      try{if(created)await fs.unlink(tmp).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;});}
+      finally{await dir.close();}
+    }
+  }
+
+  await save();
+  return {
+    async prepare(locale:BlockLocale,buckets:readonly number[]) {
+      if(lanes[progress.length]?.locale!==locale||buckets.length>cmd.count)throw Error('Invalid operation plan');
+      progress.push({locale,state:'prepared',buckets:[...buckets]});
+      await save();
+    },
+    async seal(receipt:DirtyReceipt) {
+      const lane=progress.at(-1);
+      if(lane?.state!=='prepared'||lane.locale!==receipt.locale||receipt.status!=='complete')throw Error('Invalid operation receipt');
+      progress[progress.length-1]={...lane,state:'sealed',receipt};
+      await save();
+    },
+  };
 }
 // A dedicated attachment mount can have less free space than the facts volume.
 async function overviewRoom(policy:DiskPolicy,locale:BlockLocale) {
@@ -301,7 +374,8 @@ async function hasStoredOverview(root:string,prior:PackedBucket){
     return 'current';
   }catch{return 'pending';}
 }
-async function refreshDirty(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv,deadline:number){
+async function refreshDirty(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv,deadline:number,
+  prepareOperation?:(buckets:readonly number[])=>Promise<void>){
   const policy=diskPolicy(env),{root}=policy;
   await checkDirectories(root,cmd.locale);
   const entries=await loadIndex(root,cmd.locale,cmd.expected);
@@ -314,6 +388,7 @@ async function refreshDirty(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv,deadli
     plannedBuckets.push(...plan.dirtyBuckets,...plan.fxBuckets);
     const offset=(slot:number)=>(slot-cmd.start+blockCount)%blockCount;
     plannedBuckets.sort((a,b)=>offset(a)-offset(b));
+    if(prepareOperation)await prepareOperation(plannedBuckets);
     for(let i=0;i<plannedBuckets.length;i+=8){
       nextBucket=plannedBuckets[i]!;
       const group=plannedBuckets.slice(i,i+8);
@@ -524,14 +599,26 @@ export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.P
       try{await scoped(tx,false,takeLease,deadline);}catch(e){dropConnection=true;throw e;}
     }else await takeLease();
     if(!leased)return outcome('busy');
+    if(cmd.action!=='plan'&&cmd.action!=='plan-dirty'&&env.PUBLIC_CATALOG_BLOCK_ROOT&&
+        await operationFileStat(path.join(directory(env),operationFile)))return outcome('busy');
     if(cmd.action==='refresh-dirty-round'){
+      const operation=cmd.operationId?await openDirtyOperation(tx,cmd,env,deadline):undefined;
       for(const lane of cmd.lanes){
         timeLeft(deadline);
         // Once entered, a failure opening the root or its index belongs to
         // this lane. Its cursor has not advanced. Later lanes are untouched.
-        const result=await refreshDirty(tx,{action:'refresh-dirty',expected:cmd.expected,count:cmd.count,...lane},env,deadline)
+        const result=await refreshDirty(tx,{action:'refresh-dirty',expected:cmd.expected,count:cmd.count,...lane},env,deadline,
+          operation?buckets=>operation.prepare(lane.locale,buckets):undefined)
           .catch(e=>({status:problem(e),epoch:cmd.expected,locale:lane.locale,startBucket:lane.start,count:cmd.count,
             nextBucket:lane.start,plannedBuckets:[],updatedBuckets:[],currentBuckets:[],dirtyBuckets:[]}));
+        if(operation&&result.status==='complete'){
+          try{await operation.seal(result);}
+          catch(e){
+            const status=problem(e);
+            results.push({...result,status,nextBucket:lane.start});
+            return outcome(status);
+          }
+        }
         results.push(result);
         if(result.status!=='complete')return outcome(result.status);
       }

@@ -56,7 +56,7 @@ export function workerEnvironment(input, password, uid = process.getuid?.()) {
 
 export function workerInvocation(args) {
   if (args[0] === 'catalog-block') {
-    if (!['status', 'enable', 'disable', 'plan', 'plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview'].includes(args[1])) {
+    if (!['status', 'enable', 'disable', 'plan', 'plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview', 'refresh-dirty-round'].includes(args[1])) {
       throw new Error('Catalog blocks require an explicit maintenance command');
     }
     // This fixed program validates the full operation shape and bounds.
