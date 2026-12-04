@@ -29,6 +29,11 @@ DECLARE
     predecessor_function constant oid := to_regprocedure('public.retain_catalog_block_predecessors()');
     predecessor_trigger constant text := 'catalog_read_block_seal_predecessors';
     predecessor_columns constant text[] := ARRAY['prior_from','prior_ids','older_from','older_ids'];
+    predecessor_checks constant text[] := ARRAY[
+        'external_catalog_read_block_versions_prior_ids_check',
+        'external_catalog_read_block_versions_older_ids_check',
+        'external_catalog_read_block_versions_check'
+    ];
     block_mark constant oid := to_regtype('public.catalog_read_block_mark');
     block_tables constant text[] := ARRAY[
         'public.external_catalog_read_block_state', 'public.external_catalog_read_block_versions'
@@ -264,6 +269,8 @@ BEGIN
             AND a.attnum>0 AND NOT a.attisdropped AND a.attname::text=ANY(predecessor_columns)
     ) OR EXISTS (
         SELECT FROM pg_trigger t WHERE t.tgrelid=to_regclass(block_tables[2]) AND t.tgname::text=predecessor_trigger
+    ) OR EXISTS (
+        SELECT FROM pg_constraint c WHERE c.conrelid=to_regclass(block_tables[2]) AND c.conname::text=ANY(predecessor_checks)
     ) THEN
         IF entries<>1 OR matches<>1 OR EXISTS (
             SELECT FROM unnest(predecessor_columns, ARRAY['uuid','uuid[]','uuid','uuid[]']) AS c(name, kind)
@@ -299,6 +306,22 @@ BEGIN
                 )
         ) THEN
             RAISE EXCEPTION '0070 recovery ledger, columns, function, or trigger mismatch';
+        END IF;
+        IF EXISTS (
+            SELECT FROM unnest(predecessor_checks, ARRAY[
+                'CHECK (((cardinality(prior_ids) >= 1) AND (cardinality(prior_ids) <= 32)))',
+                'CHECK (((cardinality(older_ids) >= 1) AND (cardinality(older_ids) <= 32)))',
+                'CHECK (((older_ids IS NULL) OR (prior_ids IS NOT NULL)))'
+            ]) AS expected(name, definition)
+            WHERE NOT EXISTS (
+                SELECT FROM pg_constraint c WHERE c.conrelid=to_regclass(block_tables[2])
+                    AND c.conname::text=expected.name AND c.contype='c' AND c.conenforced
+                    AND c.conparentid=0 AND c.conislocal AND c.coninhcount=0 AND NOT c.connoinherit
+                    AND pg_get_constraintdef(c.oid)=(expected.definition
+                        || CASE WHEN c.convalidated THEN '' ELSE ' NOT VALID' END)
+            )
+        ) THEN
+            RAISE EXCEPTION '0070 recovery predecessor check constraints mismatch';
         END IF;
         REVOKE EXECUTE ON FUNCTION public.retain_catalog_block_predecessors() FROM PUBLIC;
         IF has_function_privilege(restricted,predecessor_function,'EXECUTE') THEN
