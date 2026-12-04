@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fs, { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,10 +11,11 @@ import { readConfig } from '../src/config.js';
 import { createDatabase } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
 import { blockCount, blockKey, blockPolicy, prepareBlockFile, readCatalogBlockImages, writeCatalogBlockFx, writeCatalogBlockImages } from '../src/external/catalog-block-files.js';
+import { maintainCatalogBlocks, parseBlockCommand } from '../src/external/catalog-block-maintenance.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { applyFormalCandidate } from '../src/external/store.js';
 
-test('ordinary HTTP cards use certified blocks and reflect committed price and withdrawal changes',async()=>{
+test('ordinary HTTP cards use certified blocks and reflect committed price and withdrawal changes',async t=>{
   const addr=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   assert.ok(addr.hostname==='127.0.0.1' && addr.pathname==='/postgres' && !addr.search && !addr.hash);
   const root=await mkdtemp(path.join(tmpdir(),'hd-card-block-'));
@@ -113,6 +114,48 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     // A second change to the same bucket can exceed the one-step delta.
     // The resulting SQL fallback still returns the exact public snapshot.
     assert.equal((await stats()).attempts,8);
+    await t.test('a background refresh replaces the withdrawn member and reopened readers use the new files',async()=>{
+      // Only the capacity sensor is simulated in this functional fixture.
+      // Source rows, file renames and the API's separate file worker are real.
+      t.mock.method(fs,'statfs',async()=>({blocks:1_000_000_000n,bsize:1n,bavail:600_000_000n}));
+      const env={PUBLIC_CATALOG_BLOCK_ROOT:root,CATALOG_BLOCK_MIN_FREE_BYTES:'1',FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT:'80'};
+      const bucket=String(parseInt(activeBucket,16));
+      const refresh=()=>maintainCatalogBlocks(db,parseBlockCommand(['refresh-dirty','--expected-epoch',epoch,
+        '--locale','en','--start-bucket',bucket,'--count','1']),env);
+      const waitForLoad=async(previous:number)=>{
+        const until=Date.now()+5000;
+        let state=await stats();
+        while((state.fileLoads<=previous||state.control.pendingCount!==0)&&Date.now()<until){
+          await delay(10);
+          state=await stats();
+        }
+        assert.ok(state.fileLoads>previous && state.control.pendingCount===0);
+      };
+      const before=await stats();
+      assert.equal((await refresh()).status,'complete');
+      await waitForLoad(before.fileLoads);
+      assert.equal((await cards('ouring hatch','13000')).length,0);
+      let after=await stats();
+      assert.equal(after.hits,before.hits+1);
+      assert.equal(after.overlayHits,before.overlayHits);
+      await apply(4,'upsert','56000');
+      assert.equal((await cards('touring ha','9000')).length,1);
+      const relisted=await stats();
+      assert.equal((await refresh()).status,'complete');
+      await waitForLoad(relisted.fileLoads);
+      assert.equal((await cards('ring hatch','9000')).length,1);
+      after=await stats();
+      assert.equal(after.hits,relisted.hits+1);
+      assert.equal(after.overlayHits,relisted.overlayHits);
+      await app!.app.close();
+      app=await buildApp(config);
+      const restartUntil=Date.now()+10_000;
+      while((await stats())?.loaded.en!==blockCount && Date.now()<restartUntil)await delay(50);
+      assert.equal((await stats())?.loaded.en,blockCount);
+      assert.equal((await cards('thetic tou','9000')).length,1);
+      assert.equal((await stats()).overlayHits,0);
+      assert.equal((await stats()).hits,1);
+    });
   } finally {
     await app?.app.close();
     await db.close();

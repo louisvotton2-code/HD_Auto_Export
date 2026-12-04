@@ -7,18 +7,19 @@ import type {PoolClient} from 'pg';
 import {createDatabase,type Database} from '../db/index.js';
 import {readDatabaseEnvironment} from '../local-secrets.js';
 import {
-  blockCount,blockKey,blockPolicy,blockVersion,maxBlockFileBytes,prepareBlockFile,readBlockFile,
+  blockCount,blockKey,blockPolicy,blockVersion,maxBlockFileBytes,prepareBlockFile,prepareChangedBlockFile,readBlockFile,
   readCatalogBlockImages,writeCatalogBlockFx,writeCatalogBlockImages,prepareCatalogBlockOverview,
-  readCatalogBlockOverviewFile,writeCatalogBlockOverviewFile,registerCatalogBlockOverview,removeCatalogBlockOverviewFile,
-  catalogBlockOverviewDirectory,maxCatalogBlockOverviewFileBytes,
+  readCatalogBlockOverviewFile,writeCatalogBlockOverviewFile,registerCatalogBlockOverview,removeCatalogBlockOverviewFile,overviewRegistered,
+  catalogBlockOverviewDirectory,maxCatalogBlockOverviewFileBytes,type CatalogBlockChangeCertificate,type BlockFile,
 } from './catalog-block-files.js';
 import {catalogBlockFxImageMatches} from './catalog-block-engine.js';
+import {readOverviewImage} from './catalog-block-image.js';
 import type {BlockLocale,BlockFx} from './catalog-block-types.js';
 import {readFxQuote} from './fx.js';
 import {readHeavyWorkPausePercent,type HeavyWorkPausePercent} from './full-sync/disk-policy.js';
 
 type Switch = {action:'enable'|'disable';expected:string|null};
-type Range = {action:'plan'|'plan-dirty'|'refresh'|'refresh-fx'|'refresh-overview';expected:string;locale:BlockLocale;start:number;count:number};
+type Range = {action:'plan'|'plan-dirty'|'refresh-dirty'|'refresh'|'refresh-fx'|'refresh-overview';expected:string;locale:BlockLocale;start:number;count:number};
 type Command = {action:'status'} | Switch | Range;
 type DiskPolicy = {root:string;minFree:bigint;pause:HeavyWorkPausePercent};
 const token=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -26,7 +27,7 @@ const natural=/^(0|[1-9][0-9]*)$/;
 // Dedicated session lease covers the DB snapshots and atomic file replacements
 // across transactions. It never takes the supplier synchronization lease.
 const lease="hashtextextended('hd-auto/catalog-block-maintenance/v1',0)";
-const limits="SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='1200ms'; SET LOCAL transaction_timeout='3s'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0";
+const limits=(ms:number)=>`SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='${Math.min(1200,ms)}ms'; SET LOCAL transaction_timeout='${Math.min(3000,ms)}ms'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0`;
 const sourceLock='LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE NOWAIT';
 const maxIndexBytes=256*1024;
 type Entry=[factsVersion:string,fxTag:string|null]|null;
@@ -40,11 +41,11 @@ export function parseBlockCommand(args:readonly string[]):Command {
     if(action==='disable' && epoch==='absent')return {action,expected:null};
     if(token.test(epoch))return {action,expected:epoch.toLowerCase()};
   }
-  if((action==='plan'||action==='plan-dirty'||action==='refresh'||action==='refresh-fx'||action==='refresh-overview') && token.test(epoch) && args.length===9 &&
+  if((action==='plan'||action==='plan-dirty'||action==='refresh-dirty'||action==='refresh'||action==='refresh-fx'||action==='refresh-overview') && token.test(epoch) && args.length===9 &&
       l==='--locale' && (locale==='zh'||locale==='en'||locale==='ru') &&
       b==='--start-bucket' && n==='--count' && start && count && natural.test(start) && natural.test(count)) {
     const from=Number(start),size=Number(count);
-    if(size>=1 && size<=32 && from<blockCount && (action==='plan-dirty'||from+size<=blockCount))
+    if(size>=1 && size<=32 && from<blockCount && (action==='plan-dirty'||action==='refresh-dirty'||from+size<=blockCount))
       return {action,expected:epoch.toLowerCase(),locale,start:from,count:size};
   }
   throw Error('Invalid catalog block command or bounded bucket range');
@@ -128,12 +129,18 @@ async function loadIndex(root:string,locale:BlockLocale,epoch:string):Promise<En
   });
   return read??Array<Entry>(blockCount).fill(null);
 }
-async function saveIndex(root:string,cmd:Range,entries:Entry[]){
+async function saveIndex(root:string,cmd:Range,entries:Entry[],confirmOverview=false){
   const name=indexFile(root,cmd.locale),dir=path.dirname(name);
   const payload=Buffer.from(JSON.stringify({format:1,policy:blockPolicy,epoch:cmd.expected,locale:cmd.locale,entries}));
   if(payload.length+65>maxIndexBytes)throw Error('Index exceeded its byte limit');
   const handle=await fs.open(dir,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
   try {
+    if(confirmOverview){
+      // The optional annex may be on a separate mount. Its directory entries
+      // must be durable before this index acknowledges their facts version.
+      const side=await fs.open(catalogBlockOverviewDirectory(root,cmd.locale),constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+      try{await side.sync();}finally{await side.close();}
+    }
     // Publish the index after making the block/FX renames durable. The single
     // maintenance lease also covers old-format refresh and all index writers.
     await handle.sync();
@@ -150,10 +157,19 @@ async function currentFx(tx:PoolClient):Promise<BlockFx>{
   const quote=await readFxQuote(tx);
   return quote?.rates.CNY?{version:quote.version,rateCnyPerUsd:quote.rates.CNY}:null;
 }
-async function scoped<T>(tx:PoolClient,readSource:boolean,work:()=>Promise<T>):Promise<T> {
+class MaintenanceStop extends Error {
+  constructor(readonly status:string){super(status);}
+}
+function timeLeft(deadline:number){
+  const ms=Math.floor(deadline-performance.now());
+  if(ms<1)throw new MaintenanceStop('batch_deadline');
+  return ms;
+}
+async function scoped<T>(tx:PoolClient,readSource:boolean,work:()=>Promise<T>,deadline?:number):Promise<T> {
+  if(deadline!==undefined)timeLeft(deadline);
   await tx.query(readSource?'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY':'BEGIN');
   try {
-    await tx.query(readSource?limits+'; '+sourceLock:limits);
+    await tx.query(limits(deadline===undefined?3000:timeLeft(deadline))+(readSource?'; '+sourceLock:''));
     const result=await work();
     await tx.query('COMMIT');
     return result;
@@ -164,6 +180,7 @@ async function state(tx:PoolClient) {
   return row??{epoch:null,enabled:false};
 }
 function problem(error:unknown) {
+  if(error instanceof MaintenanceStop)return error.status;
   const code=(error as NodeJS.ErrnoException)?.code;
   if(code==='55P03')return 'source_busy';
   if(code==='57014'||code==='25P04')return 'database_deadline';
@@ -171,34 +188,206 @@ function problem(error:unknown) {
   return 'bucket_failed';
 }
 
-async function planDirty(tx:PoolClient,cmd:Range,root:string){
-  const view=await scoped(tx,true,async()=>{
-    const {rows:[m]}=await tx.query<{epoch:string;policy:number;global_versions:(string|null)[];locale_versions:(string|null)[]}>(
-      'SELECT epoch,policy,global_versions,locale_versions FROM public.catalog_block_manifest($1)',[cmd.locale]);
-    if(m?.epoch!==cmd.expected||m.policy!==1||m.global_versions.length!==blockCount||m.locale_versions.length!==blockCount)return;
-    return {manifest:m,fx:quoteTag(await currentFx(tx))};
-  });
-  if(!view)return {status:'stale_epoch'};
-  const entries=await loadIndex(root,cmd.locale,cmd.expected);
+async function readView(tx:PoolClient,cmd:Range){
+  const {rows:[manifest]}=await tx.query<{epoch:string;policy:number;global_versions:(string|null)[];locale_versions:(string|null)[]}>(
+    'SELECT epoch,policy,global_versions,locale_versions FROM public.catalog_block_manifest($1)',[cmd.locale]);
+  if(manifest?.epoch!==cmd.expected||manifest.policy!==1||manifest.global_versions.length!==blockCount||manifest.locale_versions.length!==blockCount)return;
+  return {manifest,fx:await currentFx(tx)};
+}
+async function planDirty(tx:PoolClient,cmd:Range,root:string,index?:Entry[],deadline?:number){
+  const view=await scoped(tx,true,()=>readView(tx,cmd),deadline);
+  if(!view)return {status:'stale_epoch'} as const;
+  const entries=index??await loadIndex(root,cmd.locale,cmd.expected);
   const files=new Set<string>();
   try{
     let inspected=0;
     const dir=await fs.opendir(path.join(root,cmd.locale));
     for await(const item of dir){
+      if(deadline!==undefined)timeLeft(deadline);
       if(++inspected>4*blockCount)throw Error('Too many files in catalog block directory');
       if(item.isFile()&&/^[0-3][0-9a-f]{2}[.](facts|usd)$/.test(item.name))files.add(item.name);
     }
   }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
-  const dirtyBuckets:number[]=[],fxBuckets:number[]=[];
+  const tag=quoteTag(view.fx),dirtyBuckets:number[]=[],fxBuckets:number[]=[];
   let scanned=0;
   for(;scanned<blockCount && dirtyBuckets.length+fxBuckets.length<cmd.count;scanned++){
     const slot=(cmd.start+scanned)%blockCount,entry=entries[slot],key=blockKey(slot);
     const expected=blockVersion(view.manifest.global_versions[slot]!,view.manifest.locale_versions[slot]!);
     if(entry?.[0]!==expected||!files.has(key+'.facts'))dirtyBuckets.push(slot);
-    else if(view.fx&&(entry[1]!==view.fx||!files.has(key+'.usd')))fxBuckets.push(slot);
+    else if(view.fx&&(entry[1]!==tag||!files.has(key+'.usd')))fxBuckets.push(slot);
   }
-  return {status:'complete',epoch:cmd.expected,locale:cmd.locale,dirtyBuckets,fxBuckets,scanned,
+  return {status:'complete' as const,epoch:cmd.expected,locale:cmd.locale,dirtyBuckets,fxBuckets,scanned,
     nextBucket:scanned===blockCount?null:(cmd.start+scanned)%blockCount};
+}
+
+type PackedBucket=Awaited<ReturnType<typeof readCatalogBlockImages>>;
+type DirtyRef={bucket:number;globalVersion:string|null;localeVersion:string|null};
+function oldRef(bucket:number,old:string|undefined,version:string):DirtyRef|undefined{
+  if(!old||old===version)return;
+  const parts=old.split('/');
+  if(parts.length!==2||parts.some(s=>s!=='initial'&&!token.test(s)))return;
+  return {bucket,globalVersion:parts[0]==='initial'?null:parts[0]!,localeVersion:parts[1]==='initial'?null:parts[1]!};
+}
+// Partition only the certified union returned for this RR snapshot. A cap or
+// missing link on the combined read never turns into a partial certificate.
+async function changeCertificates(tx:PoolClient,cmd:Range,refs:DirtyRef[]){
+  const parts=new Map<number,CatalogBlockChangeCertificate>();
+  if(!refs.length)return parts;
+  const {rows:[d]}=await tx.query<CatalogBlockChangeCertificate>(
+    'SELECT * FROM public.read_catalog_block_delta($1,$2,$3::jsonb)',[cmd.locale,cmd.expected,JSON.stringify(refs)]);
+  if(d?.usable!==true||!Array.isArray(d.ids)||!d.ids.length||d.ids.length>128||!Array.isArray(d.rows)||d.rows.length>d.ids.length)return;
+  for(const ref of refs)parts.set(ref.bucket,{usable:true,ids:[],rows:[]});
+  const owners=new Map<string,CatalogBlockChangeCertificate>();
+  for(const id of d.ids){
+    if(typeof id!=='string'||!token.test(id)||owners.has(id))return;
+    const owner=parts.get(Number.parseInt(id.slice(0,4),16)>>>6);
+    if(!owner)return;
+    owners.set(id,owner);owner.ids.push(id);
+  }
+  for(const row of d.rows){
+    const owner=owners.get(row?.id);
+    if(!owner)return;
+    owner.rows.push(row);owners.delete(row.id);
+  }
+  if([...parts.values()].some(c=>!c.ids.length))return;
+  return parts;
+}
+// Facts and their optional overview can be on separate mounts. An unconfirmed
+// index entry may mean a crash between their renames. Recheck the pinned
+// source before repairing an enrolled attachment or adopting the existing one.
+async function recoverOverview(tx:PoolClient,cmd:Range,policy:DiskPolicy,slot:number,prior:PackedBucket,side:Buffer|undefined,deadline:number){
+  const {meta,facts}=prior;
+  if(!await overviewRoom(policy,cmd.locale))return 'pending';
+  const bytes=await scoped(tx,true,async()=>{
+    const {rows:[s]}=await tx.query<{epoch:string;global_version:string|null;locale_version:string|null}>(
+      'SELECT * FROM public.catalog_block_version($1,$2)',[cmd.locale,slot]);
+    if(s?.epoch!==cmd.expected)throw new MaintenanceStop('stale_epoch');
+    if(blockVersion(s.global_version,s.locale_version)!==meta.version)throw new MaintenanceStop('facts_required');
+    return prepareCatalogBlockOverview(tx,meta,facts,side);
+  },deadline);
+  if(meta.rows&&!bytes)return 'current';
+  timeLeft(deadline);
+  if(!await overviewRoom(policy,cmd.locale))return 'pending';
+  timeLeft(deadline);
+  if(bytes)await writeCatalogBlockOverviewFile(policy.root,meta,bytes);
+  else await removeCatalogBlockOverviewFile(policy.root,meta);
+  return 'written';
+}
+// A legacy facts/FX refresh can adopt an existing facts file after index
+// loss. It must also preserve any unresolved attachment for the dirty planner.
+async function hasStoredOverview(root:string,prior:PackedBucket){
+  const {meta,facts}=prior;
+  try{
+    if(!await overviewRegistered(root,meta))return 'disabled';
+    const side=await readCatalogBlockOverviewFile(root,meta.locale,meta.key);
+    if(!meta.rows)return side?'pending':'current';
+    if(!side)return 'pending';
+    readOverviewImage(side.bytes,facts.subarray(-32).toString('hex'),meta.rows);
+    return 'current';
+  }catch{return 'pending';}
+}
+async function refreshDirty(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv,deadline:number){
+  const policy=diskPolicy(env),{root}=policy;
+  await checkDirectories(root,cmd.locale);
+  const entries=await loadIndex(root,cmd.locale,cmd.expected);
+  const updatedBuckets:number[]=[],currentBuckets:number[]=[],dirtyBuckets:number[]=[],overviewPendingBuckets:number[]=[];
+  const plannedBuckets:number[]=[];
+  let changedIndex=false,confirmOverview=false,nextBucket:number|null=cmd.start,status='complete';
+  try{
+    const plan=await planDirty(tx,cmd,root,entries,deadline);
+    if(plan.status!=='complete')throw new MaintenanceStop(plan.status);
+    plannedBuckets.push(...plan.dirtyBuckets,...plan.fxBuckets);
+    const offset=(slot:number)=>(slot-cmd.start+blockCount)%blockCount;
+    plannedBuckets.sort((a,b)=>offset(a)-offset(b));
+    for(let i=0;i<plannedBuckets.length;i+=8){
+      nextBucket=plannedBuckets[i]!;
+      const group=plannedBuckets.slice(i,i+8);
+      if(!await room(policy))throw new MaintenanceStop('disk_guard');
+      const shared=await scoped(tx,true,async()=>{
+        const view=await readView(tx,cmd);
+        if(!view)throw new MaintenanceStop('stale_epoch');
+        const {manifest,fx}=view;
+        const targets=group.map(slot=>blockVersion(manifest.global_versions[slot]!,manifest.locale_versions[slot]!));
+        const refs=group.flatMap((slot,j)=>oldRef(slot,entries[slot]?.[0],targets[j]!)??[]);
+        const certs=await changeCertificates(tx,cmd,refs);
+        return {targets,fx,certs,retrySingles:!certs&&refs.length>1};
+      },deadline);
+      for(const [j,slot] of group.entries()){
+        nextBucket=slot;
+        timeLeft(deadline);
+        if(!await room(policy))throw new MaintenanceStop('disk_guard');
+        const key=blockKey(slot),prior=await currentFile(()=>readCatalogBlockImages(root,cmd.locale,key));
+        let version=shared.targets[j]!,fx=shared.fx,file:BlockFile|undefined;
+        const sameEpoch=prior?.meta.epoch===cmd.expected;
+        const registered=sameEpoch&&await overviewRegistered(root,prior.meta);
+        const mode=registered?'required':'unregistered';
+        const annex=registered&&prior.meta.rows>0?(await readCatalogBlockOverviewFile(root,cmd.locale,key))?.bytes:undefined;
+        const certificate=shared.certs?.get(slot);
+        // The index supplied a hint to the group query. A certificate becomes
+        // usable only against the actual checked image with that predecessor.
+        if(sameEpoch&&prior.meta.version===entries[slot]?.[0]&&certificate){
+          file=await prepareChangedBlockFile(tx,cmd.locale,slot,cmd.expected,version,prior,annex,certificate,mode);
+        }
+        if(!file&&(prior?.meta.epoch!==cmd.expected||prior.meta.version!==version)){
+          // Full reads, or a retry of just one member of a rejected union, have
+          // their own short RR. Recheck version AND FX before using either.
+          const rebuilt=await scoped(tx,true,async()=>{
+            const {rows:[s]}=await tx.query<{epoch:string;global_version:string|null;locale_version:string|null}>(
+              'SELECT * FROM public.catalog_block_version($1,$2)',[cmd.locale,slot]);
+            if(!s||s.epoch!==cmd.expected)throw new MaintenanceStop('stale_epoch');
+            const currentVersion=blockVersion(s.global_version,s.locale_version),quote=await currentFx(tx);
+            if(prior?.meta.epoch===s.epoch&&prior.meta.version===currentVersion)return {version:currentVersion,fx:quote};
+            const repaired=prior&&shared.retrySingles
+              ?await prepareChangedBlockFile(tx,cmd.locale,slot,s.epoch,currentVersion,prior,annex,undefined,mode):undefined;
+            const actual=repaired??await prepareBlockFile(tx,cmd.locale,slot);
+            if(actual.meta.epoch!==s.epoch||actual.meta.version!==currentVersion)throw new MaintenanceStop('stale_epoch');
+            return {version:currentVersion,fx:quote,file:actual};
+          },deadline);
+          version=rebuilt.version;fx=rebuilt.fx;file=rebuilt.file;
+        }
+        const updateFx=!file&&fx&&prior&&(!prior.fx||!catalogBlockFxImageMatches(prior.meta,prior.facts,fx,prior.fx));
+        let overview:'current'|'written'|'pending'='current';
+        if(file||updateFx){
+          timeLeft(deadline);
+          if(!await room(policy))throw new MaintenanceStop('disk_guard');
+          timeLeft(deadline);
+          if(file){
+            const side=await writeCatalogBlockImages(root,file,fx,()=>overviewRoom(policy,cmd.locale));
+            if(side==='pending')overview='pending';
+            else if(side!=='disabled')confirmOverview=true;
+          }else if(prior&&fx)await writeCatalogBlockFx(root,prior.meta,prior.facts,fx);
+        }
+        if(!file&&registered&&entries[slot]?.[0]!==version){
+          overview=await recoverOverview(tx,cmd,policy,slot,prior,annex,deadline);
+          if(overview!=='pending')confirmOverview=true;
+        }
+        if(file||updateFx||overview==='written'){
+          dirtyBuckets.push(slot);updatedBuckets.push(slot);changedIndex=true;
+        }else currentBuckets.push(slot);
+        const tag=quoteTag(fx);
+        if(overview==='pending'){
+          overviewPendingBuckets.push(slot);
+          if(entries[slot]!==null){entries[slot]=null;changedIndex=true;}
+        }else if(entries[slot]?.[0]!==version||entries[slot]?.[1]!==tag){
+          entries[slot]=[version,tag];changedIndex=true;
+        }
+        nextBucket=plannedBuckets[i+j+1]??plan.nextBucket;
+      }
+    }
+    nextBucket=plan.nextBucket;
+  }catch(e){status=problem(e);}
+  if(changedIndex){
+    // Saving once also fsyncs the preceding renames. If it cannot finish,
+    // replay from the original cursor and adopt the independently valid files.
+    try{
+      timeLeft(deadline);
+      if(!await room(policy))throw new MaintenanceStop('disk_guard');
+      timeLeft(deadline);await saveIndex(root,cmd,entries,confirmOverview);
+    }catch(e){nextBucket=cmd.start;if(status==='complete')status=e instanceof MaintenanceStop?e.status:'index_pending';}
+  }
+  if(status==='complete'&&performance.now()>=deadline)status='batch_deadline';
+  return {status,epoch:cmd.expected,locale:cmd.locale,startBucket:cmd.start,count:cmd.count,nextBucket,
+    plannedBuckets,updatedBuckets,currentBuckets,dirtyBuckets,...(overviewPendingBuckets.length?{overviewPendingBuckets}:{})};
 }
 
 async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
@@ -207,7 +396,7 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
   if(cmd.action==='plan-dirty')return planDirty(tx,cmd,root);
   const policy=cmd.action==='plan'?undefined:diskPolicy(env);
   const entries=policy?await loadIndex(root,cmd.locale,cmd.expected):undefined;
-  let changedIndex=false;
+  let changedIndex=false,confirmOverview=false;
   const overviewPendingBuckets:number[]=[];
   const updatedBuckets:number[]=[],currentBuckets:number[]=[],dirtyBuckets:number[]=[];
   const end=cmd.start+cmd.count,deadline=performance.now()+8000;
@@ -265,17 +454,28 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
       if(!('version' in step) || !policy || !entries)throw Error('Invalid block operation');
       const {version,file,fx}=step;
       const updateFx=!!fx && !!prior && (!prior.fx || !catalogBlockFxImageMatches(prior.meta,prior.facts,fx,prior.fx));
+      let pending=false;
       if(file||updateFx){
         dirtyBuckets.push(slot);
         if(!await room(policy))return receipt('disk_guard');
         if(file){
-          if(await writeCatalogBlockImages(root,file,fx,()=>overviewRoom(policy,cmd.locale))==='pending')overviewPendingBuckets.push(slot);
+          const side=await writeCatalogBlockImages(root,file,fx,()=>overviewRoom(policy,cmd.locale));
+          pending=side==='pending';
+          if(side==='written'||side==='empty')confirmOverview=true;
+          if(pending)overviewPendingBuckets.push(slot);
         }
         else if(prior&&fx)await writeCatalogBlockFx(root,prior.meta,prior.facts,fx);
         updatedBuckets.push(slot);
       }else currentBuckets.push(slot);
       const tag=quoteTag(fx);
-      if(entries[slot]?.[0]!==version||entries[slot]?.[1]!==tag){
+      if(!file&&prior&&entries[slot]?.[0]!==version){
+        const side=await hasStoredOverview(root,prior);
+        pending=side==='pending';
+        if(side==='current')confirmOverview=true;
+      }
+      if(pending){
+        if(entries[slot]!==null){entries[slot]=null;changedIndex=true;}
+      }else if(entries[slot]?.[0]!==version||entries[slot]?.[1]!==tag){
         entries[slot]=[version,tag];
         changedIndex=true;
       }
@@ -285,19 +485,26 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
     // Failure here leaves every published file usable. A later bounded plan
     // sees the older index and the next refresh adopts verified actual files.
     if(!await room(policy))return {...receipt('disk_guard'),nextBucket:cmd.start};
-    try{await saveIndex(root,cmd,entries);}
+    try{await saveIndex(root,cmd,entries,confirmOverview);}
     catch{return {...receipt('index_pending'),nextBucket:cmd.start};}
   }
   return receipt('complete');
 }
 
 export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.ProcessEnv=process.env) {
+  const deadline=performance.now()+8000;
   const tx=await db.pool.connect();
   let leased=false,dropConnection=false;
   try {
     if(cmd.action==='status')return {status:'complete',...await scoped(tx,false,()=>state(tx))};
-    leased=(await tx.query<{ok:boolean}>(`SELECT pg_try_advisory_lock(${lease}) AS ok`)).rows[0]?.ok===true;
+    const takeLease=async()=>{leased=(await tx.query<{ok:boolean}>(`SELECT pg_try_advisory_lock(${lease}) AS ok`)).rows[0]?.ok===true;};
+    if(cmd.action==='refresh-dirty'){
+      // A failed or unacknowledged acquire must never return a potentially
+      // leased session to the pool. Disconnection also releases a session lock.
+      try{await scoped(tx,false,takeLease,deadline);}catch(e){dropConnection=true;throw e;}
+    }else await takeLease();
     if(!leased)return {status:'busy'};
+    if(cmd.action==='refresh-dirty')return await refreshDirty(tx,cmd,env,deadline);
     if('locale' in cmd)return await processRange(tx,cmd,env);
     const result=await scoped(tx,false,async()=>{
       const {rows:[row]}=await tx.query<{epoch:string}>('SELECT public.set_catalog_block_tracking($1,$2) AS epoch',[cmd.expected,cmd.action==='enable']);
@@ -307,7 +514,11 @@ export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.P
   } catch(e) {
     return {status:problem(e)};
   } finally {
-    if(leased){
+    if(leased&&cmd.action==='refresh-dirty'){
+      // Dedicated single-use maintenance session. Do not spend a new,
+      // unbounded round trip releasing the lease after the batch deadline.
+      dropConnection=true;
+    }else if(leased){
       try {dropConnection=!(await tx.query<{ok:boolean}>(`SELECT pg_advisory_unlock(${lease}) AS ok`)).rows[0]?.ok;}
       catch {dropConnection=true;}
     }

@@ -8,7 +8,7 @@ import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {blockPolicy,maxBlockFileBytes,prepareBlockFile,readCatalogBlockImages,writeBlockFile} from '../src/external/catalog-block-files.js';
 import {readOverviewImage} from '../src/external/catalog-block-image.js';
-import {catalogBlockFxImageMatches,encodeCatalogBlock} from '../src/external/catalog-block-engine.js';
+import {catalogBlockFxImageMatches,encodeCatalogBlock,encodeCatalogBlockFx} from '../src/external/catalog-block-engine.js';
 import {hasBlockDiskBudget, maintainCatalogBlocks, parseBlockCommand} from '../src/external/catalog-block-maintenance.js';
 import {seedSyntheticFx} from '../src/external/fx.js';
 
@@ -24,6 +24,13 @@ test('maintenance accepts an explicit epoch and a bounded non-wrapping bucket ra
   assert.throws(()=>parseBlockCommand([...args,'--count','1']));
   assert.deepEqual(parseBlockCommand(args.with(0,'plan-dirty').with(6,'1023')),
     {action:'plan-dirty',expected:epoch,locale:'en',start:1023,count:32});
+  const dispersed=args.with(0,'refresh-dirty').with(6,'1023');
+  assert.deepEqual(parseBlockCommand(dispersed),{action:'refresh-dirty',expected:epoch,locale:'en',start:1023,count:32});
+  assert.deepEqual(parseBlockCommand(dispersed.with(6,'0').with(8,'1')),
+    {action:'refresh-dirty',expected:epoch,locale:'en',start:0,count:1});
+  for(const [index,value] of [[2,'absent'],[4,'RU'],[6,'1024'],[6,'-1'],[6,'01'],[8,'0'],[8,'33']] as const)
+    assert.throws(()=>parseBlockCommand(dispersed.with(index,value)));
+  assert.throws(()=>parseBlockCommand([...dispersed,'--count','1']));
 });
 
 test('disk guard reserves space for atomic replacement before testing physical thresholds', () => {
@@ -140,7 +147,7 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
       await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');
     }
 
-    await t.test('registered attachments follow price changes and withdrawals while attachment failures keep current facts and FX',async()=>{
+    await t.test('registered attachments follow price changes and withdrawals while attachment failures keep current facts and FX',async child=>{
       const side=path.join(root,'overview','en','000.overview');
       const read=async()=>{
         const img=await readCatalogBlockImages(root,'en','000');
@@ -176,11 +183,90 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
       assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
       assert.deepEqual((await read()).codes,current.codes);
       assert.deepEqual(await Promise.all([file,fxPath].map(async path=>(await fs.stat(path,{bigint:true})).ino)),latestInodes);
+      await child.test('a deferred annex and a restart between renames stay discoverable',async()=>{
+        const index=path.join(root,'en','.packed-maintenance-v1');
+        const oldIndex=await fs.readFile(index);
+        const oldAnnex=await fs.readFile(side);
+        await db.pool.query('UPDATE external_catalog SET price_cny=16.25 WHERE listing_id=$1',[id]);
+        sideReserve=190_000_000n;
+        const pending=await range('refresh-dirty',epoch,0,1);
+        assert.ok('overviewPendingBuckets' in pending);
+        assert.deepEqual(pending.overviewPendingBuckets,[0]);
+        await assert.rejects(read);
+        const published=await Promise.all([file,fxPath].map(async f=>(await fs.stat(f,{bigint:true})).ino));
+        sideReserve=600_000_000n;
+        const scheduled=await range('plan-dirty',epoch,0,1);
+        assert.ok('dirtyBuckets' in scheduled);
+        assert.deepEqual(scheduled.dirtyBuckets,[0]);
+        assert.equal((await range('refresh-dirty',epoch,0,1)).status,'complete');
+        assert.deepEqual((await read()).codes,current.codes);
+        // The process may exit after replacing facts/FX and before updating
+        // its attachment or durable scheduling index. Recreate that file state.
+        await fs.writeFile(index,oldIndex);
+        await fs.writeFile(side,oldAnnex);
+        await assert.rejects(read);
+        assert.equal((await range('refresh-dirty',epoch,0,1)).status,'complete');
+        assert.deepEqual((await read()).codes,current.codes);
+        assert.deepEqual(await Promise.all([file,fxPath].map(async f=>(await fs.stat(f,{bigint:true})).ino)),published);
+      });
       await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[id]);
       assert.deepEqual(await range('refresh',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
       assert.equal((await readCatalogBlockImages(root,'en','000')).meta.rows,0);
       await assert.rejects(fs.stat(side),{code:'ENOENT'});
       assert.deepEqual(await range('refresh-overview',epoch,0,1),expectRange('complete',0,1,[],[0],[],1));
+    });
+
+    await t.test('an unregistered locale updates one price in a shared bucket without reading the full source',async()=>{
+      const edited='ffc00000-0000-4000-8000-00000000000a';
+      const unchanged='ffc00000-0000-4000-8000-00000000000b';
+      const lastBucket=(action:string,count='1')=>run(action,'--expected-epoch',epoch,'--locale','ru',
+        '--start-bucket','1023','--count',count);
+      await db.transaction(async tx=>{
+        const ids=[edited,unchanged];
+        await tx.query(`INSERT INTO public.external_listings
+          (id,provider,platform_id,external_id,source_revision,source_hash,source_data,upstream_state,fetched_at,published_at)
+          SELECT i,'synthetic','synthetic-market',i::text,1,repeat('b',64),'{}','active',now(),now()
+          FROM unnest($1::uuid[]) ids(i)`,[ids]);
+        await tx.query(`INSERT INTO public.external_catalog
+          (listing_id,published_at,platform_name,listing_url,facts,price_cny,issues,localized,details)
+          SELECT i,now(),'Synthetic','https://catalog.example.invalid/car','{"make":{"id":"mk","name":"Make"},"model":{"id":"mo","name":"Model"}}',
+                 CASE WHEN i=$2::uuid THEN 20.25 ELSE 15.49 END,'[]',
+                 jsonb_build_object('ru',jsonb_build_object('title',jsonb_build_object('text','Модель '||i::text))),'{}'
+          FROM unnest($1::uuid[]) ids(i)`,[ids,edited]);
+      });
+      const activeQuote=(await seedSyntheticFx(db,'a')).quote;
+      assert.equal((await lastBucket('refresh')).status,'complete');
+      const original=await readCatalogBlockImages(root,'ru','3ff');
+      assert.equal(original.meta.rows,2);
+      const overview=path.join(root,'overview','ru');
+      await assert.rejects(fs.stat(overview),{code:'ENOENT'});
+      await db.pool.query('UPDATE public.external_catalog SET price_cny=10.12 WHERE listing_id=$1',[edited]);
+      await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
+      try{
+        const receipt=await lastBucket('refresh-dirty');
+        assert.equal(receipt.status,'complete');
+        assert.ok('plannedBuckets' in receipt && 'updatedBuckets' in receipt && 'nextBucket' in receipt);
+        assert.deepEqual(receipt.plannedBuckets,[1023]);
+        assert.deepEqual(receipt.updatedBuckets,[1023]);
+        assert.equal(receipt.nextBucket,0);
+      }finally{
+        await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');
+      }
+      const updated=await readCatalogBlockImages(root,'ru','3ff');
+      const full=await db.transaction(async tx=>{
+        await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
+        return prepareBlockFile(tx,'ru',1023);
+      });
+      assert.deepEqual(full.rows.map(row=>[row.id,row.priceCny]),[[edited,'10.12'],[unchanged,'15.49']]);
+      const facts=encodeCatalogBlock(full.meta,full.rows);
+      assert.notDeepEqual(updated.facts,original.facts);
+      assert.deepEqual(updated.facts,facts);
+      assert.deepEqual(updated.fx,encodeCatalogBlockFx(full.meta,facts,
+        {version:activeQuote.version,rateCnyPerUsd:activeQuote.rates.CNY!}));
+      await assert.rejects(fs.stat(overview),{code:'ENOENT'});
+      const wrapped=await lastBucket('plan-dirty','2');
+      assert.ok('dirtyBuckets' in wrapped);
+      assert.deepEqual(wrapped.dirtyBuckets,[0,1]);
     });
 
     const holder=await db.pool.connect();
