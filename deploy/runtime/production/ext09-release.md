@@ -24,6 +24,8 @@
 
 候选槽由原 `release-slots.py` 同时传 `--catalog-block-data-root`、`--catalog-block-max-mib`、`--catalog-block-host-spare-mib` 生成。根目录与维护 overlay 的 `CATALOG_BLOCK_DATA_ROOT` 一致。内存上限按每个 API 实测填写，宿主余额扣除双槽基础 RSS 峰值、其他负载及保留量后，至少覆盖「分块槽数 ×（单槽块上限 + 64 MiB）」。分块槽数默认 2。启用单槽预算前，逐一核对其他正在运行或可能自动恢复的槽。只有在每个槽的配置都明确关闭分块读取，或其服务已停止且不会自动启动，并确认内存余量由新槽独占时，才显式加 `--catalog-block-host-slots 1`。可用 `--catalog-block-locales zh,en,ru` 限制加载语种，省略仍加载三语。只修改新槽 API 的配置和只读挂载，现役、仍可回退的旧槽、官网和缓存侧车沿用原配置。未选用分块参数时继续使用原读取路径。
 
+启用分块读取的候选启动由原 `prepare` 命令自动串行执行。签版镜像、候选实际挂载、数据库代次、外汇回执与完整文件指纹都须匹配已经验真的候选。原操作器继续持发布构建、发布、备份三锁，完成容量、双 I/O、单同步和候选连接门槛后，用 `catalog_block_startup.start_catalog_candidate` 包住原 Compose 启动及就绪验证。启动前由独立、无网络、无密钥、仅挂候选同源只读目录的 512 MiB 容器读取并复核。操作器重新取原保护、确认容器已退出且文件身份未变，然后按原配额启动候选。验证失败，原槽继续接流。验证器没有公开路由或预先请求目录，页缓存是否保留取决于宿主，候选仍须从同一 API 容器的真实回环连接读取仅候选模式开放的启动状态，核对三语事实、当前汇率附件、概览覆盖、首次启动身份、cgroup 峰值和 OOM。仅有磁盘文件验证不放行。现役、热回退和关闭分块的版本继续用原启动链。
+
 维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`、`refresh-overview`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
 
 执行前沿用宿主操作锁、实际使用率及预计峰值保护，检查独立 I/O、备份租约和同步优先任务。填入已审核的 `CATALOG_BLOCK_MIN_FREE_BYTES` 及当前实际 `FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT`。容器内磁盘检查不能证明宿主 I/O、备份和预计峰值允许；每个维护小批次都服从上述准入与停线。预算计入候选与回退块文件、临时替换文件及其他在途作业。保持单同步进程。

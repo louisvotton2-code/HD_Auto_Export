@@ -486,8 +486,14 @@ export class CatalogBlockRuntime implements CatalogBlockReader {
     const overviewCoverage=Object.fromEntries(locales.map(lang=>[lang,{
       ready:this.overviewTokens[lang].size,required:this.populatedBuckets[lang]
     }]));
+    const installedFxByLocale={zh:0,en:0,ru:0};
+    for(const [address,tokens] of this.fileTokens){
+      const locale=address.slice(0,2) as BlockLocale;
+      if(tokens.usd!==null)installedFxByLocale[locale]++;
+    }
+    const installedFxVersionByLocale=Object.fromEntries(locales.map(locale=>[locale,this.installedFx.get(locale)?.version??null]));
     const queuedReads=this.queuedReads.metrics();
-    return {...this.counters,
+    return {...this.counters,installedFxByLocale,installedFxVersionByLocale,
       changed:this.counters.changed+queuedReads.dirtyTickets,
       changedBlocks:this.counters.changedBlocks+queuedReads.dirtyBucketsObserved,
       changedIds:this.counters.changedIds+queuedReads.provenChangedIds,

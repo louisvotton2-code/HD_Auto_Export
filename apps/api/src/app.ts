@@ -12,6 +12,7 @@ import * as adm from '@hd/contracts/admin';
 import { readConfig, type Config } from './config.js';
 import {blockOverviewQuery,type CatalogBlockTicket} from './external/catalog-block-page.js';
 import { CatalogBlockRuntime } from './external/catalog-block-runtime.js';
+import { registerCatalogBlockStartupRoute } from './external/catalog-block-startup-route.js';
 import { classifyCapacityFailure, createDatabase, type PublicFailureDiagnostic } from './db/index.js';
 import { LoginAccountLimiter } from './login-account-limiter.js';
 import { createAuth, authHeaders, requireStaff, requireTrustedOrigin, staffSignInCredential } from './auth.js';
@@ -440,6 +441,8 @@ export async function buildApp(config:Config=readConfig(), options:{
   app.get('/health/live',{schema:schema('health','liveness',{response:{200:z.object({status:z.literal('ok')})}})},async()=>({status:'ok' as const}));
   if(config.externalScale) app.get('/health/catalog-cache',{schema:{hide:true}},async()=>({enabled:config.publicCache.enabled,metrics:catalogCache.metrics(),
     ...(catalogBlocks?{readBlocks:catalogBlocks.metrics()}:{})}));
+  if(config.deployment.environment==='production' && config.catalogBlocks && config.servingModeFile)
+    registerCatalogBlockStartupRoute(app,()=>serving.mode(),()=>catalogBlocks?.metrics());
   app.get('/health/serving',{schema:{hide:true}},async()=>serving.status());
   app.get('/health/ready',{schema:schema('health','readiness',{response:{200:z.object({status:z.literal('ready')}),503:z.object({status:z.literal('unavailable')})}})},async(_request,reply)=>{
     try {
