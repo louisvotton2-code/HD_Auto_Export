@@ -452,6 +452,7 @@ COMMIT;
 | 读取状态和当前代号 | `status` |
 | 开启变更记录 | `enable --expected-epoch <当前UUID>` |
 | 批量更新分散的变化桶 | `refresh-dirty --expected-epoch <当前UUID> --locale en --start-bucket 0 --count 32` |
+| 在一次维护机会内依次更新指定语种 | `refresh-dirty-round --expected-epoch <当前UUID> --lanes en:0,ru:0,zh:0 --count 32` |
 | 定位当前变更或更换汇率附件 | `plan-dirty` 或 `refresh-fx`，参数与下行相同 |
 | 查看或生成指定范围 | `plan` 或 `refresh`，后接 `--expected-epoch <UUID> --locale en --start-bucket 0 --count 32` |
 | 退回原查询 | `disable --expected-epoch <当前UUID>` |
@@ -465,6 +466,8 @@ COMMIT;
 文件写完后，API 计算线程仍须实际载入该版本。每个公开请求在自身事务中核对已装入的版本和汇率，后台多批处理不会扩大单次前台核证的范围。该命令沿用现有维护锁与磁盘条件，无新增数据库迁移。运行频率和语种轮换由运维按实际每窗新增及完成的桶数确定。
 
 已登记的概览附件遇到空间限制时，`overviewPendingBuckets` 列出仍须补齐的桶。事实与美元文件可先完成。下一轮经过这些桶时会重查并补写附件。重启后同样从已落盘文件和当前数据库版本核对。
+
+多语维护指令按 `--lanes` 的顺序处理一至三个不同语种。每个语种有自己的起始桶与数量上限，整轮共享一次维护锁和 8 秒截止时间。顶层 `results` 按顺序列出实际尝试的语种。调用方按各自的 `nextBucket` 保存进度，遇到 null 时从 0 开始下一轮，未尝试的语种保留原游标。每个维护机会轮换首个语种。忙、时间到限或磁盘保护时，沿用原退避与宿主 I/O 检查。
 
 美元附件临时不可读时，已核验的车辆事实仍可用于人民币查询。后台按桶合并失败记录，至少等待 30 秒后重试同一份文件，每 5 秒最多安排 8 桶。页内读取的数据库快照若遇到同语言目录内容在内存中被替换或释放，会在原事务内重新走 SQL。内部指标 `readBlocks.fileRetries` 为待重试桶数，`control.residentBytes` 为线程保留块字节数，`processRssBytes` 为整个 API 进程当前驻留字节数。
 

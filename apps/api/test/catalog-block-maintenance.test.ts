@@ -41,6 +41,17 @@ test('disk guard reserves space for atomic replacement before testing physical t
   assert.equal(hasBlockDiskBudget(total,300_000_000n+temp,300_000_000n,80),true);
 });
 
+test('a maintenance round accepts ordered, distinct languages and a bounded cursor per language',()=>{
+  const args=['refresh-dirty-round','--expected-epoch',randomUUID(),'--lanes','ru:1023,en:0,zh:17','--count','32'];
+  assert.equal(parseBlockCommand(args).action,'refresh-dirty-round');
+  assert.equal(parseBlockCommand(args.with(4,'zh:0').with(6,'1')).action,'refresh-dirty-round');
+  for(const value of ['','ru:1,ru:2','en:000','zh:1024','RU:1','en:1,','de:1','ru:1,en:2,zh:3,ru:4'])
+    assert.throws(()=>parseBlockCommand(args.with(4,value)));
+  for(const [i,v] of [[2,'absent'],[3,'--locale'],[5,'--start-bucket'],[6,'0'],[6,'33']] as const)
+    assert.throws(()=>parseBlockCommand(args.with(i,v)));
+  assert.throws(()=>parseBlockCommand([...args,'--count','1']));
+});
+
 test('operator can recover dirty files in bounded ranges and resume at a guarded bucket', async t=>{
   const url=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   if(!['postgres:','postgresql:'].includes(url.protocol)||url.hostname!=='127.0.0.1'||
@@ -269,14 +280,43 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
       assert.deepEqual(wrapped.dirtyBuckets,[0,1]);
     });
 
+    const round=()=>run('refresh-dirty-round','--expected-epoch',epoch,'--lanes','ru:1023,en:0,zh:1','--count','1');
+    await t.test('a single round publishes each language with its own resumable cursor',async()=>{
+      const receipt=await round();
+      assert.ok(receipt.status==='complete' && 'results' in receipt && receipt.results);
+      assert.deepEqual(receipt.results.map(r=>r.locale),['ru','en','zh']);
+      assert.deepEqual(receipt.results.map(r=>r.startBucket),[1023,0,1]);
+      assert.ok(receipt.results.every(r=>r.status==='complete' && r.count===1 && r.updatedBuckets.length<=1));
+    });
+    await t.test('elapsed time in one language counts against later languages in the round',async child=>{
+      const now=performance.now.bind(performance),open=fs.opendir.bind(fs);
+      const started:string[]=[];
+      let elapsed=0;
+      child.mock.method(performance,'now',()=>now()+elapsed);
+      child.mock.method(fs,'opendir',async(dir:string)=>{
+        started.push(path.basename(dir));
+        elapsed+=4200;
+        return open(dir);
+      });
+      const receipt=await round();
+      assert.ok(receipt.status==='batch_deadline' && 'results' in receipt && receipt.results);
+      assert.deepEqual(started,['ru','en']);
+      assert.deepEqual(receipt.results.map(r=>[r.locale,r.status]),[['ru','complete'],['en','batch_deadline']]);
+      assert.deepEqual(receipt.results[1]?.updatedBuckets,[]);
+      assert.equal(receipt.results[1]?.nextBucket,0);
+    });
     const holder=await db.pool.connect();
     try {
       await holder.query("SELECT pg_advisory_lock(hashtextextended('hd-auto/catalog-block-maintenance/v1',0))");
       assert.deepEqual(await range('refresh',epoch,0,1),{status:'busy'});
+      assert.deepEqual(await round(),{status:'busy',epoch,results:[]});
       await holder.query('SELECT pg_advisory_unlock_all()');
       await holder.query('BEGIN');
       await holder.query('LOCK TABLE public.external_catalog_search IN ACCESS EXCLUSIVE MODE');
       assert.deepEqual(await range('refresh',epoch,0,1),expectRange('source_busy',0,1,[],[],[],0));
+      const paused=await round();
+      assert.ok(paused.status==='source_busy' && 'results' in paused && paused.results);
+      assert.deepEqual(paused.results.map(r=>[r.locale,r.nextBucket,r.updatedBuckets]),[['ru',1023,[]]]);
     } finally {await holder.query('ROLLBACK');holder.release();}
     assert.equal((await run('disable','--expected-epoch',epoch)).status,'complete');
     assert.deepEqual(await range('refresh',epoch,0,1),expectRange('stale_epoch',0,1,[],[],[],0));

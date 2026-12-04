@@ -20,7 +20,8 @@ import {readHeavyWorkPausePercent,type HeavyWorkPausePercent} from './full-sync/
 
 type Switch = {action:'enable'|'disable';expected:string|null};
 type Range = {action:'plan'|'plan-dirty'|'refresh-dirty'|'refresh'|'refresh-fx'|'refresh-overview';expected:string;locale:BlockLocale;start:number;count:number};
-type Command = {action:'status'} | Switch | Range;
+type DirtyRound = {action:'refresh-dirty-round';expected:string;lanes:{locale:BlockLocale;start:number}[];count:number};
+type Command = {action:'status'} | Switch | Range | DirtyRound;
 type DiskPolicy = {root:string;minFree:bigint;pause:HeavyWorkPausePercent};
 const token=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const natural=/^(0|[1-9][0-9]*)$/;
@@ -40,6 +41,20 @@ export function parseBlockCommand(args:readonly string[]):Command {
   if((action==='enable'||action==='disable') && args.length===3) {
     if(action==='disable' && epoch==='absent')return {action,expected:null};
     if(token.test(epoch))return {action,expected:epoch.toLowerCase()};
+  }
+  if(action==='refresh-dirty-round'){
+    const [laneFlag,laneList,countFlag,countValue]=args.slice(3);
+    if(!token.test(epoch)||args.length!==7||laneFlag!=='--lanes'||!laneList||laneList.length>23||
+        countFlag!=='--count'||!countValue||!natural.test(countValue))throw Error('Invalid dirty round arguments');
+    const size=Number(countValue),lanes:DirtyRound['lanes']=[];
+    if(size<1||size>32)throw Error('Invalid dirty round count');
+    for(const item of laneList.split(',')){
+      const [lang,cursor,...rest]=item.split(':');
+      if((lang!=='en'&&lang!=='ru'&&lang!=='zh')||lanes.some(lane=>lane.locale===lang)||
+          !cursor||!natural.test(cursor)||Number(cursor)>=blockCount||rest.length)throw Error('Invalid dirty round lanes');
+      lanes.push({locale:lang,start:Number(cursor)});
+    }
+    return {action,expected:epoch.toLowerCase(),lanes,count:size};
   }
   if((action==='plan'||action==='plan-dirty'||action==='refresh-dirty'||action==='refresh'||action==='refresh-fx'||action==='refresh-overview') && token.test(epoch) && args.length===9 &&
       l==='--locale' && (locale==='zh'||locale==='en'||locale==='ru') &&
@@ -493,17 +508,35 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
 
 export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.ProcessEnv=process.env) {
   const deadline=performance.now()+8000;
-  const tx=await db.pool.connect();
+  const boundedLease=cmd.action==='refresh-dirty'||cmd.action==='refresh-dirty-round';
+  const results:Awaited<ReturnType<typeof refreshDirty>>[]=[];
+  const outcome=(status:string)=>cmd.action==='refresh-dirty-round'?{status,epoch:cmd.expected,results}:{status};
+  let tx:PoolClient;
+  try{tx=await db.pool.connect();}
+  catch(e){if(cmd.action==='refresh-dirty-round')return outcome(problem(e));throw e;}
   let leased=false,dropConnection=false;
   try {
     if(cmd.action==='status')return {status:'complete',...await scoped(tx,false,()=>state(tx))};
     const takeLease=async()=>{leased=(await tx.query<{ok:boolean}>(`SELECT pg_try_advisory_lock(${lease}) AS ok`)).rows[0]?.ok===true;};
-    if(cmd.action==='refresh-dirty'){
+    if(boundedLease){
       // A failed or unacknowledged acquire must never return a potentially
       // leased session to the pool. Disconnection also releases a session lock.
       try{await scoped(tx,false,takeLease,deadline);}catch(e){dropConnection=true;throw e;}
     }else await takeLease();
-    if(!leased)return {status:'busy'};
+    if(!leased)return outcome('busy');
+    if(cmd.action==='refresh-dirty-round'){
+      for(const lane of cmd.lanes){
+        timeLeft(deadline);
+        // Once entered, a failure opening the root or its index belongs to
+        // this lane. Its cursor has not advanced. Later lanes are untouched.
+        const result=await refreshDirty(tx,{action:'refresh-dirty',expected:cmd.expected,count:cmd.count,...lane},env,deadline)
+          .catch(e=>({status:problem(e),epoch:cmd.expected,locale:lane.locale,startBucket:lane.start,count:cmd.count,
+            nextBucket:lane.start,plannedBuckets:[],updatedBuckets:[],currentBuckets:[],dirtyBuckets:[]}));
+        results.push(result);
+        if(result.status!=='complete')return outcome(result.status);
+      }
+      return outcome('complete');
+    }
     if(cmd.action==='refresh-dirty')return await refreshDirty(tx,cmd,env,deadline);
     if('locale' in cmd)return await processRange(tx,cmd,env);
     const result=await scoped(tx,false,async()=>{
@@ -512,9 +545,9 @@ export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.P
     });
     return result;
   } catch(e) {
-    return {status:problem(e)};
+    return outcome(problem(e));
   } finally {
-    if(leased&&cmd.action==='refresh-dirty'){
+    if(leased&&boundedLease){
       // Dedicated single-use maintenance session. Do not spend a new,
       // unbounded round trip releasing the lease after the batch deadline.
       dropConnection=true;
