@@ -6,7 +6,7 @@ import type {PoolClient, QueryResult} from 'pg';
 import type {BlockFx, BlockLocale, BlockMeta, BlockSourceRow} from './catalog-block-types.js';
 import {readFactImage,readOverviewImage,writeOverviewImage,overviewByte,maxCatalogBlockOverviewFileBytes} from './catalog-block-image.js';
 export {maxCatalogBlockOverviewFileBytes} from './catalog-block-image.js';
-import {catalogBlockImageMeta, encodeCatalogBlock, encodeCatalogBlockFx} from './catalog-block-engine.js';
+import {catalogBlockImageMeta, encodeCatalogBlock, encodeCatalogBlockFx, recoverCatalogBlockRows} from './catalog-block-engine.js';
 
 export const blockCount=1024;
 export const blockPolicy='catalog-literal-v1';
@@ -131,6 +131,74 @@ export async function writeCatalogBlockImages(root:string,file:BlockFile,fx:Bloc
   }catch{return 'pending';}
 }
 
+const uuidText = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+export type CatalogBlockChangeCertificate = {usable:boolean; ids:string[]; rows:CatalogBlockRow[]};
+
+function parseVersion(version:string) {
+  const parts = version.split('/');
+  if (parts.length !== 2 || !parts.every(part => part === 'initial' || uuidText.test(part))) return;
+  return {globalVersion:parts[0] === 'initial' ? null : parts[0]!, localeVersion:parts[1] === 'initial' ? null : parts[1]!};
+}
+
+function publicFactRowBytes({overviewByte:_annex, ...facts}:BlockSourceRow) {
+  // The overview is a separate, size-limited file. Charge only the original facts here.
+  return Buffer.byteLength(JSON.stringify(facts)) + 1;
+}
+
+/** The maintenance caller pins both source lanes and the target manifest in one
+ * repeatable-read transaction. A batched certificate must come from that same
+ * snapshot, partitioned by bucket, with every changed identity retained.
+ * Only an enrollment check for this exact locale and epoch permits fact-only repair. */
+export async function prepareChangedBlockFile(
+  tx:PoolClient, locale:BlockLocale, bucket:number, epoch:string, version:string,
+  prior:{meta:BlockMeta; facts:Buffer}, annex:Buffer|undefined, certificate?:CatalogBlockChangeCertificate,
+  overviewMode:'required'|'unregistered'='required'
+):Promise<BlockFile|undefined> {
+  const {meta} = prior;
+  const key = blockKey(bucket);
+  if (!Number.isInteger(bucket) || bucket < 0 || bucket >= blockCount || meta.locale !== locale ||
+      meta.key !== key || meta.epoch !== epoch || meta.policy !== blockPolicy || meta.version === version ||
+      !parseVersion(version)) return;
+  const previous = parseVersion(meta.version);
+  if (!previous) return;
+
+  // Database cancellations must reach the existing maintenance retry/yield policy.
+  const proof = certificate ?? (await tx.query<CatalogBlockChangeCertificate>(
+    'SELECT * FROM public.read_catalog_block_delta($1,$2,$3::jsonb)',
+    [locale,epoch,JSON.stringify([{bucket,...previous}])]
+  )).rows[0];
+  if (proof?.usable !== true || !Array.isArray(proof.ids) || !proof.ids.length || proof.ids.length > 128 ||
+      !Array.isArray(proof.rows) || proof.rows.length > proof.ids.length) return;
+  const ids = new Set(proof.ids);
+  if (ids.size !== proof.ids.length || proof.ids.some(id => typeof id !== 'string' || !uuidText.test(id) ||
+      (Number.parseInt(id.slice(0,4),16) >>> 6) !== bucket)) return;
+
+  try {
+    const includeOverview = overviewMode !== 'unregistered';
+    const rows = recoverCatalogBlockRows(meta,prior.facts,annex,ids,includeOverview);
+    const seen = new Set<string>();
+    for (const source of proof.rows) {
+      if (!ids.has(source.id) || seen.has(source.id)) return;
+      const row = decodeBlockRow(source);
+      if (includeOverview && row.overviewByte === undefined) return;
+      if (!includeOverview) delete row.overviewByte;
+      rows.push(row);
+      seen.add(row.id);
+    }
+    // An ID without a current public row was withdrawn or lost its locale.
+    if (rows.length > 1024) return;
+    let bytes = 0;
+    for (const row of rows) {
+      bytes += publicFactRowBytes(row);
+      if (bytes > maxBlockFileBytes) return;
+    }
+    rows.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    return {meta:{locale,key,epoch,policy:blockPolicy,version,rows:rows.length},rows};
+  } catch {
+    // Unreadable local evidence or an unrepresentable row needs the full source read.
+    return;
+  }
+}
 // Called only by the bounded maintenance command, after taking read locks
 // on both sources before acquiring its read-only, repeatable-read snapshot.
 export async function prepareBlockFile(tx:PoolClient,locale:BlockLocale,bucket:number):Promise<BlockFile>{
@@ -148,10 +216,7 @@ export async function prepareBlockFile(tx:PoolClient,locale:BlockLocale,bucket:n
     if(!next?.usable||!Array.isArray(next.rows)||rows.length+next.rows.length>1024)throw Error('Bucket cannot be represented exactly');
     for(const source of next.rows){
       const row=decodeBlockRow(source);
-      // Preserve the signed facts input limit. The independent annex has a
-      // one-byte per-row bound and cannot make a previously valid fact block fail.
-      const {overviewByte: _annex,...factsRow}=row;
-      rowBytes+=Buffer.byteLength(JSON.stringify(factsRow))+1;
+      rowBytes+=publicFactRowBytes(row);
       if(rowBytes>maxBlockFileBytes)throw Error('Public block exceeds byte limit');
       rows.push(row);
     }
@@ -175,7 +240,7 @@ export async function readCatalogBlockOverviewFile(root:string,locale:BlockLocal
   try{return await readSizedFile(overviewPath(root,locale,key),maxCatalogBlockOverviewFileBytes);}
   catch{return undefined;}
 }
-async function overviewRegistered(root:string,meta:BlockMeta){
+export async function overviewRegistered(root:string,meta:BlockMeta){
   const name=path.join(catalogBlockOverviewDirectory(root,meta.locale),'.registered-epoch');
   try{
     await overviewDirectory(root,meta,false);

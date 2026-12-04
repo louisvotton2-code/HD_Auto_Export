@@ -488,6 +488,39 @@ function fromFacts(meta: BlockMeta, facts: Buffer): Packed {
   verifyOrders(block,factOrders);
   return block;
 }
+/** Reconstruct unchanged public rows from authenticated files. Source text has
+ * already been joined and normalized, so copy the full UTF-8 slice unchanged. */
+export function recoverCatalogBlockRows(
+  meta:BlockMeta, facts:Buffer, annex:Buffer|undefined, changed:ReadonlySet<string>, includeOverview=true
+):BlockSourceRow[] {
+  const block = fromFacts(meta,facts);
+  const axes = includeOverview && block.n && annex ? readOverviewImage(annex,block.factsDigest!,block.n) : undefined;
+  const names = Array.from(block.nameOffsets,(start,i) =>
+    block.names.toString('utf8',start+1,block.nameOffsets[i+1] ?? block.names.length-1));
+  const rows:BlockSourceRow[] = [];
+  const bucket = Number.parseInt(meta.key,16);
+  for (let i=0; i<block.n; i++) {
+    requireImage((block.ids.readUInt16BE(16*i) >>> 6) === bucket,'Wrong bucket for old public member');
+    const id = formatId(block,i);
+    if (changed.has(id)) continue;
+    const overviewByte = axes?.[i];
+    const make = block.make[i]!, model = block.model[i]!;
+    if (includeOverview) {
+      requireImage(overviewByte !== undefined && (!(overviewByte & 3) || (make !== 0 && model !== 0)),
+        'Missing overview for old public member');
+    }
+    const cents = block.cny[i]!, year = block.year[i]!, mileage = block.miles[i]!;
+    rows.push({
+      id, searchDocument:block.text.toString('utf8',block.off[i]!,block.off[i+1]!-1),
+      publishedUs:block.stamp[i]!.toString(),
+      priceCny:cents === noAmount ? null : (cents/100n).toString()+'.'+(cents%100n).toString().padStart(2,'0'),
+      modelYear:year === nullInt ? null : year, mileageKm:mileage === nullInt ? null : mileage,
+      makeId:make ? names[make-1]! : null, modelId:model ? names[model-1]! : null,
+      ...(overviewByte === undefined ? {} : {overviewByte})
+    });
+  }
+  return rows;
+}
 function withDollars(block: Packed, quote: BlockFx, file: Buffer): Packed {
   const fx = rate(quote);
   requireImage(block.factsDigest && fx?.n && fx.tag, 'Missing exchange rate or facts');
