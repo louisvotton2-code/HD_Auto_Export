@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import fs, { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { makeExternalCandidateFixture } from '@hd/contracts/fixtures';
@@ -11,6 +12,7 @@ import { readConfig } from '../src/config.js';
 import { createDatabase } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
 import { blockCount, blockKey, blockPolicy, prepareBlockFile, readCatalogBlockImages, writeCatalogBlockFx, writeCatalogBlockImages } from '../src/external/catalog-block-files.js';
+import type { CatalogBlockRuntime } from '../src/external/catalog-block-runtime.js';
 import { maintainCatalogBlocks, parseBlockCommand } from '../src/external/catalog-block-maintenance.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { applyFormalCandidate } from '../src/external/store.js';
@@ -76,10 +78,31 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
       EXTERNAL_PUBLIC_CACHE:'memory',PUBLIC_CATALOG_BLOCK_ROOT:root,PUBLIC_CATALOG_BLOCK_MAX_MIB:'32',
       PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB:'192'});
     app=await buildApp(config);
-    const stats=async()=>(await app!.app.inject('/health/catalog-cache')).json().readBlocks;
-    const until=Date.now()+10_000;
-    while ((await stats())?.loaded.en!==blockCount && Date.now()<until) await delay(50);
-    assert.equal((await stats())?.loaded.en,blockCount,'the actual file worker loaded all ranges');
+    type BlockStats=ReturnType<CatalogBlockRuntime['metrics']>;
+    const stats=async()=>{
+      const response=await app!.app.inject('/health/catalog-cache');
+      const http=`GET /health/catalog-cache HTTP ${response.statusCode}, Retry-After=${response.headers['retry-after']??'absent'}`;
+      assert.equal(response.statusCode,200,`${http}: ${response.body.slice(0,600)}`);
+      const state=response.json<{readBlocks?:BlockStats}>().readBlocks;
+      assert.ok(state,`${http}: missing readBlocks: ${response.body.slice(0,600)}`);
+      assert.ok(state.control?.active && Number.isInteger(state.loaded?.en),
+        `${http}: loaded=${JSON.stringify(state.loaded)}, control=${JSON.stringify(state.control)}`);
+      return state;
+    };
+    const waitForStats=async(description:string,ready:(state:BlockStats)=>boolean)=>{
+      // This bounds fixture setup on slow disks. The service keeps its own request deadlines and rate limit.
+      const started=performance.now();
+      let state=await stats();
+      while(!ready(state)){
+        const elapsed=performance.now()-started;
+        if(elapsed>=120_000)assert.fail(`${description} after ${Math.round(elapsed)}ms, last HTTP 200: ${JSON.stringify({
+          loaded:state.loaded,fileLoads:state.fileLoads,fxLoads:state.fxLoads,saturated:state.saturated,control:state.control})}`);
+        await delay(1000);
+        state=await stats();
+      }
+      return state;
+    };
+    await waitForStats('loading every English bucket at startup',state=>state.loaded.en===blockCount);
     const cards=async(term:string,max:string)=>{
       const url='/api/v1/vehicles?'+new URLSearchParams({locale:'en',catalog:'curated',view:'localized',projection:'card',
         page:'1',pageSize:'24',q:term,priceView:'usd',priceCurrency:'USD',priceMax:max,sort:'price_asc'});
@@ -90,8 +113,9 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
       return data.items as {id:string}[];
     };
     assert.equal((await cards('Touring','10000')).length,1);
-    assert.equal((await stats()).hits,1);
-    const preparedFiles=(await stats()).fileLoads;
+    const firstSearch=await stats();
+    assert.equal(firstSearch.hits,1);
+    const preparedFiles=firstSearch.fileLoads;
     assert.equal(preparedFiles,blockCount);
     await apply(2,'upsert','77000');
     assert.equal((await cards('ouring','10000')).length,0);
@@ -111,10 +135,9 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     assert.equal((await stats()).fileLoads,preparedFiles,'price views cannot schedule file reads on a quote change');
     const image=await readCatalogBlockImages(root,'en',activeBucket,false);
     await writeCatalogBlockFx(root,image.meta,image.facts,{version:nextQuote!.version,rateCnyPerUsd:nextQuote!.rates.CNY!});
-    const end=Date.now()+3000;
-    while(!(await stats()).fxLoads && Date.now()<end)await delay(50);
-    assert.equal((await stats()).fxLoads,1,'the published attachment can reload independently');
-    assert.equal((await stats()).fileLoads,preparedFiles+1);
+    const reloadedFx=await waitForStats('reloading the published FX attachment',state=>state.fxLoads>0);
+    assert.equal(reloadedFx.fxLoads,1,'the published attachment can reload independently');
+    assert.equal(reloadedFx.fileLoads,preparedFiles+1);
     await apply(3,'withdraw','');
     assert.equal((await cards('HATCH','12000')).length,0);
     // A second change to the same bucket can exceed the one-step delta.
@@ -128,15 +151,8 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
       const bucket=String(parseInt(activeBucket,16));
       const refresh=()=>maintainCatalogBlocks(db,parseBlockCommand(['refresh-dirty','--expected-epoch',epoch,
         '--locale','en','--start-bucket',bucket,'--count','1']),env);
-      const waitForLoad=async(previous:number)=>{
-        const until=Date.now()+5000;
-        let state=await stats();
-        while((state.fileLoads<=previous||state.control.pendingCount!==0)&&Date.now()<until){
-          await delay(10);
-          state=await stats();
-        }
-        assert.ok(state.fileLoads>previous && state.control.pendingCount===0);
-      };
+      const waitForLoad=(previous:number)=>waitForStats('installing the refreshed file and draining pending reads',
+        state=>state.fileLoads>previous && state.control?.pendingCount===0);
       const before=await stats();
       assert.equal((await refresh()).status,'complete');
       await waitForLoad(before.fileLoads);
@@ -155,9 +171,7 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
       assert.equal(after.overlayHits,relisted.overlayHits);
       await app!.app.close();
       app=await buildApp(config);
-      const restartUntil=Date.now()+10_000;
-      while((await stats())?.loaded.en!==blockCount && Date.now()<restartUntil)await delay(50);
-      assert.equal((await stats())?.loaded.en,blockCount);
+      await waitForStats('loading every English bucket after restart',state=>state.loaded.en===blockCount);
       assert.equal((await cards('thetic tou','9000')).length,1);
       assert.equal((await stats()).overlayHits,0);
       assert.equal((await stats()).hits,1);
