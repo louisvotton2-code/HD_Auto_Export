@@ -1,4 +1,3 @@
-import type {BlockOverviewCounts} from './catalog-block-types.js';
 import type { PoolClient } from 'pg';
 import {
   findBrand, IdSchema, PublicVehicleSchema, PublicVehicleCardSchema, PublicInspectionSummarySchema,type PublicInspectionSummary,type PublicVehicleCard, type PublicVehicleQuery, type ExternalIssue, type Locale, type PublicFilterQuery, type PublicMedia, type PublicVehicle, type VehicleDisplay,
@@ -827,7 +826,7 @@ const variantWinnerLabels = `SELECT label.listing_id,label.generation_label AS g
   ) extra ON true`;
 
 type OverviewFacetRow = CatalogFacetRow & {pending_make_winner?:string|null};
-export type SupplierFacetPhase = 'supplier_block_overview'|'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_variant_projection'|'supplier_pending_labels'|'supplier_label_fallback';
+export type SupplierFacetPhase = 'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_variant_projection'|'supplier_pending_labels'|'supplier_label_fallback';
 
 async function resolvePendingOverviewLabels(tx:Queryable,rows:OverviewFacetRow[],locale:Locale,observe?: (phase:SupplierFacetPhase)=>void,
   beforeSupplement?:()=>Promise<void>) {
@@ -938,49 +937,6 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='', si
     AND winner.make_id IS NOT DISTINCT FROM g.make_id`;
 }
 
-// Counts come from independently accumulated axes over the signed, overlay-corrected
-// member set. Read only the actual current winner per make; historical nameless
-// winners require the original SQL's within-selection search for the next label.
-export async function externalBlockOverview(tx:Queryable,locale:Locale,total:number,overview:BlockOverviewCounts) {
-  if(!Number.isSafeInteger(total)||total<0||total>2147483647||!overview||
-      typeof overview.hasTrims!=='boolean'||typeof overview.hasGenerations!=='boolean')return;
-  const rows:CatalogFacetRow[]=[];
-  function add(kind:string,id:string|null,count:number,name:string|null=null){
-    rows.push({kind,id,make_id:null,model_id:null,count,name});
-  }
-  add('total',null,total);add('hasTrims',null,Number(overview.hasTrims));add('hasGenerations',null,Number(overview.hasGenerations));
-  const dims=[['make',overview.makes,2048],['year',overview.years,512],['powertrain',overview.powertrains,8],['drivetrain',overview.drivetrains,4]] as const;
-  for(const [kind,items,limit] of dims){
-    if(!Array.isArray(items)||items.length>limit)return;
-    const seen=new Set<string>();let count=0;
-    for(const item of items){
-      if(!item||typeof item.id!=='string'||!item.id||item.id.length>160||seen.has(item.id)||
-        !Number.isSafeInteger(item.count)||item.count<=0)return;
-      seen.add(item.id);count+=item.count;
-      if(kind!=='make')add(kind,item.id,item.count);
-    }
-    if(count>total)return;
-  }
-  if(total===0&&(overview.hasTrims||overview.hasGenerations))return;
-  if(overview.makes.some(m=>!/^[-]?[0-9]{1,18}$/.test(m.publishedUs)||
-      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(m.winner)))return;
-  if(overview.makes.length) {
-    const {rows:labels}=await tx.query<{id:string;name:string|null}>(`SELECT w.id,${externalFacetLabel('make')} AS name
-      FROM jsonb_to_recordset($2::jsonb) AS w(id text,winner uuid,"publishedUs" bigint)
-      CROSS JOIN LATERAL (SELECT f.listing_id FROM external_catalog_filter f ${filterVisible}
-        AND f.listing_id=w.winner AND f.make_id=w.id AND (extract(epoch FROM f.published_at)*1000000)::bigint=w."publishedUs" OFFSET 0) current
-      JOIN external_catalog_search label ON label.listing_id=current.listing_id AND label.locale=$1::text
-      ${facetLabelJoins}`,[locale,JSON.stringify(overview.makes)]);
-    if(labels.length!==overview.makes.length)return;
-    const byId=new Map(labels.map(item=>[item.id,item.name]));
-    for(const make of overview.makes){
-      const name=byId.get(make.id);
-      if(name==null)return;
-      add('make',make.id,make.count,name&&isPublicText(name)?name:fallbackExternalTitle(locale).text);
-    }
-  }
-  return rows;
-}
 export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quote:FxQuote|null=null, pairs?: readonly CatalogModelPair[],
   observe?: (phase:SupplierFacetPhase)=>void, beforeSupplement?:()=>Promise<void>) {
   const {projection}=query;

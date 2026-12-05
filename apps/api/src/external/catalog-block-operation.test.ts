@@ -6,12 +6,21 @@ import path from 'node:path';
 import test from 'node:test';
 import type {Database} from '../db/index.js';
 import {blockPolicy} from './catalog-block-files.js';
-import {maintainCatalogBlocks,parseBlockCommand} from './catalog-block-maintenance.js';
+import {maintainCatalogBlocks,parseBlockCommand,parseCatalogRetirementCommand} from './catalog-block-maintenance.js';
 
 const release='a'.repeat(40),operationId='b'.repeat(32),database='hd_release_0123456789abcdef';
 const operationFile='.packed-refresh-operation-v1';
 const epoch=randomUUID();
 const args=['refresh-dirty-round','--expected-epoch',epoch,'--lanes','en:0,ru:12,zh:24','--count','2'];
+
+test('direct maintenance CLI accepts only inspection and an epoch-bound disable',()=>{
+  assert.deepEqual(parseCatalogRetirementCommand(['status']),{action:'status'});
+  const epoch='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  assert.deepEqual(parseCatalogRetirementCommand(['disable','--expected-epoch',epoch]),{action:'disable',expected:epoch});
+  assert.throws(()=>parseCatalogRetirementCommand(['disable']));
+  for(const action of ['enable','refresh','refresh-fx','refresh-overview','refresh-dirty','refresh-dirty-round','plan','plan-dirty'])
+    assert.throws(()=>parseCatalogRetirementCommand([action,'--expected-epoch',epoch]),/only support status and disable/);
+});
 
 test('the optional operation identity accepts exactly one lowercase 32-hex token at the end',()=>{
   assert.ok(!('operationId' in parseBlockCommand(args)));

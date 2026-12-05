@@ -1238,6 +1238,17 @@ def once(action='run', command=()):
         return round_report(result,last_guard,supplier_pressure_after_write)
 
 
+def retirement_action(action, command):
+    # An installed timer can outlive its release. Never dispatch fresh work
+    # from the compatibility entry point, even if its old marker still exists.
+    if action == 'run':
+        return {'status': 'disabled', 'reason': 'catalog_blocks_retired'}
+    need(action in ('disable', 'recover', 'manual'), 'catalog_blocks_retired')
+    if action == 'manual':
+        need(command and command[0] == 'disable', 'catalog_blocks_retired')
+    return once(action, command)
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1248,7 +1259,7 @@ if __name__ == '__main__':
         parser.error('Unexpected catalog maintenance arguments')
     signal.signal(signal.SIGTERM, interrupt_maintenance)
     try:
-        print(json.dumps(once(args.action,args.command), separators=(',', ':')))
+        print(json.dumps(retirement_action(args.action,args.command), separators=(',', ':')))
     except MaintenanceInterrupted as error:
         print(json.dumps({'status':'paused','reason':str(error)}, separators=(',', ':')))
         sys.exit(1)

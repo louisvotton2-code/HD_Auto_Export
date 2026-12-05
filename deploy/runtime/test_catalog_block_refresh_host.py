@@ -29,6 +29,17 @@ class HostTest(unittest.TestCase):
     def command(self, action='refresh', count='4'):
         return (action, '--expected-epoch', EPOCH, '--locale', 'en', '--start-bucket', '0', '--count', count)
 
+    def test_retirement_never_dispatches_new_operations(self):
+        with patch.object(host, 'once') as original:
+            self.assertEqual(host.retirement_action('run', ()), {'status':'disabled', 'reason':'catalog_blocks_retired'})
+            for action, args in [('enable', ()), ('manual', ['enable']), ('manual', ['refresh-dirty-round'])]:
+                with self.subTest(action=action, args=args), self.assertRaises(host.Pause):
+                    host.retirement_action(action, args)
+            original.assert_not_called()
+            for action, args in [('recover', ()), ('disable', ()), ('manual', ['disable','--expected-epoch','absent'])]:
+                host.retirement_action(action, args)
+                original.assert_called_with(action, args)
+
     def test_actual_sigterm_exits_the_pipe_wait_without_using_timeout(self):
         program = ('import os, signal, time; time.sleep(0.15); '
                    f'os.kill({os.getpid()}, signal.SIGTERM); time.sleep(5)')
