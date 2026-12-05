@@ -47,24 +47,30 @@ test('ordinary HTTP cards use certified blocks and reflect committed price and w
     await apply(1,'upsert','70000');
     const {rows:[{epoch}]}=await db.pool.query(`SELECT public.set_catalog_block_tracking(epoch,true) AS epoch
       FROM public.external_catalog_read_block_state WHERE singleton`);
-    let activeBucket='';
-    await db.transaction(async tx=>{
+    const activeFile=await db.transaction(async tx=>{
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       await tx.query('LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
-      // This newly created fixture contains exactly one car. Prove the empty
-      // ranges once, then write the same empty blocks the exporter would emit.
+      // Prove the one occupied range and the initial versions of all empty ranges in one snapshot.
       const {rows:occupied}=await tx.query<{bucket:number}>(
-        'SELECT DISTINCT public.catalog_read_block_bucket(listing_id) AS bucket FROM public.external_catalog_filter');
+        'SELECT public.catalog_read_block_bucket(listing_id) AS bucket FROM public.external_catalog_filter');
       assert.equal(occupied.length,1);
-      activeBucket=blockKey(occupied[0]!.bucket);
-      for(let i=0;i<blockCount;i+=16)
-        await Promise.all(Array.from({length:16},async(_,j)=>{
-          const b=i+j;
-          const file=occupied[0]!.bucket===b?await prepareBlockFile(tx,'en',b):
-            {meta:{epoch,policy:blockPolicy,locale:'en' as const,key:blockKey(b),version:'initial/initial',rows:0},rows:[]};
-          await writeCatalogBlockImages(root,file,{version:quote!.version,rateCnyPerUsd:quote!.rates.CNY!});
-        }));
+      const bucket=occupied[0]!.bucket;
+      const emptyVersions=await tx.query(
+        "SELECT 1 FROM public.external_catalog_read_block_versions WHERE lane IN ('*','en') AND bucket<>$1 LIMIT 1",[bucket]);
+      assert.equal(emptyVersions.rowCount,0);
+      const file=await prepareBlockFile(tx,'en',bucket);
+      assert.equal(file.meta.epoch,epoch);
+      assert.equal(file.rows.length,1);
+      return file;
     });
+    const activeBucket=activeFile.meta.key;
+    for(let i=0;i<blockCount;i+=16)
+      await Promise.all(Array.from({length:16},async(_,j)=>{
+        const key=blockKey(i+j);
+        const file=key===activeBucket?activeFile:
+          {meta:{epoch,policy:blockPolicy,locale:'en' as const,key,version:'initial/initial',rows:0},rows:[]};
+        await writeCatalogBlockImages(root,file,{version:quote!.version,rateCnyPerUsd:quote!.rates.CNY!});
+      }));
     const config=readConfig({NODE_ENV:'test',DATABASE_URL:addr.href,AUTH_SECRET:randomBytes(32).toString('hex'),
       MEDIA_ROOT:root,EXTERNAL_CATALOG_MODE:'synthetic-scale',HD_DEPLOYMENT_ENV:'test',HD_RELEASE_ID:'a'.repeat(40),
       EXTERNAL_PUBLIC_CACHE:'memory',PUBLIC_CATALOG_BLOCK_ROOT:root,PUBLIC_CATALOG_BLOCK_MAX_MIB:'32',

@@ -224,12 +224,19 @@ test('the original CSV drains to one fixed boundary and normal delta polling sur
   // the real DB schedules a future, five-minute-aligned deadline.
   await f.duePoll();
   await worker.tick();
+  assert.equal(f.requests.length, beforePoll + 1);
   assert.equal(f.requests[beforePoll]?.cursor, '13');
   assert.equal((await f.sync()).receive_cursor, '14');
   assert.equal((await f.sync()).next_slot, true);
   assert.equal((await f.policy())?.high_water, '13');
   assert.equal((await f.event(11)).applied, true);
+  // Auditing may span another five-minute boundary. Exercise its normal empty poll.
+  const beforeAuditPoll = f.requests.length;
+  await f.duePoll();
   await worker.tick();
+  assert.equal(f.requests.length, beforeAuditPoll + 1);
+  assert.equal(f.requests[beforeAuditPoll]?.cursor, '14');
+  assert.equal((await f.sync()).next_slot, true);
   const ready = await f.policy();
   assert.equal(ready?.phase, 'ready');
   assert.equal(ready?.audit_missing, '0');
@@ -239,22 +246,26 @@ test('the original CSV drains to one fixed boundary and normal delta polling sur
   assert.equal(activated.phase, 'delta');
   assert.deepEqual(await armDeltaPolicy(f.db, actor, snapshot), activated);
   const deadline = (await worker.state()).next_delta_at as Date;
+  const beforeEarlyTick = f.requests.length;
   const beforeDeadline = t.mock.method(Date, 'now', () => deadline.getTime() - 1);
   try {
     await worker.tick();
   } finally {
     beforeDeadline.mock.restore();
   }
-  assert.equal(f.requests.length, beforePoll + 1, 'No extra poll before the next deadline');
+  assert.equal(f.requests.length, beforeEarlyTick, 'No extra poll before the next deadline');
+  assert.equal(((await worker.state()).next_delta_at as Date).getTime(), deadline.getTime());
   await worker.close();
   worker = await f.start();
 
   f.feed.changes = [change(15, '102', 'relisted', latestAt)];
   f.details.set('102', { price: 68000, at: latestAt });
   await f.db.pool.query("UPDATE external_full_sync SET next_snapshot_at=clock_timestamp()-interval '1 day' WHERE id=1");
+  const beforeRestartPoll = f.requests.length;
   await f.duePoll();
   await worker.tick();
-  assert.equal(f.requests[beforePoll + 1]?.cursor, '14');
+  assert.equal(f.requests.length, beforeRestartPoll + 1);
+  assert.equal(f.requests[beforeRestartPoll]?.cursor, '14');
   assert.equal((await f.sync()).receive_cursor, '15');
   assert.equal((await f.sync()).next_slot, true);
   assert.equal((await f.policy())?.high_water, '13');
