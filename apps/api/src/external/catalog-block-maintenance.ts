@@ -525,6 +525,19 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
       // Adopt old signed JSON only when first installing or recovering packed
       // facts. Never convert on a public request or use an outdated version.
       const legacy=!prior && cmd.action==='refresh'?await currentFile(()=>readBlockFile(root,cmd.locale,key)):undefined;
+      // Read the optional attachment outside the source snapshot. An unreadable
+      // attachment cannot authorize a partial rebuild, even if the ledger matches.
+      const base=cmd.action==='refresh'&&prior?.meta.epoch===cmd.expected?prior:undefined;
+      let attachment:{mode:'required'|'unregistered';bytes?:Buffer}|undefined;
+      if(base){
+        try{
+          const registered=await overviewRegistered(root,base.meta);
+          const side=registered&&base.meta.rows>0?await readCatalogBlockOverviewFile(root,cmd.locale,key):undefined;
+          attachment={mode:registered?'required':'unregistered',bytes:side?.bytes};
+        }catch{
+          // Fall back to the existing full-source and attachment recovery path.
+        }
+      }
       const step=await scoped(tx,true,async ()=>{
         const {rows:[stamp]}=await tx.query<{epoch:string;global_version:string|null;locale_version:string|null}>(
           'SELECT * FROM public.catalog_block_version($1,$2)',[cmd.locale,slot]);
@@ -535,8 +548,15 @@ async function processRange(tx:PoolClient,cmd:Range,env:NodeJS.ProcessEnv) {
         if(!current && cmd.action==='refresh-fx')return {stop:'facts_required'} as const;
         const fx=await currentFx(tx);
         if(!fx && cmd.action==='refresh-fx')return {stop:'fx_unavailable'} as const;
-        const file=current?undefined:legacy?.meta.epoch===stamp.epoch&&legacy.meta.version===version?
-          legacy:await prepareBlockFile(tx,cmd.locale,slot);
+        let file:BlockFile|undefined;
+        if(!current){
+          if(legacy?.meta.epoch===stamp.epoch&&legacy.meta.version===version)file=legacy;
+          else if(base&&attachment){
+            file=await prepareChangedBlockFile(tx,cmd.locale,slot,stamp.epoch,version,
+              base,attachment.bytes,undefined,attachment.mode);
+          }
+          file??=await prepareBlockFile(tx,cmd.locale,slot);
+        }
         return {fx,version,file};
       });
       if('stop' in step && step.stop)return receipt(step.stop);

@@ -171,8 +171,12 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
       await seedSyntheticFx(db,'a');
       const before=await read();
       await db.pool.query('UPDATE external_catalog SET price_cny=11.13 WHERE listing_id=$1',[id]);
-      const receipt=await range('refresh',epoch,0,1);
-      assert.deepEqual(receipt,expectRange('complete',0,1,[0],[],[0],1));
+      await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
+      try{
+        assert.deepEqual(await range('refresh',epoch,0,1),expectRange('complete',0,1,[0],[],[0],1));
+      }finally{
+        await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');
+      }
       const current=await read();assert.notDeepEqual(current.img.facts,before.img.facts);
       assert.deepEqual(current.codes,before.codes);assert.ok(current.img.fx);
       // The annex has a separate disk budget. The complete catalog update must
@@ -275,6 +279,39 @@ test('operator can recover dirty files in bounded ranges and resume at a guarded
       assert.deepEqual(updated.fx,encodeCatalogBlockFx(full.meta,facts,
         {version:activeQuote.version,rateCnyPerUsd:activeQuote.rates.CNY!}));
       await assert.rejects(fs.stat(overview),{code:'ENOENT'});
+      // The pre-cutover host uses ordinary refresh. It must remove a withdrawn
+      // identity and recover its new price and visibility without scanning the bucket.
+      const checkManual=async()=>{
+        const truth=await db.transaction(async tx=>{
+          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
+          return prepareBlockFile(tx,'ru',1023);
+        });
+        await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
+        try{assert.equal((await lastBucket('refresh')).status,'complete');}
+        finally{await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');}
+        const output=await readCatalogBlockImages(root,'ru','3ff'),expected=encodeCatalogBlock(truth.meta,truth.rows);
+        assert.deepEqual(output.facts,expected);
+        assert.deepEqual(output.fx,encodeCatalogBlockFx(truth.meta,expected,{version:activeQuote.version,rateCnyPerUsd:activeQuote.rates.CNY!}));
+        return truth.rows.map(row=>[row.id,row.priceCny]);
+      };
+      await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[edited]);
+      assert.deepEqual(await checkManual(),[[unchanged,'15.49']]);
+      await db.pool.query('UPDATE external_catalog SET price_cny=13.85 WHERE listing_id=$1',[edited]);
+      await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[edited]);
+      assert.deepEqual(await checkManual(),[[edited,'13.85'],[unchanged,'15.49']]);
+      const beforeGap=await readCatalogBlockImages(root,'ru','3ff');
+      for(let i=0;i<4;i++)await db.pool.query('UPDATE external_catalog SET price_cny=price_cny+1 WHERE listing_id=$1',[edited]);
+      await db.pool.query('ALTER FUNCTION public.read_catalog_block_page'+args+' RENAME TO fixture_disabled_source_read');
+      try{
+        assert.equal((await lastBucket('refresh')).status,'bucket_failed');
+        assert.deepEqual((await readCatalogBlockImages(root,'ru','3ff')).facts,beforeGap.facts);
+      }finally{await db.pool.query('ALTER FUNCTION public.fixture_disabled_source_read'+args+' RENAME TO read_catalog_block_page');}
+      assert.equal((await lastBucket('refresh')).status,'complete');
+      const recovered=await db.transaction(async tx=>{
+        await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; LOCK TABLE public.external_catalog_filter,public.external_catalog_search IN ACCESS SHARE MODE');
+        return prepareBlockFile(tx,'ru',1023);
+      });
+      assert.deepEqual((await readCatalogBlockImages(root,'ru','3ff')).facts,encodeCatalogBlock(recovered.meta,recovered.rows));
       const wrapped=await lastBucket('plan-dirty','2');
       assert.ok('dirtyBuckets' in wrapped);
       assert.deepEqual(wrapped.dirtyBuckets,[0,1]);
