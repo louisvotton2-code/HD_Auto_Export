@@ -22,6 +22,7 @@ import tarfile
 import time
 
 from backup_space import (OVERHEAD, check_disk_budget, projected_dump_bytes, recovery_point_bytes, recovery_samples)
+from catalog_operation_fence import before_backup_mutation
 from first_party_data import FULL_SCOPE, SCOPE, dump_options, measurement_sql, scope, write_supplement
 
 ROOT = Path('/srv/hd-auto')
@@ -506,12 +507,7 @@ def main():
     lock = (backup_root/'routine.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     # Compose can outlive its detached launcher; only positive Docker exit/removal clears this fence.
-    try:
-        Path('/srv/hd-auto/data/catalog-block-refresh-control/inflight.json').lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise RuntimeError('Catalog maintenance launch needs explicit reconciliation')
+    before_backup_mutation('backup')
     require_no_incomplete_points(backup_root, backup_scope=backup_scope,
                                  retain_for_restore=args.retain_for_restore, database=config['database'])
     point_name = args.kind+'-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')

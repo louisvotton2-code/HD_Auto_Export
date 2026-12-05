@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tarfile
 
+from catalog_operation_fence import before_backup_mutation
 from first_party_data import (
     BACKUP_SCHEMA_SQL, CATALOG_READ_BLOCK_TABLES, DICTIONARY_PROJECTION_TABLES,
     LITERAL_GROUP_PROJECTION_TABLES, MARKET_PROJECTION_TABLES,
@@ -197,21 +198,17 @@ def verify_database(point, container, user, manifest, *, staff_catalog_restricte
 def check(point, container, user, finalize=False, *, staff_catalog_restricted_role=None):
     runtime = routine()
     lock_path = point.parent/'routine.lock'
+    production_point = point.parent.resolve() == Path('/srv/hd-auto/backups/ext07')
     lock_context = (os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
-                    if finalize else nullcontext())
+                    if finalize or production_point else nullcontext())
     with lock_context as lock:
-        if finalize:
+        if lock is not None:
             info = os.fstat(lock.fileno())
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                  and not info.st_mode & 0o077, 'Unexpected backup lock')
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if point.parent.resolve() == Path('/srv/hd-auto/backups/ext07'):
-                try:
-                    Path('/srv/hd-auto/data/catalog-block-refresh-control/inflight.json').lstat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise RuntimeError('Catalog maintenance launch needs explicit reconciliation')
+            if production_point:
+                before_backup_mutation('restore-finalize')
         manifest, manifest_hash = load_point(point, runtime)
         state = None
         captured_proof = None

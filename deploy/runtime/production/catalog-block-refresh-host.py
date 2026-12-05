@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single bounded catalog maintenance round for the existing production host."""
 
+import argparse
 import contextlib
 import fcntl
 import hashlib
@@ -16,15 +17,12 @@ import sys
 import tempfile
 import time
 
+from catalog_operation_fence import ENABLE_MARKER, ENABLED, FenceUnavailable, GATEWAY, INFLIGHT, LOCKS, ROOT, verify_data_mount
+from catalog_operation_fence import mount_for
 
-ROOT = Path('/srv/hd-auto')
 CONTROL = Path('/etc/hd-auto')
-GATEWAY = ROOT / 'staging/gateway'
-LOCKS = (GATEWAY / 'release-build.lock', GATEWAY / 'release.lock', ROOT / 'backups/ext07/routine.lock')
-STATE = ROOT / 'data/catalog-block-refresh-control'
-INFLIGHT = STATE / 'inflight.json'
+STATE = INFLIGHT.parent
 CONFIG = CONTROL / 'catalog-block-refresh.json'
-ENABLED = CONTROL / 'catalog-block-refresh.enabled'
 CAPACITY = CONTROL / 'capacity.json'
 DOCKER = ('/usr/bin/docker', '--host', 'unix:///var/run/docker.sock')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
@@ -33,9 +31,8 @@ WORKER = 'hd-auto-full-worker-1'
 SERVICE = 'catalog-block-ops'
 CONTAINER = 'hd-catalog-block-refresh-'
 OWNERSHIP_LABEL = 'hd.auto.catalog-block-refresh'
-# Set only in the final reviewed integration after the live backward- and
-# forward-compatible backup, release, and rollback entries share INFLIGHT.
-AUTOMATION_INTEGRATED = False
+CREATED_LABEL = 'hd.auto.catalog-block-dispatch'
+CREATE_PROTOCOL = 'create-before-start-v1'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 SHA = re.compile(r'sha256:[0-9a-f]{64}')
@@ -168,12 +165,41 @@ def daemon_invocation():
 
 
 def same_daemon(intent):
-    need(daemon_invocation() == intent['dockerInvocation'], 'docker_daemon_restarted_during_maintenance')
+    if intent.get('dispatch') == CREATE_PROTOCOL:
+        need(docker_store() == intent['dockerStore'], 'docker_persistent_store_changed_during_maintenance')
+    else:
+        need(daemon_invocation() == intent['dockerInvocation'], 'docker_daemon_restarted_during_maintenance')
 
 
-def create_intent(c, argv, *, operation=None):
+def docker_store():
+    engine = json.loads(output((*DOCKER,'info','--format','{{json .}}'),timeout=8))
+    token = engine['ID']
+    directory = Path(engine['DockerRootDir'])
+    info = trusted(directory, directory=True)
+    mount = mount_for(directory)
+    need(isinstance(token,str) and re.fullmatch(r'[a-zA-Z0-9:-]{12,128}',token), 'docker_persistent_identity_not_proven')
+    return {'engineId':token,'root':str(directory),'rootInode':info.st_ino,
+            'mountUuid':mount['uuid'],'mountFsRoot':mount['fsroot']}
+
+
+def boot_id():
+    token = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    need(UUID.fullmatch(token), 'maintenance_launcher_boot_not_proven')
+    return token
+
+
+def process_start_time(pid):
+    text = (Path('/proc')/str(pid)/'stat').read_text()
+    # The command name can contain whitespace or parentheses. The fields
+    # after its last closing parenthesis begin at Linux proc stat field 3.
+    values = text.rsplit(')',1)[-1].split()
+    need(len(values)>19 and values[19].isdigit(), 'maintenance_launcher_start_not_proven')
+    return int(values[19])
+
+
+def create_intent(c, argv, *, operation=None, container_scope=None):
     token = secrets.token_hex(16)
-    if operation is not None:
+    if operation is not None and argv[0] == DIRTY_ROUND:
         argv = (*argv, '--operation-id', token)
     value = {'schema':1,'phase':'launcher_may_contact_docker','token':token,'container':CONTAINER+token,
              'startedAt':time.time(),'ownerPid':os.getpid(),'invocation':os.environ.get('INVOCATION_ID'),
@@ -182,13 +208,14 @@ def create_intent(c, argv, *, operation=None):
              'image':c['apiImage'],'epoch':c['epoch'],'command':list(argv)}
     if operation is not None:
         value['operation'] = operation
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(INFLIGHT, flags, 0o600), 'w', encoding='utf-8') as handle:
-        json.dump(value, handle, separators=(',', ':'))
-        handle.write('\n')
-        handle.flush()
-        os.fsync(handle.fileno())
-    sync_parent()
+    if container_scope is not None:
+        reap_created_only()
+        value.update(dispatch=CREATE_PROTOCOL,phase='create_only',dockerStore=docker_store(),scope=container_scope,
+                     ownerBoot=boot_id(),ownerStart=process_start_time(os.getpid()))
+    # Every supported caller holds the same exclusive locks. Publish a complete
+    # record via rename before the launcher can send a Docker request.
+    require_clear()
+    atomic_state(value, INFLIGHT)
     return value
 
 
@@ -270,9 +297,12 @@ def inspect(name):
     return items[0]
 
 
-def identity(c, block_path):
+def identity(c, block_path, *, preparing=False):
     active = read_json(GATEWAY / 'active-release.json')
-    need(active['apiRevision'] == c['release'] and active['workerRevision'] == c['workerRevision'], 'active_release_changed')
+    release = c.get('incumbentApiRevision',c['release']) if preparing else c['release']
+    api_image = c.get('incumbentApiImage',c['apiImage']) if preparing else c['apiImage']
+    need(isinstance(release,str) and HEX40.fullmatch(release) and isinstance(api_image,str) and SHA.fullmatch(api_image)
+         and active['apiRevision'] == release and active['workerRevision'] == c['workerRevision'], 'active_release_changed')
     mode = Path(active['modeFile'])
     need(mode.is_relative_to(ROOT / 'staging') and mode.resolve(strict=True) == mode, 'uncanonical_api_mode')
     mode_fd = os.open(mode, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -286,13 +316,14 @@ def identity(c, block_path):
     for item, key in ((api, 'apiId'), (worker, 'workerId'), (pg, 'postgresId')):
         need(item['Id'] == c[key] and item['State']['Running'] is True
              and item['State']['Restarting'] is False, 'fixed_process_identity_changed')
-    need(api['Image'] == c['apiImage'] and env_of(api).get('HD_RELEASE_ID') == c['release']
+    need(api['Image'] == api_image and env_of(api).get('HD_RELEASE_ID') == release
          and env_of(api).get('HD_DATABASE_NAME') == c['database']
-         and env_of(api).get('PUBLIC_CATALOG_BLOCK_ROOT') == '/private/catalog-blocks'
          and env_of(worker).get('HD_RELEASE_ID') == c['workerRevision']
          and env_of(worker).get('HD_DATABASE_NAME') == c['database'], 'runtime_or_database_changed')
-    need(any(m['Source'] == str(block_path) and m['Destination'] == '/private/catalog-blocks'
-             and m['RW'] is False for m in api['Mounts']), 'active_api_block_mount_changed')
+    if not preparing or release == c['release']:
+        need(env_of(api).get('PUBLIC_CATALOG_BLOCK_ROOT') == '/private/catalog-blocks'
+             and any(m['Source'] == str(block_path) and m['Destination'] == '/private/catalog-blocks'
+                     and m['RW'] is False for m in api['Mounts']), 'active_api_block_mount_changed')
     return api, worker
 
 
@@ -428,6 +459,7 @@ def verify_compose(c, compose, block_path, active_api):
          and env.get('NODE_ENV') == 'production' and env.get('NODE_OPTIONS') == '--max-old-space-size=192'
          and service['init'] is True and service['restart'] == 'no' and service['platform'] == 'linux/amd64'
          and service['security_opt'] == ['no-new-privileges:true']
+         and service['logging'] == {'driver':'local','options':{'max-size':'1m','max-file':'2'}}
          and service['user'] == f"{c['uid']}:{c['gid']}" and service['entrypoint'] == ['node','/app/production/worker-entrypoint.mjs']
          and service['command'] == ['catalog-block', 'status'] and service['secrets'] == [
              {'source':'release_app_db_password','target':'app_db_password'}]
@@ -466,9 +498,13 @@ def verify_compose(c, compose, block_path, active_api):
     need(len(images) == 1 and images[0]['Id'] == c['apiImage'] and images[0]['Os'] == 'linux'
          and images[0]['Architecture'] == 'amd64'
          and images[0]['Config']['Labels']['org.opencontainers.image.revision'] == c['release'], 'tag_no_longer_bound_to_api_image')
+    keys = ('platform','profiles','user','init','entrypoint','restart','read_only','tmpfs','cpus','mem_limit',
+            'pids_limit','cap_drop','security_opt','environment','volumes','secrets','networks','logging')
+    return {key:service[key] for key in keys}, {'networkId':network[0]['Id'], 'blockPath':str(block_path),
+            'secretPath':str(secret), 'user':f"{c['uid']}:{c['gid']}",'environment':env}
 
 
-def supplier(c):
+def supplier(c, *, allow_tracking_disabled=False):
     sql = b"""BEGIN READ ONLY;
 SET LOCAL statement_timeout='1200ms'; SET LOCAL lock_timeout='200ms';
 SELECT jsonb_build_object(
@@ -488,15 +524,19 @@ ROLLBACK;
 """
     row = json.loads(output((*DOCKER,'exec','-i','-u','postgres', PG,'psql','-XAtq','-v','ON_ERROR_STOP=1',
                              '-d',c['database']), timeout=6, data=sql))
-    need(row['database'] == c['database'] and row['epoch'] == c['epoch'] and row['tracking'] is True,
+    need(row['database'] == c['database'] and row['epoch'] == c['epoch']
+         and (row['tracking'] is True or allow_tracking_disabled and row['tracking'] is False),
          'runtime_epoch_missing_or_changed')
     need(row['leaseFree'] is True and row['locks'] == 1 and row['delta'] is True
          and row['enabled'] is True and row['paused'] is False and row['priority'] is False and row['gap'] == 0
          and 0 <= row['terminalAge'] <= c['maxTerminalAgeSeconds'], 'backup_or_supplier_has_priority')
 
 
-def command_shape(argv, epoch):
+def command_shape(argv, epoch, *, manual=False):
     argv = tuple(argv)
+    if manual and argv and argv[0] in ('enable','disable'):
+        need(argv[1:] == ('--expected-epoch',epoch), 'invalid_manual_tracking_command')
+        return argv, 1
     if argv and argv[0] == DIRTY_ROUND:
         need(len(argv) == 7 and argv[1:4] == ('--expected-epoch', epoch, '--lanes')
              and argv[5:] == ('--count', str(DIRTY_COUNT)) and isinstance(argv[4], str)
@@ -506,13 +546,16 @@ def command_shape(argv, epoch):
         need({lang for lang, _ in lanes} == set(LOCALES) and all(int(cursor) < 1024 for _, cursor in lanes),
              'unsupported_dirty_round_lanes')
         return argv, len(lanes) * DIRTY_COUNT
-    need(len(argv) == 9 and argv[0] in ('plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview')
+    allowed = ('plan','plan-dirty','refresh','refresh-fx','refresh-overview') if manual else (
+        'plan-dirty','refresh','refresh-fx','refresh-overview')
+    need(len(argv) == 9 and argv[0] in allowed
          and argv[1:3] == ('--expected-epoch', epoch) and argv[3] == '--locale' and argv[4] in ('zh','en','ru')
          and argv[5] == '--start-bucket' and argv[7] == '--count'
          and all(isinstance(argv[i], str) and re.fullmatch(r'0|[1-9][0-9]{0,3}', argv[i]) for i in (6,8)), 'invalid_selector_command')
     start, count = int(argv[6]), int(argv[8])
-    write_count = count if argv[0] != 'plan-dirty' else 0
-    need(start < 1024 and 1 <= count <= (WRITE_BUCKETS if write_count else PLAN_BUCKETS)
+    write_count = count if argv[0] not in ('plan','plan-dirty') else 0
+    limit = (PLAN_BUCKETS if manual or not write_count else WRITE_BUCKETS)
+    need(start < 1024 and 1 <= count <= limit
          and (not write_count or start + count <= 1024), 'unsupported_selector_range')
     return argv, write_count
 
@@ -542,11 +585,12 @@ def stop_launcher(process):
     raise Pause('maintenance_launcher_group_still_present')
 
 
-def launch_group(argv, timeout):
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+def launch_group(argv, timeout, data=None):
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True, env=ENV)
     try:
-        stdout, _ = process.communicate(timeout=timeout)
+        stdout, _ = (process.communicate(data,timeout=timeout) if data is not None else process.communicate(timeout=timeout))
     except (subprocess.TimeoutExpired, InterruptedError, MaintenanceInterrupted, KeyboardInterrupt):
         stop_launcher(process)
         raise
@@ -565,6 +609,8 @@ def attest_oneshot(ident, intent):
     item = inspect(ident)
     labels = item['Config']['Labels']
     limits = item['HostConfig']
+    if intent.get('dispatch') == CREATE_PROTOCOL:
+        return attest_prepared_container(ident,intent,item,labels,limits)
     need(item['Id'] == ident and item['Name'] == '/' + intent['container'] and item['Image'] == intent['image']
          and labels.get(OWNERSHIP_LABEL) == intent['token'] and labels.get('com.docker.compose.project') == 'hd-auto'
          and labels.get('com.docker.compose.service') == SERVICE
@@ -577,7 +623,144 @@ def attest_oneshot(ident, intent):
     return item['State']
 
 
+def attest_prepared_container(ident, intent, item, labels, limits):
+    scope = intent['scope']
+    config = item['Config']
+    env = env_of(item)
+    actual_mounts = {(m['Type'],m['Source'],m['Destination'],m['RW']) for m in item['Mounts']
+                     if not (m['Type']=='tmpfs' and m['Destination']=='/tmp')}
+    need(item['Id']==ident and item['Name']=='/'+intent['container'] and item['Image']==intent['image']
+         and labels.get(OWNERSHIP_LABEL)==intent['token'] and labels.get(CREATED_LABEL)==CREATE_PROTOCOL
+         and labels.get('com.docker.compose.project')==intent['container']
+         and labels.get('com.docker.compose.service')==SERVICE and config['Cmd']==['catalog-block',*intent['command']]
+         and config['Entrypoint']==['node','/app/production/worker-entrypoint.mjs']
+         and config['User']==scope['user'] and all(env.get(k)==v for k,v in scope['environment'].items())
+         and len(item['Mounts']) <= 3 and actual_mounts=={
+             ('bind',scope['blockPath'],'/private/catalog-blocks',True),
+             ('bind',scope['secretPath'],'/run/secrets/app_db_password',False)},
+         'maintenance_prepared_container_identity_not_proven')
+    need(limits.get('NanoCpus')==500_000_000 and limits.get('Memory')==384*1024*1024 and limits.get('PidsLimit')==48
+         and limits.get('ReadonlyRootfs') is True and limits.get('Init') is True and limits.get('AutoRemove') is False
+         and limits.get('RestartPolicy',{}).get('Name')=='no' and limits.get('CapDrop')==['ALL']
+         and not limits.get('CapAdd') and not limits.get('Privileged') and not limits.get('PortBindings')
+         and limits.get('SecurityOpt')==['no-new-privileges:true']
+         and limits.get('NetworkMode')=='hd-auto_default', 'maintenance_prepared_container_limits_not_proven')
+    net = item['NetworkSettings']['Networks']
+    need(set(net)=={'hd-auto_default'} and
+         (item['State']['Status']=='created' or net['hd-auto_default'].get('NetworkID')==scope['networkId']),
+         'maintenance_prepared_container_network_changed')
+    return item['State']
+
+
+def create_argv(intent, service):
+    command = {**service, 'container_name':intent['container'], 'image':intent['image'],
+               'command':['catalog-block',*intent['command']],
+               'labels':{OWNERSHIP_LABEL:intent['token'],CREATED_LABEL:CREATE_PROTOCOL}}
+    # Keep only the verified maintenance service. Its network and secret are
+    # existing external inputs, and Compose never sees the production services.
+    payload = {'services':{SERVICE:command},
+               'networks':{'default':{'external':True,'name':'hd-auto_default'}},
+               'secrets':{'release_app_db_password':{'file':intent['scope']['secretPath']}}}
+    return (*DOCKER,'compose','--project-name',intent['container'],'-f','-','create',
+            '--no-build','--no-recreate','--pull','never',SERVICE), json.dumps(payload).encode()
+
+
+def prepared_but_unstarted(state):
+    return state['Status']=='created' and state['Running'] is False and state['Restarting'] is False \
+        and state['StartedAt'].startswith('0001-')
+
+
+def reap_created_only():
+    # A request accepted just before creator death may leave a stopped object
+    # after its create-only intent has been recovered. It never had a start ID.
+    require_clear()
+    ids = output((*DOCKER,'ps','-aq','--no-trunc','--filter',f'label={CREATED_LABEL}={CREATE_PROTOCOL}')).splitlines()
+    need(len(ids)<=4 and all(HEX64.fullmatch(ident) for ident in ids), 'maintenance_dormant_inventory_not_bounded')
+    for ident in ids:
+        obj = inspect(ident)
+        label = obj['Config']['Labels']
+        token = label.get(OWNERSHIP_LABEL,'')
+        container = CONTAINER+token
+        need(obj['Id']==ident and re.fullmatch(r'[0-9a-f]{32}',token) and obj['Name']=='/'+container
+             and label.get('com.docker.compose.project')==container and label.get('com.docker.compose.service')==SERVICE
+             and label.get(CREATED_LABEL)==CREATE_PROTOCOL and prepared_but_unstarted(obj['State']),
+             'maintenance_dormant_container_not_proven')
+        need(output((*DOCKER,'rm',ident),timeout=8)==ident, 'maintenance_exact_container_remove_not_proven')
+
+
+def erase_oneshot(intent, ident):
+    same_daemon(intent)
+    need(output((*DOCKER,'rm',ident),timeout=8)==ident, 'maintenance_exact_container_remove_not_proven')
+    same_daemon(intent)
+    need(not matching_oneshots(intent), 'maintenance_container_scan_not_empty_after_remove')
+    return save_intent(intent,phase='container_removed')
+
+
+def settle_prepared(intent, call=None):
+    assert_intent(intent)
+    same_daemon(intent)
+    ids = matching_oneshots(intent)
+    phase = intent['phase']
+    start_permitted = phase not in ('create_only','container_created') and not intent.get('startNeverAuthorized',False)
+    if not ids and phase=='container_removed':
+        return intent
+    if not ids and phase=='container_exited':
+        need(HEX64.fullmatch(intent.get('containerId','')) and type(intent.get('exitCode')) is int
+             and bool(intent.get('finishedAt')), 'maintenance_container_exit_not_proven')
+        return save_intent(intent,phase='container_removed')
+    if not ids and phase=='removing_created':
+        need(HEX64.fullmatch(intent.get('containerId','')), 'maintenance_container_exit_not_proven')
+        return save_intent(intent,phase='container_removed',neverRan=True)
+    if not ids and not start_permitted:
+        # A delayed create may still leave a stopped container. No exact ID was
+        # authorized for start, and a future round uses a different project.
+        return save_intent(intent,phase='container_removed',startNeverAuthorized=True)
+    need((phase!='container_removed' or intent.get('startNeverAuthorized') is True)
+         and len(ids)==1 and HEX64.fullmatch(ids[0])
+         and (not intent.get('containerId') or ids[0]==intent['containerId'])
+         and (not start_permitted or ids[0]==intent.get('containerId')), 'maintenance_container_id_not_proven')
+    ident = ids[0]
+    state = attest_oneshot(ident,intent)
+    if not start_permitted or prepared_but_unstarted(state):
+        need(prepared_but_unstarted(state) and (call is None or call.returncode!=0),
+             'maintenance_container_started_without_permit')
+        # A pending start may win the race with rm. The daemon rejects rm of
+        # a running container, retaining the fence for exact-ID reconciliation.
+        intent = save_intent(intent,phase='removing_created',containerId=ident,startNeverAuthorized=not start_permitted)
+        same_daemon(intent)
+        need(output((*DOCKER,'rm',ident),timeout=8)==ident, 'maintenance_exact_container_remove_not_proven')
+        same_daemon(intent)
+        need(not matching_oneshots(intent), 'maintenance_container_scan_not_empty_after_remove')
+        return save_intent(intent,phase='container_removed',neverRan=True)
+    if call is None and state['Running'] is True:
+        same_daemon(intent)
+        output((*DOCKER,'kill',ident),timeout=8)
+        state = attest_oneshot(ident,intent)
+    need(state['Running'] is False and state['Restarting'] is False and state['Status']=='exited'
+         and bool(state['FinishedAt']) and not state['FinishedAt'].startswith('0001-')
+         and (call is None or call.returncode==state['ExitCode']), 'maintenance_container_exit_not_proven')
+    intent = save_intent(intent,phase='container_exited',exitCode=state['ExitCode'],finishedAt=state['FinishedAt'])
+    return erase_oneshot(intent,ident)
+
+
+def begin_prepared(intent, service):
+    args, payload = create_argv(intent,service)
+    same_daemon(intent)
+    result = launch_group(args,timeout=8,data=payload)
+    need(result.returncode==0, 'maintenance_container_creation_failed')
+    ids = matching_oneshots(intent)
+    need(len(ids)==1 and HEX64.fullmatch(ids[0]), 'maintenance_container_id_not_proven')
+    ident = ids[0]
+    same_daemon(intent)
+    need(prepared_but_unstarted(attest_oneshot(ident,intent)), 'maintenance_container_was_already_started')
+    intent = save_intent(intent,phase='container_created',containerId=ident)
+    intent = save_intent(intent,phase='start_authorized')
+    return intent
+
+
 def settle_oneshot(intent, call=None):
+    if intent.get('dispatch')==CREATE_PROTOCOL:
+        return settle_prepared(intent,call)
     assert_intent(intent)
     same_daemon(intent)
     ids = matching_oneshots(intent)
@@ -617,24 +800,36 @@ def settle_oneshot(intent, call=None):
     return intent
 
 
-def invoke_maintenance(compose, argv, c):
+def run_prepared(intent, service):
+    intent = begin_prepared(intent,service)
+    same_daemon(intent)
+    call = launch_group((*DOCKER,'start','--attach',intent['containerId']),timeout=19)
+    return call, settle_oneshot(intent,call)
+
+
+def recover_current_dispatch(original):
+    current = outstanding_intent()
+    need(isinstance(current,dict) and current.get('token')==original['token'], 'durable_maintenance_intent_changed')
+    return settle_oneshot(current)
+
+
+def invoke_maintenance(rendered, argv, c, *, operation):
     require_clear()
-    intent = create_intent(c, argv)
-    # Keep the stopped container until its exact ID, exit and delete have been
-    # positively attested. Compose itself must not auto-remove it.
-    args = (*compose,'run','--no-deps','-T','--name',intent['container'],
-            '--label',f"{OWNERSHIP_LABEL}={intent['token']}",SERVICE,'catalog-block',*argv)
+    service, scope = rendered
+    intent = create_intent(c, argv, operation=operation, container_scope=scope)
     try:
-        call = launch_group(args, timeout=19)
+        call, settled = run_prepared(intent,service)
     except (subprocess.TimeoutExpired, InterruptedError, MaintenanceInterrupted, KeyboardInterrupt) as error:
-        settle_oneshot(intent)
-        if isinstance(error, subprocess.TimeoutExpired):
+        recover_current_dispatch(intent)
+        if isinstance(error,subprocess.TimeoutExpired):
             raise TimeoutError from None
         raise
-    settle_oneshot(intent, call)
     need(len(call.stdout) <= 64 * 1024, 'maintenance_receipt_too_large')
     value = json.loads(call.stdout)
     need(isinstance(value,dict) and isinstance(value.get('status'),str), 'malformed_maintenance_receipt')
+    # The durable scan state still has every pending range until its receipt is
+    # accepted. If the host stops here, the overview range is safe to retry.
+    clear_intent(settled)
     return value
 
 
@@ -684,14 +879,9 @@ def operation_root(config, block_path):
 
 
 def operation_lanes(intent, config):
-    need((intent['release'],intent['database'],intent['epoch'],intent['image'])
-         == (config['release'],config['database'],config['epoch'],config['apiImage']),
-         'maintenance_record_is_for_another_release')
-    token = intent['token']
+    token = intent_identity(intent, config)
     command = intent['command']
-    need(isinstance(token,str) and re.fullmatch(r'[0-9a-f]{32}',token) and intent['container']==CONTAINER+token
-         and isinstance(command,list)
-         and command[-2:]==['--operation-id',token], 'invalid_durable_operation_identity')
+    need(command[-2:]==['--operation-id',token], 'invalid_durable_operation_identity')
     argv, _ = command_shape(command[:-2],config['epoch'])
     need(argv[0]==DIRTY_ROUND, 'durable_operation_is_not_a_dirty_round')
     return tuple((locale,int(cursor)) for locale,cursor in (item.split(':') for item in argv[4].split(',')))
@@ -711,6 +901,10 @@ def consume_operation(intent, config, block_path, registered, *, reported_status
     with operation_root(config,block_path) as (fd, anchor):
         need(intent['operation']=={**anchor,'registered':registered}, 'maintenance_recovery_mount_or_registration_changed')
         record, identity = read_operation(fd,config)
+        if intent.get('neverRan') or intent.get('startNeverAuthorized'):
+            need(identity is None,'unstarted_maintenance_has_a_write_record')
+            clear_intent(intent)
+            return RoundResult(state,'not_started',0,state.next_locale,0,0)
         progress = journal_progress(record,operation=token,binding=binding,release=config['release'],lanes=lanes) if identity else []
         if state.last_operation!=token:
             result = merge_dirty_operation(state,token,lanes,progress,tuple(k for k,v in registered.items() if v),
@@ -752,40 +946,92 @@ def application_stop(call, epoch):
     return None
 
 
-def invoke_dirty_round(compose, argv, config, block_path, registered, checked_registration):
+def invoke_dirty_round(rendered, argv, config, block_path, registered, checked_registration):
     require_clear()
+    service, scope = rendered
     with operation_root(config,block_path) as (fd, anchor):
         _, identity = read_operation(fd,config)
         need(identity is None,'unowned_maintenance_record')
-        intent = create_intent(config,argv,operation={**anchor,'registered':registered})
-    args = (*compose,'run','--no-deps','-T','--name',intent['container'],
-            '--label',f"{OWNERSHIP_LABEL}={intent['token']}",SERVICE,'catalog-block',*intent['command'])
+        intent = create_intent(config,argv,operation={**anchor,'registered':registered},container_scope=scope)
     try:
-        call = launch_group(args,timeout=19)
+        call, settled = run_prepared(intent,service)
     except (subprocess.TimeoutExpired, InterruptedError, MaintenanceInterrupted, KeyboardInterrupt) as error:
-        settled = settle_oneshot(intent)
+        settled = recover_current_dispatch(intent)
         result = consume_operation(settled,config,block_path,checked_registration(LOCALES))
         if not isinstance(error,subprocess.TimeoutExpired):
             raise
         return result
-    settled = settle_oneshot(intent,call)
     return consume_operation(settled,config,block_path,checked_registration(LOCALES),
                              reported_status=application_stop(call,config['epoch']))
 
 
-def recover_dirty_round(intent, config, block_path, registered):
-    need(isinstance(intent.get('operation'),dict), 'catalog_maintenance_inflight_reconciliation_required')
+def intent_identity(intent, config):
+    need((intent['release'],intent['database'],intent['epoch'],intent['image'])
+         == (config['release'],config['database'],config['epoch'],config['apiImage']),
+         'maintenance_record_is_for_another_release')
+    token = intent['token']
+    need(isinstance(token,str) and re.fullmatch(r'[0-9a-f]{32}',token) and intent['container']==CONTAINER+token
+         and isinstance(intent['command'],list) and intent['command'], 'invalid_durable_operation_identity')
+    return token
+
+
+def require_previous_launcher_exited(intent):
     need(type(intent.get('ownerPid')) is int and intent['ownerPid']>1, 'maintenance_launcher_identity_not_proven')
+    if intent.get('dispatch') == CREATE_PROTOCOL:
+        need(isinstance(intent.get('ownerBoot'),str) and UUID.fullmatch(intent['ownerBoot'])
+             and type(intent.get('ownerStart')) is int and intent['ownerStart']>0,
+             'maintenance_launcher_identity_not_proven')
+        if boot_id()!=intent['ownerBoot']:
+            return
+        try:
+            actual = process_start_time(intent['ownerPid'])
+        except FileNotFoundError:
+            return
+        need(actual!=intent['ownerStart'], 'previous_maintenance_launcher_still_present')
+        return
     try:
         os.kill(intent['ownerPid'],0)
     except ProcessLookupError:
         pass
     else:
         raise Pause('previous_maintenance_launcher_still_present')
-    operation_lanes(intent,config)
+
+
+def recover_operation(intent, config, block_path, registered):
+    require_previous_launcher_exited(intent)
+    intent_identity(intent, config)
+    if intent['operation'].get('manual') is True:
+        command_shape(intent['command'],config['epoch'],manual=True)
+        with operation_root(config,block_path) as (_fd,anchor):
+            need(intent['operation']=={**anchor,'manual':True}, 'maintenance_recovery_mount_or_registration_changed')
+            settled = settle_oneshot(intent)
+            require_data_mount(config,block_path)
+            same_daemon(settled)
+            clear_intent(settled)
+        return {'status':'manual_recheck_required','command':intent['command']}
+    if intent['command'][0] == DIRTY_ROUND:
+        operation_lanes(intent,config)
+        with operation_root(config,block_path) as (_fd, anchor):
+            need(intent['operation']=={**anchor,'registered':registered}, 'maintenance_recovery_mount_or_registration_changed')
+        return round_report(consume_operation(settle_oneshot(intent),config,block_path,registered))
+    argv, _ = command_shape(intent['command'], config['epoch'])
+    locale = argv[4]
+    need(argv[0] == 'refresh-overview' and locale in config.get('overviewLocales', ()), 'unexpected_maintenance_command')
+    from catalog_block_refresh_step import Binding, ScanState
+
+    stored = ScanState.from_dict(read_json(STATE/'resume.json',private=True))
+    start, count = int(argv[6]), int(argv[8])
+    need(stored.binding == Binding(config['database'], config['epoch'])
+         and set(range(start, start+count)) <= set(stored.overview_pending[LOCALES.index(locale)]),
+         'overview_recovery_pending_targets_changed')
     with operation_root(config,block_path) as (_fd, anchor):
-        need(intent['operation']=={**anchor,'registered':registered}, 'maintenance_recovery_mount_or_registration_changed')
-    return consume_operation(settle_oneshot(intent),config,block_path,registered)
+        operation = intent['operation']
+        need(operation == {**anchor,'retryOverview':locale}, 'maintenance_recovery_mount_or_registration_changed')
+        settled = settle_oneshot(intent)
+        require_data_mount(config, block_path, locales=LOCALES)
+        same_daemon(settled)
+        clear_intent(settled)
+    return {'status':'overview_pending_retry','locale':locale,'startBucket':start,'count':count}
 
 
 def round_report(result,last_guard=None,supplier_pressure=False):
@@ -797,35 +1043,115 @@ def round_report(result,last_guard=None,supplier_pressure=False):
             'supplierPressureAfterWrite':supplier_pressure,'storageGuard':last_guard}
 
 
-def once():
+def require_operation_coverage(config, *, preparing=False):
+    from catalog_operation_fence import verify_coverage
+
+    try:
+        verify_coverage(config,preparing=preparing)
+    except FileNotFoundError as error:
+        raise Pause('shared_release_backup_coverage_not_enabled') from error
+    except FenceUnavailable as error:
+        raise Pause(str(error)) from error
+
+
+def sync_control_directory():
+    fd = os.open(CONTROL, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def set_enabled(value):
+    trusted(CONTROL, directory=True)
+    try:
+        trusted(ENABLED, private=True)
+    except FileNotFoundError:
+        if not value:
+            return False
+    else:
+        if value:
+            need(bounded(ENABLED, private=True).strip() == ENABLE_MARKER.strip(), 'unexpected_timer_marker')
+            return False
+        ENABLED.unlink()
+        sync_control_directory()
+        return True
+    fd, temporary = tempfile.mkstemp(prefix='.catalog-enable-', dir=CONTROL)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(ENABLE_MARKER)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, ENABLED)
+        sync_control_directory()
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return True
+
+
+def manual_once(config, runtime, block_path, compose, argv):
+    from catalog_operation_fence import before_release_mutation
+
+    before_release_mutation('catalog-manual')
+    argv, count = command_shape(argv,config['epoch'],manual=True)
+    need(argv[0]!=DIRTY_ROUND, 'manual_dirty_round_requires_the_scheduled_journal')
+    if argv[0] in ('enable','disable'):
+        try:
+            ENABLED.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise Pause('disable_the_scheduler_before_changing_tracking')
+    api,worker = identity(config,block_path,preparing=True)
+    worker_disk_policy(worker)
+    rendered = verify_compose(config,compose,block_path,api)
+    locales = (argv[4],) if len(argv)==9 else LOCALES
+    storage_and_io(config,runtime,block_path,count,lanes=locales)
+    supplier(config,allow_tracking_disabled=argv[0] in ('enable','disable'))
+    with operation_root(config,block_path) as (_fd,anchor):
+        return invoke_maintenance(rendered,argv,config,operation={**anchor,'manual':True})
+
+
+def once(action='run', command=()):
     need(os.geteuid() == 0, 'existing_host_operator_required')
-    need(AUTOMATION_INTEGRATED, 'shared_release_backup_coverage_not_enabled')
-    need(bounded(ENABLED, private=True).strip() == b'catalog-block-refresh-v1', 'timer_not_explicitly_enabled')
-    trusted(STATE, private=True, directory=True)
-    require_backup_window()
+    need(action in ('run', 'enable', 'disable', 'recover', 'manual', 'bind-volume'), 'unknown_catalog_control_action')
+    if action not in ('disable','bind-volume'):
+        trusted(STATE, private=True, directory=True)
+    if action in ('run', 'enable', 'manual'):
+        require_backup_window()
     with contextlib.ExitStack() as held_locks:
         for path in LOCKS:
             held_locks.enter_context(held(path))
-        require_backup_window()
+        if action=='bind-volume':
+            from catalog_operation_fence import initialize_volume
+
+            need(len(command)==2, 'exact_filesystem_uuid_and_root_required')
+            return {'status':'volume_bound','changed':initialize_volume(*command)}
+        if action == 'disable':
+            return {'status':'disabled','changed':set_enabled(False)}
+        if action in ('run', 'enable', 'manual'):
+            require_backup_window()
+        if action == 'run':
+            need(bounded(ENABLED, private=True).strip() == ENABLE_MARKER.strip(), 'timer_not_explicitly_enabled')
+        if action=='recover':
+            verify_data_mount()
         inflight = outstanding_intent()
+        if action == 'recover' and inflight is None:
+            return {'status':'nothing_to_reconcile'}
         if inflight is not None:
-            need(isinstance(inflight.get('operation'), dict), 'catalog_maintenance_inflight_reconciliation_required')
-        active_disk_policy()
+            need(action not in ('enable','manual') and isinstance(inflight.get('operation'), dict),
+                 'catalog_maintenance_inflight_reconciliation_required')
+        if inflight is None:
+            active_disk_policy()
         c, runtime, block_path, compose = config_inputs()
+        if action in ('run','enable','manual') and inflight is None:
+            require_operation_coverage(c,preparing=action=='manual')
         require_data_mount(c, block_path)
-        api, worker = identity(c, block_path)
-        worker_disk_policy(worker)
-        verify_compose(c, compose, block_path, api)
-        baseline = (api['State']['StartedAt'], worker['State']['StartedAt'])
-        state_file = STATE / 'resume.json'
-        stored = read_json(state_file, private=True)
-        need(isinstance(stored, dict), 'invalid_existing_maintenance_state')
-        from catalog_block_refresh_step import mark_overview_registration_gaps, step_dirty_round
-        deadline = time.monotonic() + 90
-        last_guard = None
-        merged_dirty = False
-        supplier_pressure_after_write = False
+        if action=='manual':
+            return manual_once(c,runtime,block_path,compose,command)
         overview_locales = tuple(c.get('overviewLocales', ()))
+
         def checked_registration(lanes):
             require_data_mount(c, block_path, locales=lanes)
             result = {locale:overview_registered(c, block_path, locale) for locale in lanes}
@@ -833,9 +1159,30 @@ def once():
                  'overview_locale_not_registered')
             return result
 
-        registered = checked_registration(LOCALES)
         if inflight is not None:
-            return round_report(recover_dirty_round(inflight,c,block_path,registered))
+            if action!='recover':
+                verify_data_mount()
+            registered = {} if inflight['operation'].get('manual') is True else checked_registration(LOCALES)
+            return recover_operation(inflight,c,block_path,registered)
+        api, worker = identity(c, block_path)
+        worker_disk_policy(worker)
+        rendered = verify_compose(c, compose, block_path, api)
+        baseline = (api['State']['StartedAt'], worker['State']['StartedAt'])
+        stored = read_json(STATE/'resume.json',private=True)
+        need(isinstance(stored, dict), 'invalid_existing_maintenance_state')
+        from catalog_block_refresh_step import mark_overview_registration_gaps, step_dirty_round
+        deadline = time.monotonic() + 90
+        last_guard = None
+        merged_dirty = False
+        supplier_pressure_after_write = False
+        registered = checked_registration(LOCALES)
+        if action == 'enable':
+            from catalog_block_refresh_step import Binding, ScanState
+
+            need(ScanState.from_dict(stored).binding == Binding(c['database'], c['epoch']), 'maintenance_resume_epoch_changed')
+            supplier(c)
+            storage_and_io(c, runtime, block_path, len(LOCALES) * DIRTY_COUNT, lanes=LOCALES)
+            return {'status':'enabled','changed':set_enabled(True),'registered':registered}
         registration_gaps = tuple(locale for locale in overview_locales if not registered[locale])
         if registration_gaps:
             repaired = mark_overview_registration_gaps(stored=stored, database=c['database'], epoch=c['epoch'],
@@ -868,10 +1215,11 @@ def once():
             if time.monotonic() >= deadline:
                 return {'status':'operator_pause'}
             if packed:
-                result = invoke_dirty_round(compose,argv,c,block_path,before,checked_registration)
+                result = invoke_dirty_round(rendered,argv,c,block_path,before,checked_registration)
                 merged_dirty = True
             else:
-                result = invoke_maintenance(compose,argv,c)
+                with operation_root(c,block_path) as (_fd, anchor):
+                    result = invoke_maintenance(rendered,argv,c,operation={**anchor,'retryOverview':argv[4]})
                 after = checked_registration(lanes)
                 if result.get('status') == 'complete':
                     need(after[argv[4]], 'overview_repair_registration_not_proven')
@@ -892,14 +1240,22 @@ def once():
 
 if __name__ == '__main__':
     os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', nargs='?', choices=('run','enable','disable','recover','manual','bind-volume'), default='run')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command and args.action not in ('manual','bind-volume'):
+        parser.error('Unexpected catalog maintenance arguments')
     signal.signal(signal.SIGTERM, interrupt_maintenance)
     try:
-        print(json.dumps(once(), separators=(',', ':')))
+        print(json.dumps(once(args.action,args.command), separators=(',', ':')))
     except MaintenanceInterrupted as error:
         print(json.dumps({'status':'paused','reason':str(error)}, separators=(',', ':')))
         sys.exit(1)
-    except Pause as error:
+    except (Pause, FenceUnavailable) as error:
         print(json.dumps({'status':'paused','reason':str(error)}, separators=(',', ':')))
+        if args.action != 'run':
+            sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.SubprocessError):
         print('{"status":"paused","reason":"configuration_or_control_unavailable"}')
         sys.exit(1)

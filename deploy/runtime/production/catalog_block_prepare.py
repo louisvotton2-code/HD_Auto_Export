@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from catalog_block_startup import BLOCK_ROOT, MIB, SealedCatalog, require, start_catalog_candidate
+from catalog_operation_fence import before_release_mutation
 
 
 GENERATION_SQL = """BEGIN READ ONLY;
@@ -27,6 +28,7 @@ def prepare_catalog_slot(plan, spec, *, database_container, read_command, incumb
     capacity, backup, provider, peer and connection guards via incumbent_guard.
     The ordinary slot-identity checks remain required after this call.
     """
+    before_release_mutation('prepare')
     mount = Path(plan['mountSource'])
     memory_limit = spec['mem_limit']
     match = re.fullmatch(r'([1-9][0-9]{1,4})[mM]', str(memory_limit))

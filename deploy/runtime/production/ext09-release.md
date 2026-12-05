@@ -1,6 +1,6 @@
 # EXT09 单机平滑发布
 
-普通发布不创建全库副本，也不做全库恢复或不断变化的生产表指纹对比。代码审查和 CI 后，在服务器串行构建；新旧 API/web 槽短时共存，数据库、Redis和单worker共享保留，公网 Nginx 不重建。
+普通发布不创建全库副本，也不做全库恢复或不断变化的生产表指纹对比。代码审查和 CI 后在机外构建并校验成品。新旧 API/web 槽短时共存，数据库、Redis 和唯一 worker 共享，公网 Nginx 保持原容器。
 
 ## 部署入口
 
@@ -9,6 +9,8 @@
 `gateway_files()` 保留已有私有媒体、可信代理及限流规则，只换受审槽名，后台冻结仅限其 API 入口。`gateway-reload.py` 先保存旧配置，校验新配置后 graceful reload；失败恢复旧配置。root私有 `/srv/hd-auto/staging/gateway` 为可重建状态源。首次现有proxy容器不重建，只复制配置/资产；未来显式重建时追加 `compose.stable-gateway.yaml` 的宿主挂载。重启已有容器保留其文件层，不把需要重新创建的容器当无状态。
 
 `immutable-assets.py` 合并当前与前一版 Next 静态资源；相同URL不同内容拒绝。旧哈希文件先保留，不能切换后就随旧槽删除。Nginx只为此目录设immutable缓存，不缓存HTML。Next deploymentId识别RSC跨版本；`?dpl`本身不负责选槽。后台静态产物也保存在gateway/admin，不强刷未保存表单。
+
+已部署目录维护的宿主继续使用原发布构建、发布和例行备份三锁。成品接收、迁移、候选准备、切流、回退及定向回收的实际操作器在第一次变更前验证共同持久凭据。切流和回退同时撤掉目录自动维护启用标记。应用、数据库代次、可读文件以及新旧备份和回退入口复验齐备后，再依 [目录块保养](catalog-block-refresh.md) 启用。
 
 ### 官网根域
 
@@ -26,7 +28,7 @@
 
 启用分块读取的候选启动由原 `prepare` 命令自动串行执行。签版镜像、候选实际挂载、数据库代次、外汇回执与完整文件指纹都须匹配已经验真的候选。原操作器继续持发布构建、发布、备份三锁，完成容量、双 I/O、单同步和候选连接门槛后，用 `catalog_block_startup.start_catalog_candidate` 包住原 Compose 启动及就绪验证。启动前由独立、无网络、无密钥、仅挂候选同源只读目录的 512 MiB 容器读取并复核。操作器重新取原保护、确认容器已退出且文件身份未变，然后按原配额启动候选。验证失败，原槽继续接流。验证器没有公开路由或预先请求目录，页缓存是否保留取决于宿主，候选仍须从同一 API 容器的真实回环连接读取仅候选模式开放的启动状态，核对三语事实、当前汇率附件、概览覆盖、首次启动身份、cgroup 峰值和 OOM。仅有磁盘文件验证不放行。现役、热回退和关闭分块的版本继续用原启动链。
 
-维护仅在原生产 Compose 文件集末尾临时追加 `compose.catalog-block-ops.yaml`。用原项目、已复核的数据库和现有应用数据库密码，只执行 `run --no-deps --rm -T catalog-block-ops catalog-block status` 或同一入口的 `enable`、`disable`、`plan`、`plan-dirty`、`refresh`、`refresh-fx`、`refresh-overview`。参数见 [API 运行说明](../../../apps/api/README.md)。维护单次容器复用候选 API 镜像和现有私网，只有该版目录可写，无供应商密钥、媒体或额外端口。现有数据库服务与同步进程无需重启。不对带维护 overlay 的文件集执行整组 `up`。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
+原生产 Compose 文件集末尾追加 `compose.catalog-block-ops.yaml` 供宿主检查。只读 `status` 沿用原一次性入口。写入命令 `enable`、`disable`、`refresh`、`refresh-fx`、`refresh-overview` 统一通过 [受保护的宿主 manual 入口](catalog-block-refresh.md)。`plan` 和 `plan-dirty` 支持同一宿主入口。参数见 [API 运行说明](../../../apps/api/README.md)。维护容器复用候选 API 镜像、现有私网和已核数据库秘密文件，写权限限该版块目录。渲染配置时仅检查脱敏后的挂载、镜像、身份及环境。
 
 执行前沿用宿主操作锁、实际使用率及预计峰值保护，检查独立 I/O、备份租约和同步优先任务。填入已审核的 `CATALOG_BLOCK_MIN_FREE_BYTES` 及当前实际 `FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT`。容器内磁盘检查不能证明宿主 I/O、备份和预计峰值允许；每个维护小批次都服从上述准入与停线。预算计入候选与回退块文件、临时替换文件及其他在途作业。保持单同步进程。
 

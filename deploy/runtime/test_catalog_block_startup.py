@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent/'production'))
 from catalog_block_startup import SealedCatalog, StartupRefused, start_after_verification, start_catalog_candidate, wait_ready
 
 from catalog_block_prepare import prepare_catalog_slot
+from catalog_operation_fence import FenceUnavailable
 
 LIMIT = 640*1024**2
 SEALED = SealedCatalog('a'*40, 'b', 'c', {'en':1024}, {'en':430279}, {'en':{'boundOverview':1024,'boundUsd':1024}},
@@ -88,13 +89,23 @@ class StartupTests(unittest.TestCase):
         database=Mock(return_value='{"database":"db","epoch":"epoch","tracking":true,"quote":null}')
         launch=Mock()
         run=lambda _sealed, **callbacks: callbacks['guarded_identity']()
-        with patch('catalog_block_prepare.start_catalog_candidate',side_effect=run), \
+        with patch('catalog_block_prepare.before_release_mutation'), \
+             patch('catalog_block_prepare.start_catalog_candidate',side_effect=run), \
              self.assertRaisesRegex(StartupRefused,'FX quote changed'):
             prepare_catalog_slot(plan,spec,database_container='pg',read_command=database,
                 incumbent_guard=lambda _:('same',),record=Mock(),launch=launch,
                 candidate_attestation=Mock(),private_health=Mock())
         self.assertIn("f.source='exchange_rate_api'", database.call_args.args[-1])
         launch.assert_not_called()
+
+    def test_inflight_maintenance_leaves_the_incumbent_untouched(self):
+        callback = Mock()
+        with patch('catalog_block_prepare.before_release_mutation',side_effect=FenceUnavailable('in-flight')), \
+             self.assertRaises(FenceUnavailable):
+            prepare_catalog_slot({}, {}, database_container='pg', read_command=callback,
+                incumbent_guard=callback, record=callback, launch=callback,
+                candidate_attestation=callback, private_health=callback)
+        callback.assert_not_called()
 
     def test_no_limit_increase_and_no_oom(self):
         for wrong in ({'limit':LIMIT+1}, {'oom':1},{'peak':LIMIT}):
