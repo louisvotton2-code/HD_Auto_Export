@@ -666,9 +666,16 @@ export async function maintainCatalogBlocks(db:Database,cmd:Command,env:NodeJS.P
   }
 }
 
+export function parseCatalogRetirementCommand(args: readonly string[]) {
+  if (args[0] !== 'status' && args[0] !== 'disable') {
+    throw Error('Retired catalog blocks only support status and disable');
+  }
+  return parseBlockCommand(args);
+}
+
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
-    const cmd=parseBlockCommand(process.argv.slice(2));
+    const cmd=parseCatalogRetirementCommand(process.argv.slice(2));
     const env=readDatabaseEnvironment();
     if(!env.DATABASE_URL)throw Error('Missing database settings');
     const db=createDatabase(env.DATABASE_URL,1);

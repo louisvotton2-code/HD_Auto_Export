@@ -20,51 +20,20 @@ class Slots(unittest.TestCase):
         self.assertEqual(web['environment']['VEHICLE_API_BASE_URL'],'http://api-green:3320')
         self.assertEqual(api['volumes'][-1]['target'],'/run/hd-serving')
         self.assertTrue(value['networks']['default']['external'])
-    def test_catalog_blocks_bind_only_the_selected_api_release(self):
-        config = self.config()
-        database = 'hd_release_' + 'b' * 16
-        config['services']['api']['environment'].update(
-            HD_DATABASE_NAME=database, HD_DEPLOYMENT_ENV='production',
-        )
-        args = dict(release='a' * 40, api_ip='172.20.0.21', web_ip='172.20.0.22',
+    def test_new_slots_reject_inherited_catalog_block_config(self):
+        args = dict(slot='green', release='a' * 40, api_ip='172.20.0.21', web_ip='172.20.0.22',
                     mode_root='/srv/hd-auto/staging/slots/green')
-        options = dict(catalog_block_data_root='/mnt/hd-data/catalog-read-blocks',
-                       catalog_block_max_mib=128, catalog_block_host_spare_mib=384)
-        baseline = m.slot_config(config, slot='green', **args)
-        for slot in ('green', 'blue'):
-            services = m.slot_config(config, slot=slot, **args, **options)['services']
-            api = services[f'api-{slot}']
-            self.assertEqual(api['volumes'][-1], {
-                'type': 'bind', 'source': f"/mnt/hd-data/catalog-read-blocks/{database}/{args['release']}",
-                'target': '/private/catalog-blocks', 'read_only': True,
-                'bind': {'create_host_path': False},
-            })
-            self.assertEqual(api['environment']['PUBLIC_CATALOG_BLOCK_ROOT'], '/private/catalog-blocks')
-            self.assertEqual(api['environment']['PUBLIC_CATALOG_BLOCK_MAX_MIB'], '128')
-            self.assertEqual(api['environment']['PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB'], '384')
-            self.assertEqual(api['environment']['PUBLIC_CATALOG_BLOCK_HOST_SLOTS'], '2')
-            self.assertNotIn('PUBLIC_CATALOG_BLOCK_LOCALES', api['environment'])
-            self.assertNotIn('PUBLIC_CATALOG_BLOCK_ROOT', services[f'web-{slot}']['environment'])
-        self.assertEqual(m.slot_config(config, slot='green', **args), baseline)
-        self.assertNotIn('PUBLIC_CATALOG_BLOCK_ROOT', baseline['services']['api-green']['environment'])
-        one_slot = options | dict(catalog_block_host_slots=1, catalog_block_host_spare_mib=192,
-                                  catalog_block_locales='en,ru')
-        one = m.slot_config(config, slot='green', **args, **one_slot)['services']['api-green']['environment']
-        self.assertEqual(one['PUBLIC_CATALOG_BLOCK_HOST_SLOTS'], '1')
-        self.assertEqual(one['PUBLIC_CATALOG_BLOCK_LOCALES'], 'en,ru')
-        self.assertEqual(one['PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB'], '192')
-        with self.assertRaises(ValueError):
-            m.slot_config(config, slot='green', **args, catalog_block_host_slots=1)
-        for override in ({'catalog_block_max_mib': None}, {'catalog_block_host_spare_mib': 383},
-                         {'catalog_block_data_root': '/'}, {'catalog_block_data_root': '/mnt/../media'},
-                         {'catalog_block_host_slots': 3}, {'catalog_block_locales': 'en, french'},
-                         {'catalog_block_locales': 'en,ru,zh,en'}, {'catalog_block_locales': 'EN'},
-                         {'catalog_block_host_slots': 1, 'catalog_block_host_spare_mib': 191}):
-            with self.subTest(override=override), self.assertRaises(ValueError):
-                m.slot_config(config, slot='green', **args, **(options | override))
-        config['services']['api']['environment']['HD_DATABASE_NAME'] = 'hd_auto'
-        with self.assertRaises(ValueError):
-            m.slot_config(config, slot='green', **args, **options)
+        config = self.config()
+        config['services']['api']['environment']['PUBLIC_CATALOG_BLOCK_ROOT'] = '/private/catalog-blocks'
+        with self.assertRaisesRegex(ValueError, 'retired catalog block settings'):
+            m.slot_config(config, **args)
+        del config['services']['api']['environment']['PUBLIC_CATALOG_BLOCK_ROOT']
+        for mount in ('/old:/private/catalog-blocks:ro', {'type':'bind','source':'/old','target':'/private/catalog-blocks'}):
+            with self.subTest(mount=mount):
+                config['services']['api']['volumes'] = [mount]
+                with self.assertRaisesRegex(ValueError, 'retired catalog block mount'):
+                    m.slot_config(config, **args)
+        self.assertIn('api-green', m.slot_config(self.config(), **args)['services'])
 
     def test_gateway_keeps_public_reads_and_freezes_only_admin_api(self):
         files=m.gateway_files(Path(__file__).parent,web_host='web-green',public_api_host='api-green',admin_api_host='api',freeze_admin=True)

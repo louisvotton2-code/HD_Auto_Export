@@ -10,9 +10,6 @@ import { z } from 'zod';
 import * as pub from '@hd/contracts/public';
 import * as adm from '@hd/contracts/admin';
 import { readConfig, type Config } from './config.js';
-import {blockOverviewQuery,type CatalogBlockTicket} from './external/catalog-block-page.js';
-import { CatalogBlockRuntime } from './external/catalog-block-runtime.js';
-import { registerCatalogBlockStartupRoute } from './external/catalog-block-startup-route.js';
 import { classifyCapacityFailure, createDatabase, type PublicFailureDiagnostic } from './db/index.js';
 import { LoginAccountLimiter } from './login-account-limiter.js';
 import { createAuth, authHeaders, requireStaff, requireTrustedOrigin, staffSignInCredential } from './auth.js';
@@ -40,7 +37,7 @@ import { trimHttpWhitespace } from './media/conditional.js';
 import { ApiError, notFound } from './errors.js';
 import { createVehicleTranslator, type VehicleTranslator } from './vehicles/translation.js';
 import { externalBatchPath, externalBulkVisibilityPath, externalMediaFailurePath, externalOverridesPath, externalTrialPath, registerExternalRoutes } from './external/routes.js';
-import { createPublicCatalogCache, PublicCatalogUnavailableError, type CacheProtocol, type OnCatalogQueued, type CatalogRevisionProof, type PublicBrowseRoute, type PublicCacheReadPhase, type PublicCacheRoute, type PublicCatalogRevision } from './external/public-cache.js';
+import { createPublicCatalogCache, PublicCatalogUnavailableError, type CacheProtocol, type CatalogRevisionProof, type PublicBrowseRoute, type PublicCacheReadPhase, type PublicCacheRoute, type PublicCatalogRevision } from './external/public-cache.js';
 import { createSsrServiceIdentity, SSR_CATALOG_PREFIX, SSR_CATALOG_VERSION_PATH, SsrOriginLimiter } from './ssr-service.js';
 import { MarketPriceService, type MarketReadPhase } from './market-prices/service.js';
 import { SalesVehicleService } from './sales/service.js';
@@ -139,8 +136,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   const staffManagement=new StaffManagement(db,auth);
   const loginAccounts=new LoginAccountLimiter(config.authSecret);
   const mediaStore=new LocalMediaStore(config.mediaRoot);
-  const catalogBlocks=await CatalogBlockRuntime.open(config.externalCatalog ? config.catalogBlocks : undefined);
-  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled,config.publicKeywordTermPostings,catalogBlocks,config.publicLiteralGroups);
+  const inventory=new InventoryService(db,config.externalCatalog,mediaStore,config.publicSeoEnabled,config.publicKeywordTermPostings,config.publicLiteralGroups);
   const marketPrices=new MarketPriceService(db,config.externalCatalog,inventory);
   const sales=new SalesVehicleService(db,config.externalCatalog,config.salesIntegration.siteOrigin);
   const salesGate=salesAccess(config.salesIntegration.tokens);
@@ -326,7 +322,7 @@ export async function buildApp(config:Config=readConfig(), options:{
     return reply.code(problem.status).send({error:{code:problem.code,message:problem.message,...(problem.fields?{fields:problem.fields}:{}),retryable:problem.retryable},meta:{requestId:request.id}});
   });
   app.setNotFoundHandler((request,reply)=>reply.code(404).send({error:{code:'NOT_FOUND',message:'Resource is not available.',retryable:false},meta:{requestId:request.id}}));
-  app.addHook('onClose',async()=>{try{await catalogBlocks?.close();await fullSyncHints.close();await catalogCache.close();}finally{await db.close();}});
+  app.addHook('onClose',async()=>{try{await fullSyncHints.close();await catalogCache.close();}finally{await db.close();}});
   const actor=(request:{id:string}):Actor=>({id:staff.get(request)!.id,requestId:request.id});
   const response=<T>(data:T,request:{id:string})=>({data,meta:{requestId:request.id}});
   app.get(marketPricesPath, { config:{rateLimit:{max:30}}, schema:schema('public','getMarketPrices',{
@@ -371,9 +367,9 @@ export async function buildApp(config:Config=readConfig(), options:{
         request.headers[pub.PUBLIC_BROWSE_CACHE_POLICY_HEADER]===pub.PUBLIC_BROWSE_CACHE_POLICY);
   }
   async function browse<T>(route:PublicBrowseRoute,query:object,request:FastifyRequest,reply:FastifyReply,
-    load:(deadline:number,signal:AbortSignal)=>Promise<{value:T;expiresAt?:number}>,observe?:(phase:PublicCacheReadPhase)=>void,onQueued?:OnCatalogQueued) {
+    load:(deadline:number,signal:AbortSignal)=>Promise<{value:T;expiresAt?:number}>,observe?:(phase:PublicCacheReadPhase)=>void) {
     try {
-      const result=await catalogCache.getBrowseSnapshot(route,{...query,mediaUrlPolicy:mediaRecipeRevision},load,requestSignals.get(request),observe,onQueued);
+      const result=await catalogCache.getBrowseSnapshot(route,{...query,mediaUrlPolicy:mediaRecipeRevision},load,requestSignals.get(request),observe);
       reply.removeHeader(pub.INTERNAL_PUBLIC_CATALOG_CACHE_PROTOCOL_HEADER)
         .header(pub.PUBLIC_BROWSE_CACHE_POLICY_HEADER,pub.PUBLIC_BROWSE_CACHE_POLICY)
         .header(pub.PUBLIC_BROWSE_GENERATION_HEADER,result.generation)
@@ -390,7 +386,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   type CaptureRevision=(revision:PublicCatalogRevision,verifyAfterAdvance?:CatalogRevisionProof)=>void;
   type CatalogLoad<T>=(capture:CaptureRevision,deadline:number,signal:AbortSignal)=>Promise<T>;
   const cached=async<T,Q extends {priceView?:'usd'}>(route:CatalogResourceRoute,query:Q,load:CatalogLoad<T>,request:{id:string},
-    observe?:(phase:PublicCacheReadPhase)=>void,offsetSnapshot=false,protocol:CacheProtocol=cacheProtocol(request),onQueued?:OnCatalogQueued)=>{
+    observe?:(phase:PublicCacheReadPhase)=>void,offsetSnapshot=false,protocol:CacheProtocol=cacheProtocol(request))=>{
     // Keep media addresses from different recipe versions out of old API slots' shared cache entries.
     const key={...query,mediaUrlPolicy:mediaRecipeRevision};
     const source=async(deadline:number,signal:AbortSignal)=>{
@@ -400,7 +396,7 @@ export async function buildApp(config:Config=readConfig(), options:{
       if(!revision)throw new PublicCatalogUnavailableError('revision-read');
       return {value,revision,verifyAfterAdvance};
     };
-    const args=[key,source,query.priceView==='usd',requestSignals.get(request),protocol,observe,onQueued] as const;
+    const args=[key,source,query.priceView==='usd',requestSignals.get(request),protocol,observe] as const;
     if(route==='list'&&offsetSnapshot)return catalogCache.getOffsetListSnapshot(...args);
     return {...await catalogCache.getCatalogSnapshot(route,...args),offsetSnapshot:undefined};
   };
@@ -439,10 +435,7 @@ export async function buildApp(config:Config=readConfig(), options:{
   });
 
   app.get('/health/live',{schema:schema('health','liveness',{response:{200:z.object({status:z.literal('ok')})}})},async()=>({status:'ok' as const}));
-  if(config.externalScale) app.get('/health/catalog-cache',{schema:{hide:true}},async()=>({enabled:config.publicCache.enabled,metrics:catalogCache.metrics(),
-    ...(catalogBlocks?{readBlocks:catalogBlocks.metrics()}:{})}));
-  if(config.deployment.environment==='production' && config.catalogBlocks && config.servingModeFile)
-    registerCatalogBlockStartupRoute(app,()=>serving.mode(),()=>catalogBlocks?.metrics());
+  if(config.externalScale) app.get('/health/catalog-cache',{schema:{hide:true}},async()=>({enabled:config.publicCache.enabled,metrics:catalogCache.metrics()}));
   app.get('/health/serving',{schema:{hide:true}},async()=>serving.status());
   app.get('/health/ready',{schema:schema('health','readiness',{response:{200:z.object({status:z.literal('ready')}),503:z.object({status:z.literal('unavailable')})}})},async(_request,reply)=>{
     try {
@@ -542,35 +535,31 @@ export async function buildApp(config:Config=readConfig(), options:{
       requireCatalogSearch(query);
       const offsetSnapshot = !query.cursor&&!query.pagination&&(!internal||request.headers['x-hd-catalog-offset-snapshot']==='1');
       const keyword=isCatalogTextSearch(query);
-      let claim:(()=>CatalogBlockTicket|undefined)|undefined;
-      const onQueued:OnCatalogQueued|undefined=keyword&&catalogBlocks ? (deadline,signal)=>{
-        claim=catalogBlocks.queueSupplier(query,deadline,signal);
-      }:undefined;
       const advance=keyword?beginCatalogTiming(request,'list')
         :query.projection==='card'?beginCatalogTiming(request,'catalog-page'):undefined;
       if(!query.cursor&&!query.pagination&&browseAllowed(request,internal)) {
         const loaded=await browse('list',query,request,reply,async(deadline,signal)=>{
           let expiresAt:number|undefined;
-          const {data,meta:{requestId:_,...meta}}=await inventory.listPublic(query,request.id,advance,undefined,{deadline,signal,ticket:claim?.(),
+          const {data,meta:{requestId:_,...meta}}=await inventory.listPublic(query,request.id,advance,undefined,{deadline,signal,
             onBackend:pid=>{const timing=catalogReadTimings.get(request);if(timing)timing.backendPid=pid;}},
             value=>{expiresAt=value;});
           advance?.('cache_validate');
           return {value:{data,meta},expiresAt};
-        },advance,onQueued);
+        },advance);
         if (loaded) {
           advance?.('response');
           return {...loaded,meta:{...loaded.meta,requestId:request.id}};
         }
       }
       const {value:loaded,stamp,offsetSnapshot:oneOff}=await cached('list',query,async (capture,deadline,signal)=>{
-        const budget=keyword?{deadline,signal,ticket:claim?.(),onBackend:(pid:number)=>{
+        const budget=keyword?{deadline,signal,onBackend:(pid:number)=>{
           const timing=catalogReadTimings.get(request);
           if(timing)timing.backendPid=pid;
         }}:undefined;
         const {data,meta:{requestId:_,...meta}}=await inventory.listPublic(query,request.id,advance,capture,budget);
         advance?.('cache_validate');
         return {data,meta};
-      },request,advance,offsetSnapshot,cacheProtocol(request),onQueued);
+      },request,advance,offsetSnapshot);
       if(internal&&oneOff)reply.header('X-HD-Catalog-Offset-Snapshot',JSON.stringify(oneOff));
       advance?.('response');
       return {...loaded,meta:{...loaded.meta,requestId:request.id,catalogCache:stamp}};
@@ -599,16 +588,12 @@ export async function buildApp(config:Config=readConfig(), options:{
       :isCatalogTextSearch(query)?beginCatalogTiming(request,'filters'):undefined;
     const timing=catalogReadTimings.get(request);
     const onBackend=timing?(pid:number)=>{timing.backendPid=pid;}:undefined;
-    let promoted:(()=>unknown)|undefined;
-    const onQueued:OnCatalogQueued|undefined=catalogBlocks && blockOverviewQuery(query)
-      ? (_deadline,signal)=>{promoted=catalogBlocks.queueForegroundOnly(signal);} : undefined;
     if(browseAllowed(request,internal)) {
       const data=await browse('filters',query,request,reply,async(deadline,flightSignal)=>{
-        promoted?.();
         const result=await inventory.filterResult(query,advance,{deadline,signal:flightSignal,onBackend});
         advance?.('cache_validate');
         return result;
-      },advance,onQueued);
+      },advance);
       if (data) {
         advance?.('response');
         return response(data,request);
@@ -624,17 +609,15 @@ export async function buildApp(config:Config=readConfig(), options:{
     }
     const {value,stamp}=legacy
       ? await catalogCache.getBoundedVersioned('filters',query,async(deadline,flightSignal)=>{
-        promoted?.();
         const result=await inventory.filterResult(query,advance,{deadline,signal:flightSignal,onBackend});
         advance?.('cache_validate');
         return result;
-      },usd,signal,protocol,advance,onQueued)
+      },usd,signal,protocol,advance)
       : await catalogCache.getFilterSnapshot(query,async(deadline,flightSignal)=>{
-        promoted?.();
         const result=await inventory.filterSnapshot(query,advance,{deadline,signal:flightSignal,onBackend});
         advance?.('cache_validate');
         return result;
-      },usd,signal,protocol,advance,onQueued);
+      },usd,signal,protocol,advance);
     advance?.('response');
     return {data:value,meta:{requestId:request.id,catalogCache:stamp}};
   });

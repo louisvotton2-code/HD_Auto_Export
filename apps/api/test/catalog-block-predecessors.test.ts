@@ -7,7 +7,24 @@ import path from 'node:path';
 import {migrate} from 'drizzle-orm/node-postgres/migrator';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
-import {lockCatalogBlockSources} from '../src/external/catalog-block-page.js';
+import type {PoolClient} from 'pg';
+
+async function lockCatalogBlockSources(connection:PoolClient,remainingMs:number,overview=false) {
+  const timeout=Math.floor(remainingMs);
+  if(!Number.isSafeInteger(timeout) || timeout<=0) return false;
+  try {
+    await connection.query(`SAVEPOINT catalog_block_sources;
+      SET LOCAL statement_timeout='${timeout}ms';
+      LOCK TABLE public.external_catalog_filter,public.external_catalog_search${overview?',public.external_vehicle_extras,public.external_listing_overrides,public.external_catalog':''} IN ACCESS SHARE MODE NOWAIT;
+      RELEASE SAVEPOINT catalog_block_sources`);
+    return true;
+  } catch {
+    // If the second relation was locked exclusively, rollback also releases
+    // the first relation. Recover over the raw client before any budget SELECT.
+    await connection.query('ROLLBACK TO SAVEPOINT catalog_block_sources; RELEASE SAVEPOINT catalog_block_sources');
+    return false;
+  }
+}
 
 test('bounded real ledger reconciles two and three consecutive commits without changing source eligibility',async t=>{
   const url=new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');

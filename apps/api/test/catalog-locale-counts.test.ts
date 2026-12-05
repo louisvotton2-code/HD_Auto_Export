@@ -15,9 +15,6 @@ import { seedSyntheticFx } from '../src/external/fx.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
 import { scopedKeywordIndexDefinitions, scopedKeywordIndexesReady } from '../src/external/keyword-scope-indexes.js';
 import { applyFormalCandidate } from '../src/external/store.js';
-import {BlockCatalog} from '../src/external/catalog-block-engine.js';
-import {decodeBlockRow,type CatalogBlockRow} from '../src/external/catalog-block-files.js';
-import {externalBlockOverview} from '../src/external/catalog.js';
 import { InventoryService } from '../src/vehicles/service.js';
 
 const listingQuery = (locale: Locale, options: Record<string, unknown> = {}) => PublicVehicleQuerySchema.parse({
@@ -119,64 +116,6 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
   await t.test('backfills all seven eligible masks and ignores mask zero and inactive rows', async () => {
     assert.deepEqual(await buckets(), [1, 1, 1, 1, 1, 1, 1]);
     await compareTotals([4, 4, 4]);
-  });
-
-  await t.test('final dimension overview matches ordinary supplier projections and resolves current language brand labels',async()=>{
-    const rollback=new Error('restore cohort fixture');
-    await assert.rejects(db.transaction(async tx=>{
-      const owned:string[]=[];
-      for(let i=0;i<30;i++) {
-        const {listingId}=await apply(tx,1500+i,1,'70.01');owned.push(listingId);
-      }
-      const word='cohort phrase';
-      await tx.query("DELETE FROM external_vehicle_extras WHERE listing_id=ANY($1::uuid[])",[owned]);
-      await tx.query(`UPDATE external_catalog_filter f SET make_id=CASE WHEN k.i<=16 THEN 'test-a' ELSE 'test-b' END,
-          model_id=CASE WHEN k.i<=16 THEN 'model-a' ELSE 'model-b' END,
-          model_year=2020,drivetrain=CASE WHEN k.i%2=0 THEN 'awd' ELSE NULL END,
-          trim_id=CASE WHEN k.i%4=0 THEN 't' ELSE NULL END,
-          generation_id=CASE WHEN k.i%3=0 THEN 'g' ELSE NULL END
-        FROM unnest($1::uuid[]) WITH ORDINALITY k(id,i) WHERE f.listing_id=k.id`,[owned]);
-      await tx.query(`UPDATE external_catalog_search s SET title_text=CASE WHEN k.i<=20 THEN $2 ELSE 'different' END,
-          make_label=CASE WHEN k.i<=16 THEN 'A authority' ELSE 'B authority' END
-        FROM unnest($1::uuid[]) WITH ORDINALITY k(id,i) WHERE s.listing_id=k.id`,[owned,word]);
-      const compare=async(locale:Locale,expected:'hit'|'miss',total:number)=>{
-        const {rows:[evidence]}=await tx.query<{usable:boolean;rows:CatalogBlockRow[]}>(
-          'SELECT usable,rows FROM public.catalog_block_current_members($1,$2::uuid[])',[locale,owned]);
-        assert.equal(evidence!.usable,true);
-        const rows=evidence!.rows.map(decodeBlockRow);
-        const store=new BlockCatalog({maxBytes:8*1024*1024,maxBuildBytes:8*1024*1024});
-        const meta={locale,epoch:'test',policy:'test',key:'first',version:'1',rows:rows.length};
-        assert.equal(store.put(meta,rows).status,'stored');
-        const q=listingQuery(locale,{q:word});
-        const result=store.query({...meta,blocks:[meta]},q,{needle:word,fx:null,limit:0,offset:0,
-          deadlineMs:performance.now()+1000,overview:true});
-        assert.ok(result.status==='hit'&&result.overview);
-        assert.equal(result.total,total);
-        const actual=await externalBlockOverview(tx,locale,total,result.overview);
-        const fallback=await externalFacets(tx,PublicFilterQuerySchema.parse({locale,catalog:'curated',view:'localized',q:word,projection:'overview'}));
-        assert.equal(fallback.find(row=>row.kind==='total')?.count,total);
-        if(expected==='miss'){assert.equal(actual,undefined);return;}
-        assert.ok(actual);
-        const sort=(a:typeof fallback)=>[...a].sort((a,b)=>JSON.stringify([a.kind,a.id]).localeCompare(JSON.stringify([b.kind,b.id])));
-        assert.deepEqual(sort(actual),sort(fallback));
-        return result.overview;
-      };
-      for(const locale of ['zh','en','ru'] as const)await compare(locale,'hit',20);
-      await tx.query('UPDATE external_catalog_filter SET price_cny=81 WHERE listing_id=$1',[owned[0]]);
-      const axes=await compare('en','hit',20);
-      const winner=axes!.makes.find(m=>m.id==='test-a')!.winner;
-      await tx.query("UPDATE external_catalog_search SET make_label=NULL WHERE listing_id=$1 AND locale='en'",[winner]);
-      await compare('en','miss',20);
-      await tx.query("UPDATE external_catalog_search SET make_label='A restored' WHERE listing_id=$1 AND locale='en'",[winner]);
-      await compare('en','hit',20);
-      await tx.query("DELETE FROM external_catalog_search WHERE locale='zh' AND listing_id=$1",[owned[0]]);
-      await compare('zh','hit',19);await compare('ru','hit',20);
-      await tx.query("UPDATE external_catalog_filter SET active=false WHERE listing_id=$1",[owned[0]]);
-      await compare('ru','hit',19);
-      await tx.query("UPDATE external_catalog_filter SET active=true,drivetrain='rwd',generation_id=NULL WHERE listing_id=$1",[owned[0]]);
-      await compare('ru','hit',20);
-      throw rollback;
-    }),e=>e===rollback);
   });
 
   await t.test('uses bounded totals for exact pagination and preserves search, USD ranges and sorting', async () => {

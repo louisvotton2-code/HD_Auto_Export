@@ -70,7 +70,6 @@ async function readHomepageRevisions(db: DatabaseReader): Promise<HomepageRevisi
 export type PublicCacheRoute = 'list' | 'filters' | 'detail' | 'home';
 export type PublicBrowseRoute = Exclude<PublicCacheRoute,'detail'>;
 export type PublicCacheReadPhase = 'cache_revision' | 'cache_lookup' | 'origin_queue' | 'origin_shared';
-export type OnCatalogQueued = (deadline:number, flightSignal:AbortSignal) => void;
 type CacheReadObserver = (phase: PublicCacheReadPhase) => void;
 export type PublicCatalogCacheOptions = {
   namespace: string; redis?: RedisPublicCacheOptions; ttlMs?: number; maxConcurrentLoads?: number; maxConcurrentRevisionReads?: number;
@@ -305,8 +304,8 @@ export class PublicCatalogCache {
   private async load<T>(route: PublicCacheRoute, input: string, key: string, revision: PublicCatalogRevision,
     load: (revision: PublicCatalogRevision, deadline: number, signal: AbortSignal) => Promise<PublicSnapshot<T>>,
     usd: boolean, scope: StorageScope, protocol: StorageProtocol, deadline: number, signal:AbortSignal,
-    refreshOffsetOnAdvance: boolean, onQueued?:OnCatalogQueued): Promise<LoadedEnvelope> {
-    await this.acquireLoad(deadline,signal,onQueued);
+    refreshOffsetOnAdvance: boolean): Promise<LoadedEnvelope> {
+    await this.acquireLoad(deadline,signal);
     try {
       const readSource = (observed: PublicCatalogRevision) => {
         if(signal.aborted)throw interrupted(signal);
@@ -399,7 +398,7 @@ export class PublicCatalogCache {
       return loaded;
     } finally { this.releaseLoad(); }
   }
-  private async acquireLoad(deadline:number,signal:AbortSignal,onQueued?:OnCatalogQueued) {
+  private async acquireLoad(deadline:number,signal:AbortSignal) {
     if(this.closed)throw unavailable('closed');
     if(signal.aborted)throw interrupted(signal);
     if(performance.now()>=deadline)throw unavailable('deadline');
@@ -414,8 +413,6 @@ export class PublicCatalogCache {
       const waiting={resolve,reject,timer:setTimeout(abort,Math.max(1,deadline-performance.now()))};
       this.queue.push(waiting);this.values.queuedLoads++;
       signal.addEventListener('abort',abort,{once:true});
-      // Only the admitted flight owner may prepare work during its FIFO wait.
-      try { onQueued?.(deadline,signal); } catch { /* Preparation is optional. */ }
     });}finally{signal.removeEventListener('abort',abort);}
   }
   private releaseLoad() {
@@ -430,13 +427,13 @@ export class PublicCatalogCache {
     return this.getBoundedVersioned(route,normalizedInput,async()=>({value:await load()}),usd,signal,protocol);
   }
   async getBoundedVersioned<T>(route: PublicCacheRoute, normalizedInput: unknown, load: (deadline:number,signal:AbortSignal) => Promise<PublicSourceResult<T>>,
-    usd = false, signal?: AbortSignal, protocol:CacheProtocol=1, observe?:CacheReadObserver,onQueued?:OnCatalogQueued) {
-    const result = await this.read(route,normalizedInput,async (revision,deadline,flightSignal)=>({...await load(deadline,flightSignal),revision}),usd,'catalog',protocol,signal,observe,false,onQueued);
+    usd = false, signal?: AbortSignal, protocol:CacheProtocol=1, observe?: CacheReadObserver) {
+    const result = await this.read(route,normalizedInput,async (revision,deadline,flightSignal)=>({...await load(deadline,flightSignal),revision}),usd,'catalog',protocol,signal,observe);
     return {value:result.value,stamp:this.stamp(result.revision,usd,'catalog',protocol,result.expiresAt)};
   }
   async getCatalogSnapshot<T>(route: Exclude<PublicCacheRoute,'filters'>, normalizedInput: unknown,
-    load: (deadline:number,signal:AbortSignal) => Promise<PublicSnapshot<T>>, usd = false, signal?: AbortSignal, protocol:CacheProtocol=1, observe?:CacheReadObserver, onQueued?:OnCatalogQueued) {
-    const result = await this.read(route,normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'catalog',protocol,signal,observe,false,onQueued);
+    load: (deadline:number,signal:AbortSignal) => Promise<PublicSnapshot<T>>, usd = false, signal?: AbortSignal, protocol:CacheProtocol=1, observe?:CacheReadObserver) {
+    const result = await this.read(route,normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'catalog',protocol,signal,observe);
     return {value:result.value,stamp:this.stamp(result.revision,usd,'catalog',protocol,result.expiresAt)};
   }
   async getPreciseHomepage<T extends HomepageValue>(locale:Locale,mediaPolicy:string,
@@ -458,31 +455,31 @@ export class PublicCatalogCache {
       filters:scoped('filters',result.value.filtersDigest)}};
   }
   async getOffsetListSnapshot<T>(normalizedInput: unknown, load: (deadline:number,signal:AbortSignal) => Promise<PublicSnapshot<T>>, usd = false,
-    signal?: AbortSignal, protocol: CacheProtocol=1, observe?: CacheReadObserver, onQueued?:OnCatalogQueued) {
-    const result = await this.read('list',normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'catalog',protocol,signal,observe,true,onQueued);
+    signal?: AbortSignal, protocol: CacheProtocol=1, observe?: CacheReadObserver) {
+    const result = await this.read('list',normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'catalog',protocol,signal,observe,true);
     const stamp=this.stamp(result.revision,usd,'catalog',protocol,result.expiresAt);
     return {value:result.value,stamp:result.snapshotOnly?undefined:stamp,offsetSnapshot:result.snapshotOnly?stamp:undefined};
   }
   async getFilterSnapshot<T>(normalizedInput: unknown, load: (deadline:number,signal:AbortSignal) => Promise<PublicSnapshot<T>>, usd = false, signal?: AbortSignal,
-    protocol:CacheProtocol=1, observe?:CacheReadObserver,onQueued?:OnCatalogQueued) {
-    const result = await this.read('filters',normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'filters',protocol,signal,observe,false,onQueued);
+    protocol:CacheProtocol=1, observe?: CacheReadObserver) {
+    const result = await this.read('filters',normalizedInput,(_,deadline,flightSignal)=>load(deadline,flightSignal),usd,'filters',protocol,signal,observe);
     if (result.snapshotOnly && result.expiresAt <= this.now()) throw unavailable('expired');
     return { value: result.value, stamp: result.snapshotOnly ? undefined : this.stamp(result.revision,usd,'filters',protocol,result.expiresAt) };
   }
   async getBrowseSnapshot<T>(route:PublicBrowseRoute, input:unknown,
-    load:(deadline:number,signal:AbortSignal)=>Promise<PublicSourceResult<T>>, signal?:AbortSignal, observe?:CacheReadObserver, onQueued?:OnCatalogQueued) {
+    load:(deadline:number,signal:AbortSignal)=>Promise<PublicSourceResult<T>>, signal?:AbortSignal, observe?:CacheReadObserver) {
     const result=await this.read(route,input,async(revision,deadline,flightSignal)=>{
       const source=await load(deadline,flightSignal);
       const generatedAt=this.now();
       return {revision,value:{value:source.value,generatedAt},
         expiresAt:Math.min(generatedAt+PUBLIC_BROWSE_CACHE_MAX_TTL_MS,source.expiresAt??Infinity)};
-    },false,'browse',4,signal,observe,false,onQueued);
+    },false,'browse',4,signal,observe);
     this.assertBrowseFence(result.revision.browseFence);
     return {value:result.value.value,generation:this.browseGeneration(result.revision),
       generatedAt:new Date(result.value.generatedAt).toISOString(),expiresAt:new Date(result.expiresAt).toISOString()};
   }
   private async read<T>(route: PublicCacheRoute, normalizedInput: unknown, load: (revision: PublicCatalogRevision, deadline: number, signal: AbortSignal) => Promise<PublicSnapshot<T>>,
-    usd: boolean, scope: StorageScope, protocol: StorageProtocol, signal?: AbortSignal, observe?: CacheReadObserver, offsetList = false, onQueued?:OnCatalogQueued) {
+    usd: boolean, scope: StorageScope, protocol: StorageProtocol, signal?: AbortSignal, observe?: CacheReadObserver, offsetList = false) {
     const deadline=performance.now()+this.timeoutMs;
     if (this.closed) throw unavailable('closed');
     if (!['list', 'filters', 'detail', 'home'].includes(route)) throw unavailable('invalid-input');
@@ -507,7 +504,7 @@ export class PublicCatalogCache {
         observe?.(flight ? 'origin_shared' : 'origin_queue');
         if (!flight) {
           const controller=new AbortController();
-          flight={promise:this.load(route,input,key,revision,load,usd,scope,protocol,deadline,controller.signal,refreshOffset,onQueued),controller,waiters:0};
+          flight={promise:this.load(route,input,key,revision,load,usd,scope,protocol,deadline,controller.signal,refreshOffset),controller,waiters:0};
           this.flights.set(flightKey, flight);
           const own=flight;
           void own.promise.finally(() => { if (this.flights.get(flightKey) === own) this.flights.delete(flightKey); }).catch(() => {});

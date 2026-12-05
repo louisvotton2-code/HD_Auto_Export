@@ -25,9 +25,8 @@ import {emptyLocalization,syncLocalization,applyLocalizationInput,projectDisplay
 import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
-import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalBlockOverview, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
 import { literalCountCoversFacts, readLiteralCoverage } from '../external/catalog-literal-coverage.js';
-import { blockOverviewQuery, lockCatalogBlockSources, readCatalogBlockPage, supportsCatalogBlockPage, type CatalogBlockReader, type CatalogBlockTicket } from '../external/catalog-block-page.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -447,8 +446,8 @@ async function observeCatalogRevision(tx:PoolClient,priceView:'usd'|undefined,ca
   return revision;
 }
 export type HomeModelFilterPhase = 'database'|'revision'|'home_scope'|'staff_facets'|'supplier_facets'|SupplierFacetPhase|'result';
-type FilterReadBudget = {deadline:number; signal?:AbortSignal; ticket?:CatalogBlockTicket; onBackend?:(pid:number)=>void};
-export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_blocks'|'supplier_block_cards'|'supplier_block_fallback'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
+type FilterReadBudget = {deadline:number; signal?:AbortSignal; onBackend?:(pid:number)=>void};
+export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
 // These short indexed catalog queries should spend their budget on data, not LLVM compilation.
 // The catalog's origin queue already limits concurrent reads. Keep each read
 // within one database worker so cold aggregate queries do not multiply that load.
@@ -529,7 +528,7 @@ export class InventoryService {
     return cards;
   }
 
-  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false, private catalogBlocks?:CatalogBlockReader, private publicLiteralGroups=false) {}
+  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false, private publicLiteralGroups=false) {}
 
   async getTranslationBundle(id:string,actor:Actor) {
     return this.db.transaction(async tx=>{
@@ -982,17 +981,9 @@ export class InventoryService {
   async listPublic(query:PublicVehicleQuery,requestId:string,phase?: (phase:PublicListReadPhase)=>void,captureRevision?:CatalogRevisionObserver,
     budget?:FilterReadBudget,captureFxExpiry?:(expiresAt:number|undefined)=>void) {
     phase?.('database');
-    const eligible=this.externalCatalog && this.catalogBlocks && budget && supportsCatalogBlockPage(query);
-    // Reserve before the first await, including while waiting for a connection or checking staff stock.
-    const selectionDone=eligible ? this.catalogBlocks?.reserveForeground?.() : undefined;
     return this.db.transaction(async connection=>{
       if(budget)remainingFilterTime(budget);
       await connection.query(catalogReadTransaction);
-      // A bounded client's timeout probe is itself a SELECT. Lock before
-      // constructing the first snapshot, including revision and FX reads.
-      const blockReader=eligible && await lockCatalogBlockSources(connection,remainingFilterTime(budget!)) ? this.catalogBlocks : undefined;
-      if (!blockReader) selectionDone?.();
-      if(budget)remainingFilterTime(budget);
       const tx=budget?boundedReadClient(connection,budget):connection;
       phase?.('revision');
       const observedRevision=captureRevision?await observeCatalogRevision(tx,query.priceView,captureRevision):null;
@@ -1057,63 +1048,38 @@ export class InventoryService {
       if(includeExternal) {
         const supplierOffset=cursor?0:Math.max(0,offset-staffTotal);
         const supplierLimit=limit-items.length;
-        let blockPage:Awaited<ReturnType<typeof readCatalogBlockPage>>;
-        if(blockReader && budget && (query.priceView!=='usd' || quote?.rates.CNY)) {
-          phase?.('supplier_blocks');
-          // A failed optional SQL read (e.g. an unavailable manifest) aborts a
-          // PostgreSQL transaction until rolled back. Preserve this snapshot and
-          // the original deadline when returning to the authoritative read.
-          remainingFilterTime(budget);
-          await connection.query('SAVEPOINT catalog_blocks_read');
-          try {
-            blockPage=await readCatalogBlockPage(blockReader,{
-              tx,query,quote,offset:supplierOffset,limit:supplierLimit,remainingMs:remainingFilterTime(budget),signal:budget.signal,ticket:budget.ticket,onSelectionDone:selectionDone,
-            },time,()=>phase?.('supplier_block_cards'));
-          } catch {
-            await connection.query('ROLLBACK TO SAVEPOINT catalog_blocks_read');
-          }
-          await connection.query('RELEASE SAVEPOINT catalog_blocks_read');
-          remainingFilterTime(budget);
-          if(!blockPage)phase?.('supplier_block_fallback');
+        phase?.('supplier_capabilities');
+        const indexedHan=await preferIndexedHanPair(tx,query);
+        const countMode=indexedHan?'legacy':await externalKeywordMatchMode(tx,query,'count');
+        const term=this.publicKeywordTermPostings?await readRegisteredKeywordTerm(tx,query,countMode):undefined;
+        const coverage=this.publicLiteralGroups && term?.total===undefined?await readLiteralCoverage(tx,query):undefined;
+        // Only full language membership proves that a universal literal can
+        // be dropped before applying the remaining structured filters.
+        const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
+        const supplierQuery=coversScope?{...query,q:undefined}:query;
+        const sourceMode=coversScope?'legacy':countMode;
+        const supplierHan=!coversScope && indexedHan;
+        const supplierTerm=coversScope?undefined:term;
+        const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
+        const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
+        let knownCount=checkedCount??supplierTerm?.total;
+        if(!countWithSearchPage && knownCount===undefined) {
+          phase?.('supplier_count');
+          knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
         }
-        if(blockPage) {
-          externalTotal=blockPage.total;
-          items.push(...blockPage.items);
-          anchors.push(...blockPage.anchors.map(after=>({stream:'external' as const,after})));
-        } else {
-          phase?.('supplier_capabilities');
-          const indexedHan=await preferIndexedHanPair(tx,query);
-          const countMode=indexedHan?'legacy':await externalKeywordMatchMode(tx,query,'count');
-          const term=this.publicKeywordTermPostings?await readRegisteredKeywordTerm(tx,query,countMode):undefined;
-          const coverage=this.publicLiteralGroups && term?.total===undefined?await readLiteralCoverage(tx,query):undefined;
-          // Only full language membership proves that a universal literal can
-          // be dropped before applying the remaining structured filters.
-          const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
-          const supplierQuery=coversScope?{...query,q:undefined}:query;
-          const sourceMode=coversScope?'legacy':countMode;
-          const supplierHan=!coversScope && indexedHan;
-          const supplierTerm=coversScope?undefined:term;
-          const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
-          const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
-          let knownCount=checkedCount??supplierTerm?.total;
-          if(!countWithSearchPage && knownCount===undefined) {
-            phase?.('supplier_count');
-            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
-          }
-          if(knownCount!==0 && supplierLimit>0) {
-            phase?.('supplier_page');
-            const page=await listExternalPage(tx,supplierQuery,supplierLimit,supplierOffset,time,
-              cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
-            items.push(...page.items);
-            anchors.push(...page.anchors.map(after=>({stream:'external' as const,after})));
-            knownCount=page.total??knownCount;
-          }
-          if(knownCount===undefined) {
-            phase?.('supplier_count');
-            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
-          }
-          externalTotal=knownCount;
+        if(knownCount!==0 && supplierLimit>0) {
+          phase?.('supplier_page');
+          const page=await listExternalPage(tx,supplierQuery,supplierLimit,supplierOffset,time,
+            cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
+          items.push(...page.items);
+          anchors.push(...page.anchors.map(after=>({stream:'external' as const,after})));
+          knownCount=page.total??knownCount;
         }
+        if(knownCount===undefined) {
+          phase?.('supplier_count');
+          knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+        }
+        externalTotal=knownCount;
       }
       phase?.('result');
       const total=staffTotal+externalTotal;
@@ -1131,7 +1097,7 @@ export class InventoryService {
     }).catch(error=>{
       if(budget)throwBoundedReadError(error);
       throw error;
-    }).finally(selectionDone);
+    });
   }
   private async verifyOffsetPage(query:PublicVehicleQuery,items:readonly (PublicVehicle|PublicVehicleCard)[],budget:FilterReadBudget) {
     return this.db.transaction(async connection=>{
@@ -1165,57 +1131,38 @@ export class InventoryService {
   }
 
   async filterResult(query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,budget?:FilterReadBudget) {
-    return this.filterRead(query,phase,budget,(tx,refresh,overview)=>this.readFilters(tx,query,phase,refresh,overview));
+    return this.filterRead(phase,budget,(tx,refresh)=>this.readFilters(tx,query,phase,refresh));
   }
 
   async filterSnapshot(query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,budget?:FilterReadBudget) {
-    return this.filterRead(query,phase,budget,async(tx,refresh,overview)=>{
+    return this.filterRead(phase,budget,async(tx,refresh)=>{
       phase?.('revision');
       const revision = await readPublicCatalogRevision({pool:tx},query.priceView==='usd','filters');
-      return { revision, ...await this.readFilters(tx,query,phase,refresh,overview) };
+      return { revision, ...await this.readFilters(tx,query,phase,refresh) };
     });
   }
 
-  private async filterRead<T>(query:PublicFilterQuery,phase:((phase:HomeModelFilterPhase)=>void)|undefined,budget:FilterReadBudget|undefined,
-    read:(tx:PoolClient,refresh?:()=>Promise<void>,overview?:()=>Promise<CatalogFacetRow[]|undefined>)=>Promise<T>) {
+  private async filterRead<T>(phase:((phase:HomeModelFilterPhase)=>void)|undefined,budget:FilterReadBudget|undefined,
+    read:(tx:PoolClient,refresh?:()=>Promise<void>)=>Promise<T>) {
     phase?.('database');
-    const reader=this.externalCatalog && budget ? this.catalogBlocks : undefined;
-    const request=reader && blockOverviewQuery(query);
-    const selectionDone=request ? reader?.reserveForeground?.() : undefined;
     try {
       return await this.db.transaction(async tx=>{
         if(budget)remainingFilterTime(budget);
         await tx.query(catalogReadTransaction);
         if(!budget)return read(tx);
-        const locked=request&&await lockCatalogBlockSources(tx,remainingFilterTime(budget),true);
-        if (!locked) selectionDone?.();
         const pid=await boundFilterStatement(tx,budget);
         budget.onBackend?.(pid);
-        const overview=locked&&reader&&request?async()=>{
-          await tx.query('SAVEPOINT catalog_overview');
-          try {
-            const bounded=boundedReadClient(tx,budget);
-            const proof=await reader.selectSupplier({tx:bounded,query:request,quote:null,offset:0,limit:0,
-              remainingMs:remainingFilterTime(budget),signal:budget.signal,overview:true}).finally(selectionDone);
-            if('ids' in proof&&proof.overview)return await externalBlockOverview(bounded,query.locale,proof.total,proof.overview);
-          } catch {
-            await tx.query('ROLLBACK TO SAVEPOINT catalog_overview');
-          } finally {
-            await tx.query('RELEASE SAVEPOINT catalog_overview');
-          }
-        }:undefined;
-        const result=await read(tx,async()=>{await boundFilterStatement(tx,budget);},overview);
+        const result=await read(tx,async()=>{await boundFilterStatement(tx,budget);});
         remainingFilterTime(budget);
         return result;
       });
     } catch(error) {
       if(budget)throwBoundedReadError(error);
       throw error;
-    } finally { selectionDone?.(); }
+    }
   }
 
-  private async readFilters(tx: PoolClient, query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,refresh?:()=>Promise<void>,
-    overview?:()=>Promise<CatalogFacetRow[]|undefined>) {
+  private async readFilters(tx: PoolClient, query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,refresh?:()=>Promise<void>) {
     const homeModels=query.projection==='home-models';
     const needsQuote=query.priceView==='usd'&&!homeModels;
     if(needsQuote) phase?.('revision');
@@ -1235,13 +1182,7 @@ export class InventoryService {
     if(includeExternal) {
       phase?.('supplier_facets');
       await refresh?.();
-      if(overview)phase?.('supplier_block_overview');
-      const verified=await overview?.();
-      if(overview&&!verified){
-        phase?.('supplier_facets');
-        await refresh?.();
-      }
-      external=verified??await externalFacets(tx,query,quote,scope?.pairs,phase,refresh);
+      external=await externalFacets(tx,query,quote,scope?.pairs,phase,refresh);
     }
     phase?.('result');
     const expiresAt=Math.min(scope?.expiresAt??Infinity,quote?Date.parse(quote.expiresAt):Infinity);

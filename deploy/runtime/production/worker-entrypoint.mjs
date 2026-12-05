@@ -56,8 +56,8 @@ export function workerEnvironment(input, password, uid = process.getuid?.()) {
 
 export function workerInvocation(args) {
   if (args[0] === 'catalog-block') {
-    if (!['status', 'enable', 'disable', 'plan', 'plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview', 'refresh-dirty-round'].includes(args[1])) {
-      throw new Error('Catalog blocks require an explicit maintenance command');
+    if (!['status', 'disable'].includes(args[1])) {
+      throw new Error('Retired catalog blocks only support status and disable');
     }
     // This fixed program validates the full operation shape and bounds.
     return {argv: ['dist/external/catalog-block-maintenance.js', ...args.slice(1)], formalFx: false, fullSync: false, catalogBlocks: true};

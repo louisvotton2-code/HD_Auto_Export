@@ -199,20 +199,12 @@ test('catalog-block maintenance is a fixed program with its own private one-shot
     assert.throws(() => checkWorkerMode(env, op));
   }
   assert.throws(() => checkWorkerMode(profile, workerInvocation(['full-sync', 'serve'])));
-  const range = ['--expected-epoch', 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-    '--locale', 'ru', '--start-bucket', '5', '--count', '2'];
-  for (const command of ['plan-dirty', 'refresh-fx', 'refresh-overview']) {
-    const fixed = workerInvocation(['catalog-block', command, ...range]);
-    assert.deepEqual(fixed.argv, ['dist/external/catalog-block-maintenance.js', command, ...range]);
-    assert.doesNotThrow(() => checkWorkerMode(profile, fixed));
-    assert.throws(() => checkWorkerMode({}, fixed));
+  const epoch = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  assert.deepEqual(workerInvocation(['catalog-block','disable','--expected-epoch',epoch]).argv,
+    ['dist/external/catalog-block-maintenance.js','disable','--expected-epoch',epoch]);
+  for (const command of ['enable','plan','plan-dirty','refresh','refresh-fx','refresh-dirty','refresh-overview','refresh-dirty-round']) {
+    assert.throws(() => workerInvocation(['catalog-block',command,'--expected-epoch',epoch]), /only support status and disable/);
   }
-  const round = workerInvocation(['catalog-block', 'refresh-dirty-round', '--expected-epoch', range[1],
-    '--lanes', 'en:0,ru:15,zh:1', '--count', '32']);
-  assert.deepEqual(round.argv, ['dist/external/catalog-block-maintenance.js', 'refresh-dirty-round',
-    '--expected-epoch', range[1], '--lanes', 'en:0,ru:15,zh:1', '--count', '32']);
-  assert.doesNotThrow(() => checkWorkerMode(profile, round));
-  assert.throws(() => checkWorkerMode({}, round));
   assert.throws(() => workerInvocation(['catalog-block', 'fx-refresh']));
   assert.throws(() => workerInvocation(['catalog-block', 'dist/main.js']));
 });
