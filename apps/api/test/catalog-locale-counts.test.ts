@@ -10,11 +10,14 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import type { PoolClient } from 'pg';
 import { createDatabase, type Database } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { countExternal, preferIndexedHanPair } from '../src/external/catalog.js';
+import { countExternal, externalFacets, externalKeywordMatchMode, externalListReadPlan, listExternalPage, preferIndexedHanPair } from '../src/external/catalog.js';
 import { seedSyntheticFx } from '../src/external/fx.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
 import { scopedKeywordIndexDefinitions, scopedKeywordIndexesReady } from '../src/external/keyword-scope-indexes.js';
 import { applyFormalCandidate } from '../src/external/store.js';
+import {BlockCatalog} from '../src/external/catalog-block-engine.js';
+import {decodeBlockRow,type CatalogBlockRow} from '../src/external/catalog-block-files.js';
+import {externalBlockOverview} from '../src/external/catalog.js';
 import { InventoryService } from '../src/vehicles/service.js';
 
 const listingQuery = (locale: Locale, options: Record<string, unknown> = {}) => PublicVehicleQuerySchema.parse({
@@ -118,6 +121,64 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     await compareTotals([4, 4, 4]);
   });
 
+  await t.test('final dimension overview matches ordinary supplier projections and resolves current language brand labels',async()=>{
+    const rollback=new Error('restore cohort fixture');
+    await assert.rejects(db.transaction(async tx=>{
+      const owned:string[]=[];
+      for(let i=0;i<30;i++) {
+        const {listingId}=await apply(tx,1500+i,1,'70.01');owned.push(listingId);
+      }
+      const word='cohort phrase';
+      await tx.query("DELETE FROM external_vehicle_extras WHERE listing_id=ANY($1::uuid[])",[owned]);
+      await tx.query(`UPDATE external_catalog_filter f SET make_id=CASE WHEN k.i<=16 THEN 'test-a' ELSE 'test-b' END,
+          model_id=CASE WHEN k.i<=16 THEN 'model-a' ELSE 'model-b' END,
+          model_year=2020,drivetrain=CASE WHEN k.i%2=0 THEN 'awd' ELSE NULL END,
+          trim_id=CASE WHEN k.i%4=0 THEN 't' ELSE NULL END,
+          generation_id=CASE WHEN k.i%3=0 THEN 'g' ELSE NULL END
+        FROM unnest($1::uuid[]) WITH ORDINALITY k(id,i) WHERE f.listing_id=k.id`,[owned]);
+      await tx.query(`UPDATE external_catalog_search s SET title_text=CASE WHEN k.i<=20 THEN $2 ELSE 'different' END,
+          make_label=CASE WHEN k.i<=16 THEN 'A authority' ELSE 'B authority' END
+        FROM unnest($1::uuid[]) WITH ORDINALITY k(id,i) WHERE s.listing_id=k.id`,[owned,word]);
+      const compare=async(locale:Locale,expected:'hit'|'miss',total:number)=>{
+        const {rows:[evidence]}=await tx.query<{usable:boolean;rows:CatalogBlockRow[]}>(
+          'SELECT usable,rows FROM public.catalog_block_current_members($1,$2::uuid[])',[locale,owned]);
+        assert.equal(evidence!.usable,true);
+        const rows=evidence!.rows.map(decodeBlockRow);
+        const store=new BlockCatalog({maxBytes:8*1024*1024,maxBuildBytes:8*1024*1024});
+        const meta={locale,epoch:'test',policy:'test',key:'first',version:'1',rows:rows.length};
+        assert.equal(store.put(meta,rows).status,'stored');
+        const q=listingQuery(locale,{q:word});
+        const result=store.query({...meta,blocks:[meta]},q,{needle:word,fx:null,limit:0,offset:0,
+          deadlineMs:performance.now()+1000,overview:true});
+        assert.ok(result.status==='hit'&&result.overview);
+        assert.equal(result.total,total);
+        const actual=await externalBlockOverview(tx,locale,total,result.overview);
+        const fallback=await externalFacets(tx,PublicFilterQuerySchema.parse({locale,catalog:'curated',view:'localized',q:word,projection:'overview'}));
+        assert.equal(fallback.find(row=>row.kind==='total')?.count,total);
+        if(expected==='miss'){assert.equal(actual,undefined);return;}
+        assert.ok(actual);
+        const sort=(a:typeof fallback)=>[...a].sort((a,b)=>JSON.stringify([a.kind,a.id]).localeCompare(JSON.stringify([b.kind,b.id])));
+        assert.deepEqual(sort(actual),sort(fallback));
+        return result.overview;
+      };
+      for(const locale of ['zh','en','ru'] as const)await compare(locale,'hit',20);
+      await tx.query('UPDATE external_catalog_filter SET price_cny=81 WHERE listing_id=$1',[owned[0]]);
+      const axes=await compare('en','hit',20);
+      const winner=axes!.makes.find(m=>m.id==='test-a')!.winner;
+      await tx.query("UPDATE external_catalog_search SET make_label=NULL WHERE listing_id=$1 AND locale='en'",[winner]);
+      await compare('en','miss',20);
+      await tx.query("UPDATE external_catalog_search SET make_label='A restored' WHERE listing_id=$1 AND locale='en'",[winner]);
+      await compare('en','hit',20);
+      await tx.query("DELETE FROM external_catalog_search WHERE locale='zh' AND listing_id=$1",[owned[0]]);
+      await compare('zh','hit',19);await compare('ru','hit',20);
+      await tx.query("UPDATE external_catalog_filter SET active=false WHERE listing_id=$1",[owned[0]]);
+      await compare('ru','hit',19);
+      await tx.query("UPDATE external_catalog_filter SET active=true,drivetrain='rwd',generation_id=NULL WHERE listing_id=$1",[owned[0]]);
+      await compare('ru','hit',20);
+      throw rollback;
+    }),e=>e===rollback);
+  });
+
   await t.test('uses bounded totals for exact pagination and preserves search, USD ranges and sorting', async () => {
     await seedSyntheticFx(db, 'b');
     const statements: string[] = [];
@@ -174,6 +235,41 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
     assert.equal((await db.pool.query('SELECT listing_id FROM external_catalog WHERE listing_id=$1', [listingId])).rowCount, 0);
     await compareTotals([4, 4, 4]);
     assert.deepEqual(await buckets(), [1, 1, 1, 1, 1, 1, 1]);
+  });
+
+  await t.test('a scoped Chinese literal and price interval share the exact ordered page and total',async () => {
+    const rollback=new Error('scoped price fixture');
+    await assert.rejects(db.transaction(async tx=>{
+      const template=makeExternalCandidateFixture();
+      const fixtureIds:string[]=[];
+      for(const [i,amount] of ['99999.99','100000.00','100000.01','100000.02','99999.97','100000.00'].entries()){
+        const {listingId}=await apply(tx,220+i,1,amount);
+        fixtureIds.push(listingId);
+        await tx.query("UPDATE external_catalog_search SET title_text=$2 WHERE listing_id=$1 AND locale='zh'",
+          [listingId,i===3?'另一车型':'实测对照']);
+      }
+      const base=listingQuery('zh',{make:template.facts.make!.id,model:template.facts.model!.id,q:'实测',
+        priceMin:'99999.99',priceMax:'100000.02',priceCurrency:'CNY',sort:'price_desc',pageSize:2});
+      assert.equal(await externalKeywordMatchMode(tx,base,'count'),'model-price');
+      // Only a row with no available language can have a missing timestamp.
+      await tx.query('UPDATE external_catalog_filter SET locale_mask=0,published_at=NULL WHERE listing_id=$1',[fixtureIds[5]]);
+      for(const page of [1,2,3]){
+        const q={...base,page};
+        const plan=externalListReadPlan(q,'model-price',false);
+        const old=await listExternalPage(tx,q,2,(page-1)*2,0,undefined,null,false,undefined,false,'legacy');
+        const next=await listExternalPage(tx,q,2,(page-1)*2,0,undefined,null,plan.countWithSearchPage,undefined,false,plan.pageMode);
+        assert.equal(next.total,3);
+        assert.deepEqual(next.items,old.items);
+        assert.deepEqual(next.anchors,old.anchors);
+      }
+      await tx.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[fixtureIds[1]]);
+      assert.equal(await countExternal(tx,base,null,false,'model-price'),2);
+      await tx.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[fixtureIds[1]]);
+      await tx.query('UPDATE external_catalog SET price_cny=2 WHERE listing_id=$1',[fixtureIds[0]]);
+      assert.equal(await countExternal(tx,base,null,false,'model-price'),2);
+      assert.equal(await countExternal(tx,{...base,q:'异车'},null,false,'model-price'),0);
+      throw rollback;
+    }),err=>err===rollback);
   });
 
   await t.test('Chinese two-character lookup preserves literal matches, visibility and exact pagination', async () => {
@@ -281,7 +377,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       assert.equal(next.meta.total, second.meta.total);
       assert.deepEqual(await service.filters(filters), beforeFacets);
       assert.equal(statements.filter(sql => sql.includes('FROM public.external_catalog_keyword_match_zh f')).length, 3);
-      assert.equal(statements.filter(sql => sql.startsWith('WITH matching AS MATERIALIZED')).length, 2);
+      assert.equal(statements.filter(sql => sql.startsWith('WITH eligible AS NOT MATERIALIZED')).length, 2);
       assert.equal((await list(3)).meta.total, 2);
       assert.equal((await list(3)).data.items.length, 0);
       assert.equal((await list(1, '杂项')).meta.total, 0);
@@ -296,6 +392,72 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       assert.equal((await list()).meta.total, 2);
       assert.ok(statements.every(sql => !sql.includes('FROM public.external_catalog_keyword_match_zh f')));
       await db.pool.query('ALTER INDEX external_catalog_search_zh_han_pairs_idx RENAME TO han_pair_test_index');
+
+      // Generate real publications in a transaction, including their search and
+      // visibility projections. All statistical routing and exact reads share it.
+      const rollback = new Error('finish synthetic routing sample');
+      await assert.rejects(db.transaction(async tx => {
+        const phrase = '统计路由100%_';
+        for(let n=0;n<32;n++) {
+          const { listingId } = await apply(tx,100+n,1,'99000');
+          await tx.query("UPDATE external_catalog_search SET title_text=$2 WHERE listing_id=$1 AND locale='zh'",
+            [listingId,phrase+n]);
+        }
+        await tx.query('ANALYZE public.external_catalog_keyword_match_zh (make_id,search_document)');
+        const query = listingQuery('zh',{q:phrase});
+        const make = makeExternalCandidateFixture().facts.make!.id;
+        for(const scope of [{},{make}]) {
+          const selected={...query,...scope};
+          assert.equal(await externalKeywordMatchMode(tx,selected,'count'),'chinese-projection');
+          assert.equal(await countExternal(tx,selected,null,false,'chinese-projection'),32);
+          assert.equal(await countExternal(tx,selected,null,false,'legacy'),32);
+        }
+        for(const projection of ['overview','overview-models'] as const) {
+          for(const scope of [{},{make}]) {
+            const input=PublicFilterQuerySchema.parse({locale:'zh',view:'localized',q:phrase,projection,...scope});
+            const read=async(permitted:boolean)=>{
+              const queries:string[]=[];
+              const reader={query:(sql:string,values?:unknown[])=>{
+                if(!permitted&&sql.includes("has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh_state')"))
+                  return Promise.resolve({rows:[{present:false}]});
+                queries.push(sql);
+                return tx.query(sql,values);
+              }} as PoolClient;
+              const rows=(await externalFacets(reader,input)).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+              return {rows,queries};
+            };
+            const original=await read(false),compact=await read(true);
+            assert.equal(original.rows.find(row=>row.kind==='total')?.count,32);
+            assert.deepEqual(compact.rows,original.rows);
+            assert.ok(compact.queries.some(sql=>sql.includes('FROM public.external_catalog_keyword_match_zh f')));
+            assert.ok(original.queries.some(sql=>sql.includes('JOIN external_catalog_search s')));
+          }
+        }
+        assert.equal(await externalKeywordMatchMode(tx,{...query,q:'不存在的稀有文本'},'overview'),'legacy');
+        assert.equal(await externalKeywordMatchMode(tx,{...query,mileageMin:1},'overview'),'legacy');
+        const next={...query,page:2};
+        const exact=await listExternalPage(tx,next,2,2,Date.now(),undefined,null,false,undefined,false,'legacy');
+        const compact=await listExternalPage(tx,next,2,2,Date.now(),undefined,null,true,undefined,false,'chinese-projection');
+        assert.equal(compact.total,32);
+        assert.deepEqual(compact.anchors,exact.anchors);
+        const range={...query,priceCurrency:'CNY' as const,priceMin:'98000.00',priceMax:'100000.00'};
+        assert.equal(await externalKeywordMatchMode(tx,range,'count'),'chinese-projection');
+        assert.equal(await countExternal(tx,range,null,false,'chinese-projection'),32);
+        assert.equal(await countExternal(tx,range,null,false,'legacy'),32);
+        for(const extra of [{make:'uncommon-fake'},{model:'rare-model'},{mileageMin:1},{q:'无命中稀词'},
+          {q:phrase+'\nother'}])assert.equal(await externalKeywordMatchMode(tx,{...query,...extra},'count'),'legacy');
+        const reader='hd_catalog_reader_'+randomBytes(8).toString('hex');
+        await tx.query(`CREATE ROLE "${reader}" NOLOGIN`);
+        await tx.query(`GRANT SELECT ON external_catalog_filter,external_catalog_search TO "${reader}"`);
+        await tx.query(`SET LOCAL ROLE "${reader}"`);
+        for (const locale of ['zh','en','ru'] as const) {
+          const limited={...query,locale};
+          assert.equal(await externalKeywordMatchMode(tx,limited,'count'),'legacy');
+          assert.equal(await countExternal(tx,limited,null,false,'legacy'),locale==='zh'?32:0);
+        }
+        await tx.query('RESET ROLE');
+        throw rollback;
+      }),e=>e===rollback);
 
       const tuple = async () => (await db.pool.query('SELECT xmin::text AS version FROM external_catalog_keyword_match_zh WHERE listing_id=$1', [ids[0]])).rows[0]!.version;
       const originalTuple = await tuple();
@@ -432,6 +594,11 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       q: query.q, projection: 'overview-models' });
     const baseline = await service.listPublic(query, 'keyword-before');
     const baselineFacets = await service.filters(filters);
+    const fullQueries = (['en', 'ru'] as const).flatMap(locale =>
+      ([undefined, 'usd'] as const).map(priceView =>
+        PublicFilterQuerySchema.parse({ ...filters, locale, priceView, projection: undefined })));
+    const fullBefore: Awaited<ReturnType<typeof service.filters>>[] = [];
+    for (const full of fullQueries) fullBefore.push(await service.filters(full));
     assert.equal(baseline.meta.total, 2);
     const scoped = listingQuery('en', { q: 'RA', make: 'toyota', priceView: 'usd', pageSize: 1 });
     const scopedFilters = PublicFilterQuerySchema.parse({ locale: 'en', view: 'localized', priceView: 'usd',
@@ -465,6 +632,224 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       simulateOversizedLegacyMatch = false;
     }
     assert.deepEqual(await advanceKeywordMatch(db, 'activate', 2), { status: 'active' });
+    await t.test('all keyword facet dimensions keep their labels and source price counts after activation', async () => {
+      for (const [index, full] of fullQueries.entries()) {
+        statements.length = 0;
+        assert.deepEqual(await service.filters(full), fullBefore[index]);
+        assert.ok(statements.some(sql => sql.includes('FROM external_catalog_keyword_match f')));
+      }
+    });
+    await t.test('amount and mileage facets use verified text and current scalar rows', async () => {
+      const rollback = new Error('restore facet fixture');
+      await assert.rejects(db.transaction(async tx => {
+        const quote = {source:'synthetic' as const,version:randomUUID(),asOf:new Date().toISOString(),
+          expiresAt:new Date(Date.now()+86400000).toISOString(),rates:{CNY:'7',USD:'1'}};
+        await tx.query(`UPDATE external_catalog_filter SET price_cny=CASE WHEN listing_id=$1 THEN 70.01 ELSE NULL END,
+          mileage_km=CASE WHEN listing_id=$1 THEN 1500 ELSE 3500 END WHERE listing_id=ANY($2::uuid[])`,[ids[0],ids]);
+        for (const locale of ['en','ru'] as const) {
+          const compare = async (criteria:Record<string,unknown>,projection:'overview'|'overview-models'|'variants'|undefined,
+            fx:typeof quote|null=quote) => {
+            const input=PublicFilterQuerySchema.parse({locale,view:'localized',q:query.q,projection,...criteria});
+            const fetch = async (ready:boolean) => {
+              const statements:string[]=[];
+              const reader={query:async(sql:string,values?:unknown[])=>{
+                if (!ready && sql==='SELECT ready FROM external_catalog_keyword_match_state WHERE id=1') return {rows:[{ready:false}]};
+                statements.push(sql);
+                return tx.query(sql,values);
+              }} as PoolClient;
+              const rows=(await externalFacets(reader,input,fx)).sort((a,b)=>
+                JSON.stringify([a.kind,a.make_id,a.model_id,a.id]).localeCompare(JSON.stringify([b.kind,b.make_id,b.model_id,b.id])));
+              return {rows,statements};
+            };
+            const previous=await fetch(false),actual=await fetch(true);
+            assert.deepEqual(actual.rows,previous.rows);
+            assert.ok(previous.statements.some(sql=>sql.includes('JOIN external_catalog_search s')));
+            assert.ok(actual.statements.some(sql=>sql.includes('FROM external_catalog_keyword_match s JOIN external_catalog_filter f')));
+            return actual.rows;
+          };
+          const cny={priceCurrency:'CNY',priceMin:'70.01',priceMax:'70.01'};
+          const usd={priceView:'usd',priceCurrency:'USD',priceMin:'10.00',priceMax:'10.00'};
+          const total=(rows:Awaited<ReturnType<typeof compare>>)=>rows.find(row=>row.kind==='total')?.count;
+          assert.equal(total(await compare(cny,'overview')),1);
+          assert.equal(total(await compare(usd,'overview-models')),1);
+          assert.equal(total(await compare(usd,'overview',null)),0);
+          const mileage=await compare({mileageMin:1500,mileageMax:3500},undefined);
+          assert.equal(total(mileage),2);
+          assert.equal(mileage.find(row=>row.kind==='currency')?.count,1);
+          await compare({...cny,make:'toyota',model:'corolla'},'variants');
+          await tx.query('UPDATE external_catalog_filter SET price_cny=84 WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),0);
+          await tx.query('UPDATE external_catalog_filter SET price_cny=70.01,active=false WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),0);
+          await tx.query('UPDATE external_catalog_filter SET active=true WHERE listing_id=$1',[ids[0]]);
+          assert.equal(total(await compare(cny,'overview')),1);
+        }
+        throw rollback;
+      }),error=>error===rollback);
+    });
+    await t.test('full text facets count missing and non-convertible source prices exactly', async () => {
+      const undo = new Error('restore fixture prices');
+      const quote = { source:'synthetic' as const, version:randomUUID(), asOf:new Date().toISOString(),
+        expiresAt:new Date(Date.now()+86400000).toISOString(), rates:{ CNY:'0.5', USD:'1' } };
+      await assert.rejects(db.transaction(async tx => {
+        const count = async (priceView: 'usd' | undefined, fx: typeof quote | null) => {
+          const input = PublicFilterQuerySchema.parse({ ...filters, priceView, projection:undefined });
+          const rows = await externalFacets(tx,input,fx);
+          assert.equal(rows.find(row => row.kind==='total')?.count,2);
+          const priced = rows.filter(row => row.kind==='currency');
+          return priced.map(row => [row.id,row.count]);
+        };
+        await tx.query(`UPDATE external_catalog_filter SET price_cny=CASE listing_id
+          WHEN $1 THEN 49999999999999.99 ELSE 50000000000000.00 END WHERE listing_id=ANY($2::uuid[])`,[ids[0],ids]);
+        assert.deepEqual(await count(undefined,null),[['CNY',2]]);
+        assert.deepEqual(await count('usd',quote),[['USD',1]]);
+        assert.deepEqual(await count('usd',null),[]);
+        await tx.query('UPDATE external_catalog_filter SET price_cny=NULL WHERE listing_id=$1',[ids[0]]);
+        assert.deepEqual(await count(undefined,null),[['CNY',1]]);
+        assert.deepEqual(await count('usd',quote),[]);
+        // A positive source cent that rounds to USD 0.00 is still a quotation.
+        await tx.query('UPDATE external_catalog_filter SET price_cny=0.01 WHERE listing_id=$1',[ids[0]]);
+        assert.deepEqual(await count('usd',{...quote,rates:{CNY:'3',USD:'1'}}),[['USD',2]]);
+        throw undo;
+      }), error => error===undo);
+    });
+    await t.test('unregistered numeric pages use exact totals and public USD rounding within the same read',async()=>{
+      const now=Date.now();
+      const quote={source:'synthetic' as const,version:randomUUID(),asOf:new Date(now).toISOString(),
+        expiresAt:new Date(now+86400000).toISOString(),rates:{CNY:'7',USD:'1'}};
+      const rollback=new Error('restore numeric supplier fixtures');
+      await assert.rejects(db.transaction(async tx=>{
+        const indices=ids.slice().sort();
+        // A raw price ordering would reverse the UUID order for these two
+        // distinct amounts, which round to the same public USD cent.
+        await tx.query('UPDATE external_catalog SET price_cny=CASE listing_id WHEN $1 THEN 70.03 ELSE 70.02 END WHERE listing_id=ANY($2::uuid[])',[indices[0],indices]);
+        const check=async(input:ReturnType<typeof listingQuery>,fx:typeof quote|null,offset=0)=>{
+          const total=await countExternal(tx,input,fx,false,'legacy');
+          const original=await listExternalPage(tx,input,1,offset,now,undefined,fx,false,undefined,false,'legacy');
+          const mode=await externalKeywordMatchMode(tx,input,'count'),plan=externalListReadPlan(input,mode,false);
+          assert.equal(mode,'projection');
+          assert.equal(plan.countWithSearchPage,true);
+          const actual=await listExternalPage(tx,input,1,offset,now,undefined,fx,true,undefined,false,plan.pageMode);
+          assert.deepEqual(actual.anchors,original.anchors);assert.deepEqual(actual.items,original.items);
+          assert.equal(actual.total,total);return actual;
+        };
+        const priced=listingQuery('en',{q:query.q,sort:'price_asc',priceView:'usd',priceMin:'10.00',priceMax:'10.00',priceCurrency:'USD'});
+        const first=await check(priced,quote);
+        assert.equal(first.total,2);assert.equal(first.anchors[0]?.id,indices[0]);
+        assert.equal((await check({...priced,sort:'price_desc'},quote,1)).anchors[0]?.id,indices[1]);
+        assert.equal((await check(priced,quote,2)).anchors.length,0);
+        assert.equal((await check(priced,null)).total,0);
+        const originalCurrency=listingQuery('ru',{q:query.q,priceMin:'70.03',priceCurrency:'CNY',sort:'price_desc'});
+        assert.equal((await check(originalCurrency,quote)).total,1);
+        await tx.query('UPDATE external_catalog SET price_cny=NULL WHERE listing_id=$1',[indices[0]]);
+        const nulls=listingQuery('ru',{q:query.q,priceView:'usd',sort:'price_asc'});
+        assert.equal((await check(nulls,quote,1)).anchors[0]?.sortValue,null);
+        assert.equal((await check(nulls,null)).anchors[0]?.id,indices[0]);
+        throw rollback;
+      }),e=>e===rollback);
+    });
+    await t.test('newest literal pages use only a complete ordered prefix and see withdrawal and relist',async t=>{
+      const rollback=new Error('restore newest supplier fixtures');
+      await assert.rejects(db.transaction(async tx=>{
+        const phrase='Unlisted 100%_ sample';
+        for(let n=0;n<32;n++){
+          const {listingId}=await apply(tx,200+n,1,'99000');
+          await tx.query("UPDATE external_catalog_search SET title_text=$2 WHERE listing_id=$1 AND locale IN ('en','ru')",
+            [listingId,phrase+' '+n]);
+        }
+        await tx.query('ANALYZE public.external_catalog_keyword_match_en (search_document)');
+        await tx.query('ANALYZE public.external_catalog_keyword_match_ru (search_document)');
+        const time=Date.now();
+        const compare=async(locale:'en'|'ru',q:string,limit:number,offset:number,complete:boolean,yearMin?:number,inspectEmptyPrefix=false)=>{
+          const input=listingQuery(locale,{q,sort:'newest',pageSize:limit,page:1+offset/limit,yearMin});
+          let observed:boolean|undefined;
+          // Read the branch the real SQL took; all matching and sorting run in PostgreSQL.
+          const traced={query:async(sql:string,params?:unknown[])=>{
+            if(!sql.startsWith('WITH eligible AS NOT MATERIALIZED'))return tx.query(sql,params);
+            const inspected=sql.replace('SELECT page.*, totals.total FROM totals',
+              'SELECT page.*, totals.total,(SELECT complete FROM proof) AS proved FROM totals');
+            const result=await tx.query(inspected,params);
+            observed=result.rows[0].proved;
+            if(inspectEmptyPrefix){
+              type PlanNode={'Node Type':string;'Subplan Name'?:string;'Actual Rows':number;'Actual Loops':number;Plans?:PlanNode[]};
+              const flatten=(node:PlanNode):PlanNode[]=>[node,...(node.Plans??[]).flatMap(flatten)];
+              const explain=await tx.query('EXPLAIN (ANALYZE,TIMING OFF,FORMAT JSON) '+sql,params);
+              const prefix=flatten(explain.rows[0]['QUERY PLAN'][0].Plan).find(node=>node['Subplan Name']==='CTE observed');
+              assert.ok(prefix);assert.equal(prefix['Actual Loops'],1);assert.equal(prefix['Actual Rows'],0);
+              assert.ok(flatten(prefix).some(node=>node['Node Type']==='Limit'&&node['Actual Loops']===1&&node['Actual Rows']===384));
+            }
+            return result;
+          }} as PoolClient;
+          const mode=await externalKeywordMatchMode(tx,input,'count');
+          const actual=await listExternalPage(traced,input,limit,offset,time,undefined,null,true,undefined,false,mode);
+          const expected=await listExternalPage(tx,input,limit,offset,time,undefined,null,false,undefined,false,'legacy');
+          assert.equal(observed,complete);assert.deepEqual(actual.anchors,expected.anchors);
+          assert.deepEqual(actual.items,expected.items);assert.equal(actual.total,await countExternal(tx,input));
+          return actual;
+        };
+        const first=await compare('en',phrase,2,0,true);
+        const id=first.anchors[0]!.id;
+        assert.equal(first.total,32);
+        await compare('ru',phrase,2,2,true,2000);
+        await compare('ru',phrase+' 18',2,0,false);
+        await compare('en',phrase,24,48,false);
+        await tx.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[id]);
+        const removed=await compare('en',phrase,2,0,true);
+        assert.equal(removed.total,31);assert.ok(removed.anchors.every(a=>a.id!==id));
+        await tx.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[id]);
+        assert.deepEqual((await compare('en',phrase,2,0,true)).anchors,first.anchors);
+
+        // Statistics still report a common literal, but all 384 newest real
+        // publications have other titles. The older matches must fill page two.
+        const newer:string[]=[];
+        for(let n=0;n<384;n++)newer.push((await apply(tx,500+n,1,'99000')).listingId);
+        const later=(await tx.query("SELECT max(published_at)+interval '1 day' AS at FROM external_catalog")).rows[0].at;
+        await tx.query('UPDATE external_listings SET published_at=$2 WHERE id=ANY($1::uuid[])',[newer,later]);
+        await tx.query('UPDATE external_catalog SET published_at=$2 WHERE listing_id=ANY($1::uuid[])',[newer,later]);
+        const outside=await compare('en',phrase,2,2,false,undefined,true);
+        assert.equal(outside.total,32);assert.equal(outside.anchors.length,2);
+        assert.ok(outside.anchors.every(anchor=>!newer.includes(anchor.id)));
+        await t.test('USD page proof rejects tied cents when the next raw price has a smaller UUID',async()=>{
+          const cohort=[...newer,id].sort(),word='USD prefix round trip';
+          const quote={source:'synthetic' as const,version:randomUUID(),asOf:new Date(time).toISOString(),
+            expiresAt:new Date(time+86400000).toISOString(),rates:{CNY:'7',USD:'1'}};
+          await tx.query("UPDATE external_catalog_search SET title_text=$2||listing_id::text WHERE listing_id=ANY($1::uuid[]) AND locale='en'",[cohort,word]);
+          await tx.query('ANALYZE public.external_catalog_keyword_match_en (search_document)');
+          const page=async(sort:'price_asc'|'price_desc',fx:typeof quote|null,complete:boolean|null)=>{
+            const input=listingQuery('en',{q:word,pageSize:1,priceView:'usd',sort,
+              ...(fx?{priceMin:'9.99',priceMax:'10.10',priceCurrency:'USD'}:{})});
+            let evidence:{size:number;proved:boolean;edge:string}|undefined;
+            const traced={query:async(sql:string,params?:unknown[])=>{
+              if(!sql.includes('price_proof AS MATERIALIZED'))return tx.query(sql,params);
+              const inspected=sql.replace('SELECT page.*, totals.total FROM totals',
+                `SELECT page.*, totals.total,(SELECT count(*)::int FROM price_prefix) AS size,
+                  (SELECT complete FROM price_proof) AS proved,(SELECT edge::text FROM price_edge) AS edge FROM totals`);
+              const result=await tx.query(inspected,params);evidence=result.rows[0];return result;
+            }} as PoolClient;
+            const mode=await externalKeywordMatchMode(tx,input,'count');
+            const actual=await listExternalPage(traced,input,1,0,time,undefined,fx,true,undefined,false,mode);
+            const original=await listExternalPage(tx,input,1,0,time,undefined,fx,false,undefined,false,'legacy');
+            assert.deepEqual(actual.anchors,original.anchors);assert.deepEqual(actual.items,original.items);
+            assert.equal(actual.total,385);assert.equal(await countExternal(tx,input,fx),385);
+            if(complete===null)assert.equal(evidence,undefined);
+            else {assert.equal(evidence?.size,385);assert.equal(evidence?.proved,complete);
+              if(!complete)assert.equal(Number(evidence?.edge),10);}
+            return actual.anchors[0]!;
+          };
+          for(const sort of ['price_asc','price_desc'] as const){
+            // The smallest UUID sits beyond the other 384 in raw currency order.
+            const [edge,body]=sort==='price_asc'?['70.03','70.01']:['70.01','70.03'];
+            await tx.query('UPDATE external_catalog SET price_cny=CASE WHEN listing_id=$1 THEN $3::numeric ELSE $4::numeric END WHERE listing_id=ANY($2::uuid[])',[cohort[0],cohort,edge,body]);
+            assert.equal((await page(sort,quote,false)).id,cohort[0]);
+          }
+          await tx.query('UPDATE external_catalog SET price_cny=70.12 WHERE listing_id=$1',[cohort[0]]);
+          assert.equal((await page('price_asc',quote,true)).id,cohort[1]);
+          const unavailable=await page('price_desc',null,null);
+          assert.equal(unavailable.id,cohort[0]);assert.equal(unavailable.sortValue,null);
+        });
+        throw rollback;
+      }),e=>e===rollback);
+    });
     await assert.rejects(db.pool.query('TRUNCATE external_catalog_keyword_match_en'), { code: '55000' });
     for (const locale of ['en', 'ru'] as const) {
       statements.length = 0;
@@ -482,7 +867,7 @@ test('exact supplier locale counts backfill and track the same snapshot as the s
       assert.equal(broadSecond.data.items[0]?.facts.make?.id, 'toyota'); // Literal title match across brands.
       const narrowReads = statements.filter(sql => sql.includes('FROM external_catalog_keyword_match f'));
       assert.equal(narrowReads.length, 1);
-      assert.match(narrowReads[0]!, /^WITH matching AS MATERIALIZED/);
+      assert.match(narrowReads[0]!, /^WITH eligible AS NOT MATERIALIZED/);
       assert.doesNotMatch(narrowReads[0]!, /LIMIT (8193|49153)|SELECT total FROM totals/);
       assert.ok(statements.every(sql => !sql.includes('JOIN external_catalog_search s')));
       const pastEnd = await service.listPublic({ ...broad, locale, page: 3 }, 'keyword-active-past-end');

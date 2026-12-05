@@ -1,7 +1,9 @@
 """PostgreSQL data scope for a recovery point containing the site's own records."""
 
+from functools import partial
 import json
 import os
+from pathlib import Path
 import re
 import resource
 import subprocess
@@ -20,6 +22,10 @@ def scope(value):
 
 
 MARKET_PROJECTION_TABLES = ('external_market_quote_models', 'external_market_quote_pending', 'external_market_quote_rows')
+VARIANT_PROJECTION_TABLES = ('external_variant_scopes', 'external_variant_members')
+DICTIONARY_PROJECTION_TABLES = ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members')
+LITERAL_GROUP_PROJECTION_TABLES = ('external_literal_group_state', 'external_literal_groups')
+CATALOG_READ_BLOCK_TABLES = ('external_catalog_read_block_state', 'external_catalog_read_block_versions')
 NOTE_MEDIA_TABLE = 'vehicle_internal_note_media'
 NOTE_MEDIA_MIGRATION = 1794182400062
 
@@ -44,7 +50,10 @@ _SUPPLIER_TABLES = tuple('''
     external_translation_reservations external_translation_simulation_results external_translation_trials
     external_translation_work external_trim_documents external_vehicle_evidence external_vehicle_evidence_sets
     external_vehicle_extras
-'''.split()) + MARKET_PROJECTION_TABLES
+'''.split()) + (
+    MARKET_PROJECTION_TABLES + VARIANT_PROJECTION_TABLES + DICTIONARY_PROJECTION_TABLES
+    + LITERAL_GROUP_PROJECTION_TABLES + CATALOG_READ_BLOCK_TABLES
+)
 
 _AD_VISIT_KEYS = 'analytics_ad_visit_keys'
 _ANALYTICS_TRANSIENT = (
@@ -186,6 +195,20 @@ def measurement_sql():
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE c.relkind IN ('r','m') AND n.nspname IN ('public','drizzle','pg_catalog')
           AND NOT (n.nspname='public' AND c.relname IN ({omitted}))"""
+
+
+def restore_staff_catalog_acl(psql, database, restricted_role, *, restore_owner=None, execute=None):
+    args = [*psql, '-d', database, '--set=restore_database='+database,
+            '--set=restricted_role='+(restricted_role or '')]
+    if restore_owner is not None:
+        args.append('--set=restore_owner='+restore_owner)
+    sql = (Path(__file__).resolve().parent/'restore-staff-catalog-acl.sql').read_bytes()
+    if execute is None:
+        execute = partial(subprocess.run, check=True)
+    result = execute([*args, '-f', '-'], input=sql, capture_output=True, timeout=30).stdout.strip()
+    if result not in (b'not-applicable', b'verified'):
+        raise ValueError('Unexpected 0067 ACL recovery result')
+    return result.decode('ascii')
 
 
 def analytics_restore_retention_sql():

@@ -55,6 +55,13 @@ export function workerEnvironment(input, password, uid = process.getuid?.()) {
 }
 
 export function workerInvocation(args) {
+  if (args[0] === 'catalog-block') {
+    if (!['status', 'enable', 'disable', 'plan', 'plan-dirty', 'refresh', 'refresh-fx', 'refresh-overview', 'refresh-dirty-round'].includes(args[1])) {
+      throw new Error('Catalog blocks require an explicit maintenance command');
+    }
+    // This fixed program validates the full operation shape and bounds.
+    return {argv: ['dist/external/catalog-block-maintenance.js', ...args.slice(1)], formalFx: false, fullSync: false, catalogBlocks: true};
+  }
   if (args[0] === 'backup-lease') {
     if (args.length !== 4 || !['acquire', 'release'].includes(args[1]) || args[2] !== '--reference' || !/^backup:[A-Za-z0-9:_-]{1,180}$/.test(args[3])) {
       throw new Error('Backup lease requires an explicit bounded operation and reference');
@@ -114,9 +121,15 @@ export function checkWorkerMode(input, operation) {
       Boolean(operation.replay) !== (input.HD_FULL_REPLAY_OPS === 'true')) {
     throw new Error('Replay requires the dedicated one-shot service');
   }
-  if (operation.replay && (input.CHINACARAPI_KEY_FILE || input.CHINACARAPI_ACCOUNT_KEY_FILE ||
+  if ((input.HD_CATALOG_BLOCK_OPS !== undefined && input.HD_CATALOG_BLOCK_OPS !== 'true') ||
+      Boolean(operation.catalogBlocks) !== (input.HD_CATALOG_BLOCK_OPS === 'true') ||
+      (operation.catalogBlocks && input.PUBLIC_CATALOG_BLOCK_ROOT !== '/private/catalog-blocks')) {
+    throw new Error('Catalog blocks require the dedicated one-shot service');
+  }
+  if ((operation.replay || operation.catalogBlocks) && (
+      input.CHINACARAPI_KEY_FILE || input.CHINACARAPI_ACCOUNT_KEY_FILE ||
       input.FULL_SYNC_ARCHIVE_ROOT || input.FULL_SYNC_CAPACITY_DECISION_FILE)) {
-    throw new Error('Replay operation must not inherit worker mounts or credentials');
+    throw new Error('One-shot maintenance must not inherit worker mounts or credentials');
   }
   if (operation.fullSync && input.FULL_SYNC_ARCHIVE_ROOT !== '/private/full-sync') {
     throw new Error('Full sync requires the dedicated persistent archive mount');

@@ -11,6 +11,58 @@ async function documentTop(locator: Locator) {
   return locator.evaluate(node => node.getBoundingClientRect().top + window.scrollY);
 }
 
+test.describe('mobile home navigation', () => {
+  test.use({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  for (const locale of ['zh', 'en', 'ru'] as const) {
+    test(`${locale} menu survives hydration and routes with a real tap`, async ({ page }) => {
+      let release = () => {};
+      const scripts = new Promise<void>(resolve => { release = resolve; });
+      const bundle = (url: URL) => url.pathname.startsWith('/_next/static/') && url.pathname.endsWith('.js');
+      await page.route(bundle, async (route) => {
+        await scripts;
+        await route.continue();
+      });
+      const toggle = page.locator('summary[aria-controls="site-mobile-nav"]');
+      const menu = page.locator('#site-mobile-nav');
+      const catalog = menu.locator(`a[href="/${locale}/cars/"]`);
+      try {
+        await page.goto(`/${locale}/`, { waitUntil: 'commit' });
+        await expect(toggle).toBeVisible();
+        expect(await page.locator('html').getAttribute('data-public-history-ready')).toBeNull();
+        await toggle.tap();
+        await expect(catalog).toBeVisible();
+      } finally {
+        release();
+      }
+      await expect(page.locator('html')).toHaveAttribute('data-public-history-ready', '');
+      await expect(catalog).toBeVisible();
+      await page.evaluate(() => window.scrollTo({ top: 460, behavior: 'instant' }));
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(400);
+      await expect(catalog).toBeInViewport();
+      await catalog.focus();
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeHidden();
+      await expect(toggle).toBeFocused();
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(400);
+      await toggle.tap();
+      await catalog.tap();
+      await expect(page).toHaveURL(new RegExp(`/${locale}/cars/$`));
+      await expect(page.getByTestId('public-vehicle-catalog')).toBeVisible();
+      await expect(menu).toBeHidden();
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+    });
+  }
+});
+
+test('desktop home catalogue link remains directly clickable', async ({ page }) => {
+  await page.goto('/ru/');
+  await expect(page.locator('summary[aria-controls="site-mobile-nav"]')).toBeHidden();
+  await page.locator('header nav.main-nav:visible a[href="/ru/cars/"]').click();
+  await expect(page).toHaveURL(/\/ru\/cars\/$/);
+  await expect(page.getByTestId('public-vehicle-catalog')).toBeVisible();
+});
+
 test('mobile catalog navigation shows cards before filters and keeps the paginated results in view', async ({ page, request }) => {
   await setPublicFixtureState(request, { catalogSampleCount: 26 });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -104,6 +156,24 @@ test('mobile catalog keeps its scroll position when model variants arrive before
     releaseVariants();
     releaseRemaining();
   }
+});
+
+test('catalog header reset uses its server-rendered list and loads the deferred overview once', async ({ page, request }) => {
+  await setPublicFixtureState(request, { catalogSampleCount: 26 });
+  await page.goto('/en/cars/?q=fixture');
+  await expect(page.locator('html')).toHaveAttribute('data-public-history-ready', '');
+  await expect(page.locator('#catalog-results')).toHaveAttribute('aria-busy', 'false');
+  const reads: string[] = [];
+  page.on('request', (outgoing) => {
+    const path = new URL(outgoing.url()).pathname.replace(/\/$/, '');
+    if (path === '/api/v1/vehicles' || path === '/catalog-facets.json') reads.push(path);
+  });
+  await page.locator('header a[href="/en/cars/"]:visible').first().click();
+  await expect(page).toHaveURL(/\/en\/cars\/$/);
+  await expect(page.locator('#catalog-results [data-public-vehicle]').first()).toBeVisible();
+  await expect(page.locator('select[name="make"] option[value="beta"]')).toHaveCount(1);
+  await expect(page.getByTestId('public-filter-loading')).toHaveCount(0);
+  expect(reads).toEqual(['/catalog-facets.json']);
 });
 
 test('catalog pagination shows immediate local busy feedback, retains its cards and recovers after an error', async ({ page }) => {

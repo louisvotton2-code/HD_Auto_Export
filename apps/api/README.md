@@ -373,7 +373,7 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 
 `PUBLIC_KEYWORD_TERM_POSTINGS` 默认关闭。0061 迁移创建空的词条与成员表，接受已核对的 0060 账本，兼容 0050 延期与完成。带延期的环境使用 `pnpm --filter @hd/api db:migrate --apply-keyword-term-postings`。应用启动不会建表、注册词或回填。
 
-确认现有 0054／0060 对应投影就绪后，由有迁移者权限的受控数据库作业注册词条并留存词条编号。一次最多登记 24 个。英文和俄文使用满足现有最短长度规则的字面词，中文 0060 路径使用两个汉字。只有普通三语目录、无额外筛选、按最新排序、浅页卡片列表可以读取已验证词条。未登记词、深页、游标、结构化筛选和其他投影继续使用原查询。员工车的顺序、展示币种和浏览缓存有效期沿用原规则。
+确认现有 0054／0060 对应投影就绪后，由有迁移者权限的受控数据库作业注册词条并留存词条编号。一次最多登记 24 个。英文和俄文使用满足现有最短长度规则的字面词，中文 0060 路径使用两个汉字。公开目录在没有额外筛选时可复用已验证词条的精确总数，支持不同排序、深页和游标。按最新发布排序可同时使用有序成员取页；价格、里程等排序继续使用对应事实排序。英俄词条搭配价格或里程区间时，计数将成员关联到当前可见车辆事实再应用全部条件。未登记词、无读取权限或未就绪的投影沿用可用的精确字面查询。员工车的顺序、展示币种和浏览缓存有效期沿用原规则。
 
 | 操作 | SQL |
 | --- | --- |
@@ -396,3 +396,79 @@ disable --make MAKE --model MODEL --database DATABASE --generation UUID
 素材版新增 `S0_video` 至 `S99_video`。例如 `S09_video` 和 `s9_VIDEO` 规范化为 `S9_video`，与原 `S09` 分别去重和统计。同一管理员接口加 `view=creative` 读取全部原编号和素材，最多 200 项。无 `view` 的旧请求保持原编号、字段和 100 项上限。原小时封存无法证明视频素材已采集，素材视图仅返回部分覆盖或未采集。未知到站数和素材采集起始时间均为 `null`。
 
 已有准确 0063 的数据库运行 `pnpm --filter @hd/api db:migrate --apply-ad-creative`。0064 只创建视频素材日聚合表，兼容 0050 已完成与延期，无历史回填。先迁移、启用新版备份和 API，再启用网关及官网的视频码。回退时先停止发送新视频码，保留 0064，旧 API 仍可读原报表。持续使用旧 API 时，由新版保留清理负责新聚合表。
+
+## 目录查询的可重建投影
+
+迁移 0065 创建车型款型和代系的三语成员，0066 创建英俄通用词典和有序成员。两者从空表开始。可复用既有发布及资源门禁，对于仍延期 0050 的账本，分别使用 `db:migrate --apply-variant-scopes`、`db:migrate --apply-dictionary-postings`。迁移和数据就绪是两个独立步骤。
+
+**车型范围。** 维护连接绑定品牌 ID、车型 ID 及本次登记的 UUID。下面是一笔事务；位置参数由调用方绑定。先传 `start`，再逐笔传 `step`，以数据库返回的 `ready` 为准。观察 `external_variant_scopes` 中的阶段及游标。批量为 1–128，写入繁忙、磁盘受限或备份期间暂停，后续使用同一个 UUID 继续。额外过滤条件和未登记车型沿用原版聚合。
+
+```sql
+BEGIN;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET LOCAL statement_timeout = '1200ms';
+SELECT public.maintain_external_variant_scope($1, $2, $3, $4::uuid, $5);
+COMMIT;
+```
+
+**通用词典。** 从同版仓库根运行 `pnpm --filter @hd/api exec node --import tsx ../../scripts/catalog/export-search-dictionary.ts`，将标准输出保存为拼写 JSON。每个语言使用独立的世代 UUID。API 编译产物中的 `dist/external/dictionary-postings-maintenance.js` 提供 `start --locale en --generation <uuid> --dictionary <absolute-path>`、`step --locale en --generation <uuid> --batch-size 32` 和 `status --locale en`；俄语使用 `ru`。经原文本校验的真实字面匹配才入表。启用依赖现有 `PUBLIC_KEYWORD_TERM_POSTINGS` 和相应语言源投影已就绪。可观察 `external_dictionary_state.phase/after_id/disabled_reason`，核对词典外、结构化条件、缺失权限及未就绪时的原查询。生成文件只包含词条，车辆资料留在数据库。
+
+**回退及备份。** 款型同代调用 `disable` 再分批 `cleanup`；词典同代使用 `disable` 再分批 `clean`。原位维护只能按行清理，以便已开始的读取仍能完成。更换词库须先清完旧代成员，然后以新 UUID 重新构建。五张派生表分别为 `external_variant_scopes`、`external_variant_members`、`external_dictionary_state`、`external_dictionary_terms` 和 `external_dictionary_members`。首方备份恢复需保留 DDL，排除上述表数据；全备恢复应核查就绪标志、计数和权限。增加写入和容量由被实际收录的车型、词条与数据分布决定，按签版同窗测量后再启用。
+
+### 自录车目录筛选
+
+0067 只保存自录发布修订中的目录字段。库存状态、撤车和发布时间始终取当前车辆行；卡片内容取当前发布快照。已配置旧 0050 延期的环境通过 `db:migrate --apply-staff-catalog` 应用迁移。新发布、稍后写入的发布翻译与各自的目录字段在同一事务保存；原公开接口可在缺少精简记录时读取对应修订。只读数据库账号需对 `staff_catalog_publications` 和 `staff_catalog_localizations` 有 SELECT 权限才能使用精简查询。
+
+历史自录车可按车辆主键分批准备。维护账号每批独立执行下列事务，首批传 NULL，再传上一批已提交的 `next_vehicle`，遇到 `examined = 0` 结束。允许的每批大小为 1–128。超时可用原游标重试。保留首方备份中的两张表及其外键，已填充行不会在重试时重复写入；应用回退后旧版本仍可使用原发布记录。
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '200ms';
+SET LOCAL statement_timeout = '1200ms';
+SELECT * FROM public.fill_staff_catalog_inputs(NULL::uuid, 32);
+COMMIT;
+```
+
+### 按语种核验的字面计数
+
+0068 建立两个空表。若账本仍延期 0050，使用 `db:migrate --apply-literal-groups`。日常查询只读，通过 `PUBLIC_LITERAL_GROUPS` 和相应语言的已核搜索投影选择读取路径。未启用、压缩率不足、数据重置、缺少读取权限或核对失败时，目录继续从可用的原始路径计算准确结果。
+
+维护账号可运行 `node dist/external/literal-groups-maintenance.js status --locale en` 查看阶段、游标、源行数、组数、字节数和停用原因。同一语种用一个 UUID 执行 `start --locale en --generation <uuid>`，再逐次执行 `step --locale en --generation <uuid> --batch-size 128`。每次只处理 1–512 项，独立事务受 200 ms 锁等待和 1.2 秒语句限制。暂停后使用原 UUID 和已提交的游标继续。每个语种分别累计、正向核对并反向核对，原词及其品牌车型须逐字相同才计入同组。常规价格和库存可见性仍在读请求所在的数据库快照内核对。
+
+每个语种最多 50,000 组，键逻辑大小累计 32 MiB，单键最多 8 KiB；每组平均至少代表四条源记录才允许读取。阈值约束的是逻辑数据；磁盘、索引及 WAL 另按实际采样。可用 `disable --locale en --generation <uuid>` 立即停用，再按批执行 `clean --locale en --generation <uuid> --batch-size 128` 至状态为空。API 只需已就绪视图的读取权限。首方备份保留 DDL 并排除 `external_literal_group_state` 和 `external_literal_groups` 的数据。全量恢复应核验源投影与该语言状态后决定启用。
+
+### 目录搜索块与同步
+
+0069 为已发布供应商车的浅分页关键词查询提供可选读模型。公开 API 的字段、筛选、分页和汇率约定沿用原接口。已装 0067 或 0068 的库可按准确账本运行 `node dist/db/migrate.js --apply-catalog-read-blocks`。0067 可以直接升至 0069。旧实验 0068 的分组读取由 `PUBLIC_LITERAL_GROUPS` 单独控制，默认关闭。
+
+在已完成 0069 的库运行 `node dist/db/migrate.js --apply-catalog-block-predecessors` 可升级至 0070。迁移只扩展各块的变更记录。此后的每次提交在原事务保存前序记录，同一事务内的多次写入合并。读取时最多向前核对三个连续事务，按车辆身份去重，然后在本次请求的同一数据库快照读取当前公开事实。一次最多核对 64 个块，每个块的全局或单语记录各最多 32 个不同身份，整次请求最多 128 个。遇到版本断档、超额或目录代次变化时，仍用原目录 SQL。
+
+运行回退可沿用原 API 和数据库读函数的既有参数、返回字段。保留 0070 的记录触发器随源写入运行。若需要停用记录，可走原分块跟踪开关，重新启用时取得新代次并按原流程更新文件。历史已丢弃的变更只能通过更新文件重新取得完整覆盖。 单独清空版本表会使跟踪失效。如果有查询正在使用原文件，数据库会撤销本次清空并返回 55P03，维护者应在空闲时重试。
+
+维护命令为 `node dist/external/catalog-block-maintenance.js`。生产由运维在磁盘、I/O 和备份租约允许的时段运行。使用本地专属数据目录，维护进程挂载可写，API 挂载只读。准备目录时配置绝对路径 `PUBLIC_CATALOG_BLOCK_ROOT` 和最低保留字节数 `CATALOG_BLOCK_MIN_FREE_BYTES`。目录文件按语言和 UUID 范围划分，共 1024 块。维护进程将每块的公开检索字段、排序事实和顺序写成对齐的二进制 `.facts`。独立的 `.usd` 文件绑定事实摘要及准确汇率，供美元排序和筛选使用。API 检查长度、摘要和顺序后直接读取字节视图。
+
+| 操作 | 参数 |
+| --- | --- |
+| 读取状态和当前代号 | `status` |
+| 开启变更记录 | `enable --expected-epoch <当前UUID>` |
+| 批量更新分散的变化桶 | `refresh-dirty --expected-epoch <当前UUID> --locale en --start-bucket 0 --count 32` |
+| 在一次维护机会内依次更新指定语种 | `refresh-dirty-round --expected-epoch <当前UUID> --lanes en:0,ru:0,zh:0 --count 32` |
+| 定位当前变更或更换汇率附件 | `plan-dirty` 或 `refresh-fx`，参数与下行相同 |
+| 查看或生成指定范围 | `plan` 或 `refresh`，后接 `--expected-epoch <UUID> --locale en --start-bucket 0 --count 32` |
+| 退回原查询 | `disable --expected-epoch <当前UUID>` |
+
+每次推进 1–32 个桶。遇到容量、锁或语句时限，按回执 `nextBucket` 恢复。关闭和重新开启会换代。API 对较新语种资料、改价、撤回按当前只读事务核验；可证明同一代的最多 64 个变化桶和 128 个身份时，仅重查相应身份并合并计数、顺序和编号。超过预算、版本跨越、文件损坏或内存不足时使用原查询。把 `plan-dirty` 返回的事实或汇率范围交给 `refresh` 或 `refresh-fx`。本地版本索引用于发现待做的工作，公开结果仍须在请求事务中核对。更新文件通过原子替换交付。紧急隐藏继续使用现行缓存屏障。
+
+启用读取还需配置 `PUBLIC_CATALOG_BLOCK_MAX_MIB` 和 `PUBLIC_CATALOG_BLOCK_HOST_SPARE_MIB`。前者限制每个 API 进程的分块用量。后者须从宿主可用内存扣除两个 API 的实测基础峰值及其他在途负载与保留量，再填可专用于本功能的余额。`PUBLIC_CATALOG_BLOCK_HOST_SLOTS` 默认 2。仅在另一槽运行无分块旧版或已关闭分块且已核实独占余量时设为 1。按实际部署可用 `PUBLIC_CATALOG_BLOCK_LOCALES=zh,en,ru` 限定载入语种。启动前验证各槽的块预算及 64 MiB 进程余量，运行中核验 RSS 和可用内存。内存拒绝后，管理指令须得到实际释放回执；无法确认时终止计算线程，并通过原 SQL 服务。请以完整 API 与实际输入测准，单块数据字节数无法推算进程峰值。隔离容量模式的既有 `/health/catalog-cache` 额外显示 `readBlocks` 的载入数、预算拒绝语言、尝试、命中、变化桶与身份、局部合并及回原查询次数。原 4 个回源名额、数据库连接数和请求截止时间继续生效。
+
+后台运行 `refresh-dirty` 时，从指定桶开始环绕一周，最多选择 32 个需更新的桶。每组最多 8 个桶，在同一个只读快照核对两个版本标记和汇率。可确认变更的桶沿用原文件的公开行，只替换数据库确认的变化身份。原文件损坏、语言资料不全或历史断档时，单独回读受影响的桶。命令返回实际选中的 `plannedBuckets`、完成写入的 `updatedBuckets` 和续跑位置 `nextBucket`。完成一次环查时续跑位置为 null。磁盘或时间到限时从回执位置续跑，索引未落盘时从原起点复核。每次调用共享 8 秒工作预算，已开始的文件持久化需要等待收尾。
+
+文件写完后，API 计算线程仍须实际载入该版本。每个公开请求在自身事务中核对已装入的版本和汇率，后台多批处理不会扩大单次前台核证的范围。该命令沿用现有维护锁与磁盘条件，无新增数据库迁移。运行频率和语种轮换由运维按实际每窗新增及完成的桶数确定。
+
+已登记的概览附件遇到空间限制时，`overviewPendingBuckets` 列出仍须补齐的桶。事实与美元文件可先完成。下一轮经过这些桶时会重查并补写附件。重启后同样从已落盘文件和当前数据库版本核对。
+
+多语维护指令按 `--lanes` 的顺序处理一至三个不同语种。每个语种有自己的起始桶与数量上限，整轮共享一次维护锁和 8 秒截止时间。顶层 `results` 按顺序列出实际尝试的语种。调用方按各自的 `nextBucket` 保存进度，遇到 null 时从 0 开始下一轮，未尝试的语种保留原游标。每个维护机会轮换首个语种。忙、时间到限或磁盘保护时，沿用原退避与宿主 I/O 检查。
+
+美元附件临时不可读时，已核验的车辆事实仍可用于人民币查询。后台按桶合并失败记录，至少等待 30 秒后重试同一份文件，每 5 秒最多安排 8 桶。页内读取的数据库快照若遇到同语言目录内容在内存中被替换或释放，会在原事务内重新走 SQL。内部指标 `readBlocks.fileRetries` 为待重试桶数，`control.residentBytes` 为线程保留块字节数，`processRssBytes` 为整个 API 进程当前驻留字节数。
+
+API 运行账号只需执行 `catalog_block_manifest(text)`、`read_catalog_block_delta(text,uuid,jsonb)` 及原有公开来源读取权限。维护账号另需访问状态和版本、按桶读页和受控切换函数。首方备份保留两张派生状态表的结构，排除表数据及可重建分块文件。恢复后在接流前切换至新的关闭代号并重新准备文件。首方恢复若状态表为空，可先运行 `disable --expected-epoch absent`。旧 API 仍可按原公开查询运行。

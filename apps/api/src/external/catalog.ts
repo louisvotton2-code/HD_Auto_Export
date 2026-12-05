@@ -1,3 +1,4 @@
+import type {BlockOverviewCounts} from './catalog-block-types.js';
 import type { PoolClient } from 'pg';
 import {
   findBrand, IdSchema, PublicVehicleSchema, PublicVehicleCardSchema, PublicInspectionSummarySchema,type PublicInspectionSummary,type PublicVehicleCard, type PublicVehicleQuery, type ExternalIssue, type Locale, type PublicFilterQuery, type PublicMedia, type PublicVehicle, type VehicleDisplay,
@@ -16,6 +17,7 @@ import {emptyInspectionSummary} from './sources/inspection-projection.js';
 import { catalogOrder, catalogSeek, exactUsdSortValue, numericSort, type CatalogAnchor } from './cursor.js';
 import { englishCatalogTitle, explicitEnglishDetailTitle } from '../vehicles/english-detail-title.js';
 import { scopedKeywordIndexesReady } from './keyword-scope-indexes.js';
+import { usdPricePageCtes } from './catalog-price-page.js';
 import { keywordScopeHits, type KeywordScopeParameters } from './keyword-scope-query.js';
 export type { CatalogAnchor } from './cursor.js';
 
@@ -154,7 +156,7 @@ function toCard(row: CatalogRow, photos: ImageRow[], locale: Locale, priceView?:
 /** Escape LIKE metacharacters; query text always means a literal substring. */
 export const literalPattern = (text: string) => `%${text.replace(/[\\%_]/g, value => `\\${value}`)}%`;
 type CatalogMatchQuery = Omit<PublicFilterQuery,'projection'>;
-type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover'|'chinese-projection';
+type KeywordMatchMode = 'legacy'|'projection'|'scoped-cover'|'chinese-projection'|'model-price';
 const hasThreeSearchCharacters=(q:string)=>/[\p{L}\p{N}]{3}/u.test(q);
 
 export function isScopedShortKeywordSearch(query:CatalogMatchQuery) {
@@ -167,24 +169,58 @@ function needsExternalFilterRecord(query:CatalogMatchQuery) {
     ||Boolean(query.exportStatus&&query.exportStatus!=='all');
 }
 
-export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery):Promise<KeywordMatchMode> {
+export async function externalKeywordMatchMode(tx:Queryable,query:CatalogMatchQuery,operation?:'count'|'facets'|'overview'):Promise<KeywordMatchMode> {
   if(query.locale==='zh') {
-    // Structured scopes can already use selective indexes on the source.
-    if(!isChineseHanPair(query)||matches(query).structured)return 'legacy';
+    if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
+    if(operation==='count'&&isChineseHanPair(query)&&query.make&&query.model&&
+        query.priceMin!==undefined&&query.priceMax!==undefined&&(!query.exportStatus||query.exportStatus==='all'))return 'model-price';
+    const boundedPrice=operation==='count'&&query.priceMin!==undefined&&query.priceMax!==undefined;
+    const filters=matches({...query,q:undefined,...(boundedPrice?{priceMin:undefined,priceMax:undefined}:{})});
+    const pair=isChineseHanPair(query)&&!filters.structured&&!boundedPrice;
+    // The original text index is useful for rare terms. Only scan the compact
+    // Chinese projection for additional count shapes when the planner's own
+    // document statistics show a broad literal. Statistics select a path,
+    // never a result; both paths compute every match in this transaction.
+    const broadOverview=operation==='overview'&&!needsExternalFilterRecord(query);
+    if(!pair&&((operation!=='count'&&!broadOverview)||(filters.structured&&!filters.makeOnly)))return 'legacy';
     // Preserve the authoritative read path while this independently verified
     // projection is absent, being rebuilt, or disabled.
     const state=await tx.query<{present:boolean}>(`SELECT
-      to_regclass('public.external_catalog_keyword_match_zh_state') IS NOT NULL AS present`);
+      has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh_state'),'SELECT')
+      AND has_table_privilege(to_regclass('public.external_catalog_keyword_match_zh'),'SELECT') AS present`);
     if(!state.rows[0]?.present)return 'legacy';
+    if(!pair) {
+      const makeSample=query.make?` AND EXISTS (SELECT FROM pg_catalog.pg_stats makes
+          CROSS JOIN LATERAL unnest(makes.most_common_vals::text::text[],makes.most_common_freqs) present(id,frequency)
+          WHERE makes.schemaname='public' AND makes.tablename='external_catalog_keyword_match_zh'
+            AND makes.attname='make_id' AND NOT makes.inherited AND present.id=$2::text AND present.frequency>=0.04)`:'';
+      const broad=await tx.query<{ready:boolean}>(`SELECT ready AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_stats s CROSS JOIN LATERAL (
+            SELECT count(*) AS sample_count,count(*) FILTER (WHERE strpos(doc,lower($1::text))>0) AS hits
+            FROM unnest((s.histogram_bounds::text::text[])[1:128]) samples(doc)
+          ) picked WHERE s.schemaname='public' AND s.tablename='external_catalog_keyword_match_zh'
+            AND s.attname='search_document' AND NOT s.inherited AND picked.sample_count>=20 AND picked.hits*8>=picked.sample_count
+        )${makeSample} AS ready FROM public.external_catalog_keyword_match_zh_state WHERE id=1`,query.make?[query.q,query.make]:[query.q]);
+      return broad.rows[0]?.ready===true?'chinese-projection':'legacy';
+    }
     const result=await tx.query<{ready:boolean}>('SELECT ready FROM public.external_catalog_keyword_match_zh_state WHERE id=1');
     return result.rows[0]?.ready===true?'chinese-projection':'legacy';
   }
   if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return 'legacy';
   const scoped=isScopedShortKeywordSearch(query);
-  if(!scoped&&(!hasThreeSearchCharacters(query.q)||needsExternalFilterRecord(query)))return 'legacy';
+  if(!scoped) {
+    if(!hasThreeSearchCharacters(query.q))return 'legacy';
+    const canJoinFacts=operation!==undefined&&(!query.exportStatus||query.exportStatus==='all');
+    if(needsExternalFilterRecord(query)&&!canJoinFacts)return 'legacy';
+  }
+  const privileges=await tx.query<{readable:boolean;child:boolean}>(`SELECT
+    has_table_privilege(to_regclass('public.external_catalog_keyword_match_state'),'SELECT')
+    AND has_table_privilege(to_regclass('public.external_catalog_keyword_match'),'SELECT') AS readable,
+    has_table_privilege(to_regclass($1),'SELECT') AS child`,['public.external_catalog_keyword_match_'+query.locale]);
+  if(!privileges.rows[0]?.readable)return 'legacy';
   const result=await tx.query<{ready:boolean}>('SELECT ready FROM external_catalog_keyword_match_state WHERE id=1');
   if(result.rows[0]?.ready!==true)return 'legacy';
-  return scoped&&await scopedKeywordIndexesReady(tx,query.locale)?'scoped-cover':'projection';
+  return scoped&&privileges.rows[0].child&&await scopedKeywordIndexesReady(tx,query.locale)?'scoped-cover':'projection';
 }
 // Keep this range the same as external_catalog_han_pairs in migration 0050.
 const isChineseHanPair = (query:CatalogMatchQuery) => query.locale==='zh' && /^[\u3400-\u4dbf\u4e00-\u9fff]{2}$/u.test(query.q??'');
@@ -252,7 +288,8 @@ function matches(query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=fal
   const conditions=(clauses:string[])=>clauses.length?` AND ${clauses.join(' AND ')}`:'';
   const structured=conditions(where), search=conditions(text);
   const makeOnly=Boolean(query.make)&&where.length===1&&text.length===0;
-  return {where:structured+search,structured,search,values,indexedHan,keywordScope,makeOnly};
+  const makeModelOnly=Boolean(query.make && query.model) && where.length===2 && text.length===0;
+  return {where:structured+search,structured,search,values,indexedHan,keywordScope,makeOnly,makeModelOnly};
 }
 
 // Fixed-width inverse microseconds and UUID preserve newest-first/id-ascending order.
@@ -452,6 +489,8 @@ const filterFrom = (query: CatalogMatchQuery, table:'external_catalog_filter'|'s
 const visibleLocaleMasks = `(CASE $1::text WHEN 'zh' THEN ARRAY[1,3,5,7] WHEN 'en' THEN ARRAY[2,3,6,7]
   WHEN 'ru' THEN ARRAY[4,5,6,7] ELSE ARRAY[]::integer[] END)::smallint[]`;
 const filterVisible = `WHERE f.active AND f.locale_mask<>0 AND f.locale_mask=ANY(${visibleLocaleMasks})`;
+export const activeSupplierLocaleCountSql = `SELECT sum(s.locale_counts[visible.mask])::int AS total
+  FROM external_catalog_state s CROSS JOIN unnest(${visibleLocaleMasks}) AS visible(mask) WHERE s.id=1`;
 function scopedSearchJoin(query:CatalogMatchQuery,keywordMatch:boolean) {
   const table=keywordMatch?'external_catalog_keyword_match':'external_catalog_search';
   const fields=query.q?.includes('\n')?',stock_text,make_text,model_text,title_text':'';
@@ -461,9 +500,32 @@ function scopedSearchJoin(query:CatalogMatchQuery,keywordMatch:boolean) {
     WHERE locale=$1::text AND listing_id=f.listing_id OFFSET 0) s ON true`;
 }
 type MatchSourceOptions = {scope?:string;selected?:boolean;mode?:KeywordMatchMode;needsFilter?:boolean};
+
+function modelPriceMatches(match:ReturnType<typeof matches>) {
+  const criteria=filterVisible+match.structured;
+  // Migration 0011 requires a publication time for every nonzero locale
+  // mask. Its generated label_order ends in that listing's non-null UUID.
+  // The make/price covering index has this key and the other filter facts.
+  return `FROM (
+    WITH eligible AS MATERIALIZED (
+      SELECT right(f.label_order,36)::uuid AS listing_id,f.price_cny FROM external_catalog_filter f ${criteria}
+    ), batches AS (
+      SELECT array_agg(listing_id) AS ids FROM (
+        SELECT listing_id,(row_number() OVER (ORDER BY listing_id)-1)/512 AS batch FROM eligible
+      ) numbered GROUP BY batch
+    ), documents AS MATERIALIZED (
+      SELECT matched.listing_id FROM batches CROSS JOIN LATERAL (
+        SELECT s.listing_id FROM external_catalog_search s
+        WHERE s.locale=$1::text AND s.listing_id=ANY(batches.ids)${match.search} OFFSET 0
+      ) matched
+    )
+    SELECT e.listing_id,e.price_cny FROM eligible e JOIN documents d USING(listing_id)
+  ) f WHERE true`;
+}
 function matchSource(query:CatalogMatchQuery,match:ReturnType<typeof matches>,{
   scope='',selected=false,mode='legacy',needsFilter=false,
 }:MatchSourceOptions={}) {
+  if(mode==='model-price'&&!selected)return modelPriceMatches(match);
   if(isScopedShortKeywordSearch(query)) {
     if(mode==='scoped-cover'&&!selected&&query.locale!=='zh') {
       const hits=keywordScopeHits(query.locale,match.keywordScope,match.search);
@@ -480,6 +542,12 @@ function matchSource(query:CatalogMatchQuery,match:ReturnType<typeof matches>,{
   if(mode==='projection'||mode==='chinese-projection') {
     const search=match.search.replace('s.search_document','f.search_document');
     const table=mode==='chinese-projection'?'public.external_catalog_keyword_match_zh':'external_catalog_keyword_match';
+    if(needsFilter||needsExternalFilterRecord(query)) {
+      // The compact row proves the complete localized literal. Prices and
+      // mileage remain on the live scalar filter in this same snapshot.
+      return `FROM ${table} s JOIN external_catalog_filter f ON f.listing_id=s.listing_id${exportJoin(query)}
+        ${filterVisible} AND s.locale=$1::text${match.structured}${match.search}${scope}`;
+    }
     return `FROM ${table} f WHERE f.locale=$1::text${match.structured}${search}${scope}`;
   }
   if(match.indexedHan&&query.make&&!selected) {
@@ -510,19 +578,55 @@ function canUseExternalPowerYearGroups(query:CatalogMatchQuery) {
     && (!query.exportStatus||query.exportStatus==='all');
 }
 
+function isShallowOffsetCardPage(query:PublicVehicleQuery) {
+  return query.projection==='card'&&!query.cursor&&!query.pagination&&(query.page-1)*query.pageSize<=48;
+}
 export function isShallowNumberedCardPage(query:PublicVehicleQuery) {
-  return query.projection==='card' && !query.cursor && !query.pagination && (query.sort??'newest')==='newest'
-    && (query.page-1)*query.pageSize<=48;
+  return isShallowOffsetCardPage(query)&&(query.sort??'newest')==='newest';
 }
 
-type RegisteredKeywordTerm = { id: number; total: number };
+type RegisteredKeywordTerm = { id: number; total?: number; dictionary?: true };
 export async function readRegisteredKeywordTerm(tx:Queryable,query:PublicVehicleQuery,mode:KeywordMatchMode):
 Promise<RegisteredKeywordTerm|undefined> {
-  if ((mode!=='projection'&&mode!=='chinese-projection')||!isShallowNumberedCardPage(query)||!query.q||
-    query.q.includes('\n')||externalInquiryNumber(query.q)||matches(query).structured) return undefined;
-  const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count::int AS total
-    FROM public.external_keyword_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
-  return term;
+  if(!query.q||query.q.includes('\n')||externalInquiryNumber(query.q))return undefined;
+  const factRange=query.locale!=='zh'&&hasThreeSearchCharacters(query.q)&&
+    (query.mileageMin!==undefined||query.mileageMax!==undefined||query.priceMin!==undefined||query.priceMax!==undefined)&&
+    (!query.exportStatus||query.exportStatus==='all');
+  if(!factRange&&((mode!=='projection'&&mode!=='chinese-projection')||matches(query).structured))return undefined;
+  // Both ready views require the underlying locale projection to be active.
+  // A term with additional fact ranges has no precomputed filtered total.
+  const {rows:[status]}=await tx.query<{id:number|null;total:number|null;dictionary:boolean}>(`SELECT existing.id,existing.total,
+    has_table_privilege(to_regclass('public.external_dictionary_terms_ready'),'SELECT')
+    AND has_table_privilege(to_regclass('public.external_dictionary_members'),'SELECT') AS dictionary
+    FROM (VALUES(1)) probe(n) LEFT JOIN LATERAL (
+      SELECT term_id AS id,member_count::int AS total FROM public.external_keyword_terms_ready
+      WHERE locale=$1 AND literal=lower($2)
+    ) existing ON true`,[query.locale,query.q]);
+  if (status?.id!=null && status.total!=null) return factRange?{id:status.id}:{id:status.id,total:status.total};
+  if (!status?.dictionary || (!factRange && mode!=='projection')) return undefined;
+  const {rows:[term]}=await tx.query<RegisteredKeywordTerm>(`SELECT term_id AS id,member_count AS total
+    FROM public.external_dictionary_terms_ready WHERE locale=$1 AND literal=lower($2)`,[query.locale,query.q]);
+  if(!term)return undefined;
+  return factRange?{id:term.id,dictionary:true}:{...term,dictionary:true};
+}
+
+export function externalListReadPlan(query:PublicVehicleQuery,countMode:KeywordMatchMode,indexedHan:boolean,term?:RegisteredKeywordTerm) {
+  const sort=query.sort??'newest';
+  if(countMode==='model-price'){
+    const combined=isShallowOffsetCardPage(query)&&sort.startsWith('price_');
+    const pageMode:KeywordMatchMode=combined?countMode:'legacy';
+    return {pageMode,pageTerm:undefined,countWithSearchPage:combined};
+  }
+  const numericPage=!term&&isShallowOffsetCardPage(query)&&numericSort(sort)&&Boolean(query.q)&&
+    (countMode==='projection'||countMode==='chinese-projection')&&
+    (needsExternalFilterRecord(query)||(sort.startsWith('price_')&&query.priceView==='usd'));
+  const filteredTerm=term!==undefined&&term.total===undefined;
+  const pageMode=!filteredTerm&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query)||numericPage)?countMode:'legacy';
+  // A ready term already supplies either an exact total or an indexed count
+  // within current bounds. Keep its ordinary ordered index for selecting cards.
+  const pageTerm=sort==='newest'&&term?.total!==undefined?term:undefined;
+  const countWithSearchPage=!term&&(numericPage||canCountExternalSearchPage(query,indexedHan,pageMode));
+  return {pageMode,pageTerm,countWithSearchPage};
 }
 
 export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=false,mode:KeywordMatchMode='legacy') {
@@ -533,12 +637,21 @@ export function canCountExternalSearchPage(query:PublicVehicleQuery,indexedHan=f
       && (indexedHan||mode==='chinese-projection'||hasThreeSearchCharacters(query.q)));
 }
 
-export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=false,mode:KeywordMatchMode='legacy'): Promise<number> {
+export async function countExternal(tx: Queryable, query: CatalogMatchQuery,quote:FxQuote|null=null,indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm): Promise<number> {
+  if(term) {
+    const {structured,values}=matches({...query,q:undefined},quote);
+    const members=term.dictionary?'public.external_dictionary_members':'public.external_keyword_term_members';
+    const language=term.dictionary?' AND m.locale=$1::text':'';
+    const termId=values.push(term.id);
+    const result=await tx.query<{total:number}>(`SELECT count(*)::int AS total FROM ${members} m
+      JOIN external_catalog_filter f ON f.listing_id=m.listing_id
+      ${filterVisible}${structured} AND m.term_id=$${termId}::integer${language}`,values);
+    return result.rows[0]!.total;
+  }
   const match=matches(query,quote,indexedHan),{where,values}=match;
   if (!where) {
     // Count the same active locale masks in the caller's catalog snapshot.
-    const result = await tx.query<{total:number|null}>(`SELECT sum(s.locale_counts[visible.mask])::int AS total
-      FROM external_catalog_state s CROSS JOIN unnest(${visibleLocaleMasks}) AS visible(mask) WHERE s.id=1`, values);
+    const result = await tx.query<{total:number|null}>(activeSupplierLocaleCountSql, values);
     const total = result.rows[0]?.total;
     if (total == null) throw new ApiError(503,'SERVICE_UNAVAILABLE','Public catalog is temporarily unavailable.',undefined,true);
     return total;
@@ -562,8 +675,38 @@ function externalUsdSort(quote:FxQuote|null, values:unknown[]) {
     THEN ${exactUsdSortValue('f.price_cny',`$${last}::numeric`)} END`;
 }
 
+// A complete prefix in the global public order also proves the localized
+// page. If too few exact matches occur among these keys, materialize the
+// ordinary full match once for both count and page.
+function newestMatchCtes(matched:string,literal:string,needed:number,values:unknown[],checkedCount?:number) {
+  const probeSize=384;
+  const word=`$${values.push(literal)}::text`,need=`$${values.push(needed)}::integer`;
+  const total=checkedCount===undefined?`SELECT CASE WHEN complete THEN (SELECT count(*)::int FROM eligible)
+        ELSE (SELECT count(*)::int FROM remaining) END AS total FROM proof`:`SELECT $${values.push(checkedCount)}::int AS total`;
+  return `eligible AS NOT MATERIALIZED (${matched}),
+    observed AS MATERIALIZED (
+      SELECT recent.listing_id,recent.published_at FROM (
+        SELECT f.listing_id,f.published_at FROM external_catalog_filter f WHERE f.active AND f.locale_mask<>0
+        ORDER BY f.published_at DESC,f.listing_id LIMIT ${probeSize}
+      ) recent CROSS JOIN LATERAL (
+        SELECT 1 FROM eligible item WHERE item.listing_id=recent.listing_id OFFSET 0
+      ) exact WHERE EXISTS (
+        SELECT 1 FROM pg_catalog.pg_stats stats CROSS JOIN LATERAL (
+          SELECT count(*) AS sample_count,count(*) FILTER(WHERE strpos(doc,lower(${word}))>0) AS hits
+          FROM unnest((stats.histogram_bounds::text::text[])[1:128]) sample(doc)
+        ) density WHERE stats.schemaname='public' AND stats.tablename='external_catalog_keyword_match_'||$1::text
+          AND stats.attname='search_document' AND NOT stats.inherited AND density.sample_count>=20
+          AND density.hits*${probeSize} >= density.sample_count*${need}*1.5
+      ) ORDER BY recent.published_at DESC,recent.listing_id LIMIT ${need}
+    ), proof AS MATERIALIZED (SELECT count(*)>=${need} AS complete FROM observed),
+    remaining AS MATERIALIZED (SELECT * FROM eligible WHERE NOT (SELECT complete FROM proof)),
+    matching AS NOT MATERIALIZED (
+      SELECT * FROM observed WHERE (SELECT complete FROM proof) UNION ALL SELECT * FROM remaining
+    ), totals AS MATERIALIZED (${total})`;
+}
+
 export async function listExternalPage(tx: Queryable, query: PublicVehicleQuery, limit: number, offset: number, time: number, after?: CatalogAnchor,quote:FxQuote|null=null, countMatches=false,
-  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm):
+  selectedIds?:readonly string[],indexedHan=false,mode:KeywordMatchMode='legacy',term?:RegisteredKeywordTerm,checkedCount?:number):
 Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];total?:number}> {
   const match=matches(query,quote,indexedHan);
   const values=term?[query.locale,term.id]:match.values;
@@ -577,22 +720,24 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     SELECT * FROM external_catalog_filter WHERE listing_id=ANY($${values.push(selectedIds)}::uuid[])
   ), `:'';
   const matched=term
-    ? 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
+    ? term.dictionary
+      ? 'SELECT f.listing_id,f.published_at FROM public.external_dictionary_members f WHERE f.term_id=$2::integer AND f.locale=$1::text'
+      : 'SELECT f.listing_id,f.published_at FROM public.external_keyword_term_members f WHERE f.term_id=$2::integer'
     : `SELECT f.listing_id${sortSelect} ${matchSource(query,match,{mode,selected:Boolean(selectedIds),
       needsFilter:sort==='mileage_asc'||sort.startsWith('price_')})}`;
-  const includeTotal=!term&&countMatches&&!selectedIds&&!after&&canCountExternalSearchPage(query,indexedHan,mode);
-  // A verified compact match needs one scan even for broad terms. Reuse only
-  // listing IDs and publication times for the exact count and bounded top-N.
+  const includeTotal=!term&&countMatches&&!selectedIds&&!after&&
+    externalListReadPlan(query,mode,indexedHan,term).countWithSearchPage;
+  // The verified projection can give an exact count at any literal frequency.
   // Keep the capped probe for the legacy search/filter join.
   const compact=mode==='projection'||mode==='chinese-projection';
-  const matchLimit=includeTotal&&!compact
+  const matchLimit=includeTotal&&!compact&&mode!=='model-price'
     ? query.locale!=='zh'&&!match.structured&&query.q&&findBrand({id:query.q,name:query.q})
       ? 49_152 : maxCombinedSearchMatches
     : undefined;
   const matchBound=matchLimit===undefined?'':` LIMIT ${matchLimit+1}`;
   const withinBound=matchLimit===undefined?'':` WHERE (SELECT total FROM totals)<=${matchLimit}`;
   const selection=includeTotal?`SELECT f.* FROM matching f${withinBound}`:matched;
-  const order=numeric?`ORDER BY ${catalogOrder(column,'f.listing_id',sort)}`:filterOrdered;
+  const order=numeric?`ORDER BY ${catalogOrder(includeTotal?'f.sort_value':column,'f.listing_id',sort)}`:filterOrdered;
   let picked:string;
   if(after && !numeric) {
     values.push(after.publishedAt,after.id);
@@ -616,11 +761,19 @@ Promise<{items:Array<PublicVehicle|PublicVehicleCard>;anchors:CatalogAnchor[];to
     FROM picked JOIN external_catalog c ON c.listing_id=picked.listing_id
     JOIN external_listings l ON l.id=c.listing_id${localeJoin}${extrasJoin}
     ${visible}`;
+  // Numeric top-N and COUNT use the same snapshot. Let PostgreSQL discard
+  // the price conversion in the count branch and use an ordered fact index
+  // for the page when cheaper, without spooling all matched numeric keys.
+  const materialization=numeric&&mode!=='model-price'?'NOT MATERIALIZED':'MATERIALIZED';
+  const pricePage=includeTotal&&numeric&&compact
+    ? usdPricePageCtes(matched,query,quote,limit+offset,values,checkedCount) : undefined;
+  const countCtes=pricePage??(includeTotal&&!numeric&&compact&&query.q&&!needsExternalFilterRecord(query)&&!isScopedShortKeywordSearch(query)
+    ? newestMatchCtes(matched,query.q,limit+offset,values,checkedCount)
+    : `matching AS ${materialization} (${matched}${matchBound}), totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching)`);
   const result=await tx.query<CatalogRow & {cursor_published_at:string;cursor_sort_value?:string|null;total?:number}>(includeTotal
-    ? `WITH matching AS MATERIALIZED (${matched}${matchBound}),
-      totals AS MATERIALIZED (SELECT count(*)::int AS total FROM matching), picked AS MATERIALIZED (${picked})
+    ? `WITH ${countCtes}, picked AS MATERIALIZED (${picked})
       SELECT page.*, totals.total FROM totals
-      LEFT JOIN (${page}) page ON true ORDER BY page.published_at DESC,page.listing_id`
+      LEFT JOIN (${page}) page ON true ORDER BY ${numeric?catalogOrder('page.cursor_sort_value::numeric','page.listing_id',sort):'page.published_at DESC,page.listing_id'}`
     : `WITH ${selected}picked AS MATERIALIZED (${picked}) ${page}
       ${numeric?`ORDER BY ${catalogOrder('picked.sort_value','c.listing_id',sort)}`:ordered}`,values);
   const total=result.rows[0]?.total;
@@ -644,14 +797,17 @@ type FacetLabelKind = typeof facetLabelKinds[number];
 function externalFacetLabel(kind:FacetLabelKind) {
   const label=`label.${kind}_label`;
   if(kind==='generation')return label;
-  return `CASE WHEN coalesce(overrides.data->'facts' ? '${kind}',false)
-    OR labels.localized->$1::text->'display'->'${kind}'->>'provenance'='human' THEN ${label}
-    ELSE coalesce(extra.data->'names'->'${kind}'->>'text',${label}) END`;
+  const alternative=`extra.data->'names'->'${kind}'->>'text'`;
+  // Only a competing source spelling needs the wider publication or override.
+  // The search row's FK already proves that its publication is present.
+  return `CASE WHEN ${alternative} IS NULL OR (${alternative}) COLLATE "C" = ${label} COLLATE "C" THEN ${label}
+    WHEN (SELECT o.data->'facts' ? '${kind}' FROM external_listing_overrides o WHERE o.listing_id=label.listing_id)
+      OR (SELECT c.localized->label.locale->'display'->'${kind}'->>'provenance'='human'
+          FROM external_catalog c WHERE c.listing_id=label.listing_id) THEN ${label}
+    ELSE ${alternative} END`;
 }
 
-const facetLabelJoins = `JOIN external_catalog labels ON labels.listing_id=label.listing_id
-  LEFT JOIN external_listing_overrides overrides ON overrides.listing_id=label.listing_id
-  LEFT JOIN external_vehicle_extras extra ON extra.listing_id=label.listing_id AND extra.locale=label.locale`;
+const facetLabelJoins = 'LEFT JOIN external_vehicle_extras extra ON extra.listing_id=label.listing_id AND extra.locale=label.locale';
 
 // The search row already references the catalog. Only a competing trim name
 // needs the wider publication and override lookups to decide which one wins.
@@ -671,7 +827,7 @@ const variantWinnerLabels = `SELECT label.listing_id,label.generation_label AS g
   ) extra ON true`;
 
 type OverviewFacetRow = CatalogFacetRow & {pending_make_winner?:string|null};
-export type SupplierFacetPhase = 'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_pending_labels'|'supplier_label_fallback';
+export type SupplierFacetPhase = 'supplier_block_overview'|'supplier_overview_rollup'|'supplier_global_rollup'|'supplier_variant_projection'|'supplier_pending_labels'|'supplier_label_fallback';
 
 async function resolvePendingOverviewLabels(tx:Queryable,rows:OverviewFacetRow[],locale:Locale,observe?: (phase:SupplierFacetPhase)=>void,
   beforeSupplement?:()=>Promise<void>) {
@@ -737,24 +893,32 @@ function externalOverviewGroups(withModels:boolean) {
 
 // The global counters avoid scanning every visible listing. Resolve the names
 // from live winner rows to retain staff overrides and locale label precedence.
-function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
+function globalOverviewStatement(groups:string, withModels:boolean, scope='', singleModel=false) {
   const modelMasks=withModels?`, model_masks AS MATERIALIZED (
     SELECT make_id,model_id,bit_or(1 << locale_mask) AS mask_bits
     FROM atoms WHERE make_id IS NOT NULL AND model_id IS NOT NULL GROUP BY make_id,model_id
   )`:'';
-  const modelWinners=withModels?`UNION ALL
-    SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
-    JOIN model_masks masks ON masks.make_id=g.make_id AND masks.model_id=g.id
-    CROSS JOIN LATERAL (
+  const perModelWinner=(make:string,model:string,presentMask:string)=>`CROSS JOIN LATERAL (
       SELECT candidate.listing_id FROM unnest(${visibleLocaleMasks}) AS visible(mask)
       CROSS JOIN LATERAL (
         SELECT f.listing_id,f.published_at FROM external_catalog_filter f
         WHERE f.active AND f.locale_mask<>0 AND f.make_id IS NOT NULL AND f.model_id IS NOT NULL
-          AND f.make_id=g.make_id AND f.model_id=g.id AND f.locale_mask=visible.mask
+          AND f.make_id=${make} AND f.model_id=${model} AND f.locale_mask=visible.mask
         ${filterOrdered} LIMIT 1
-      ) candidate WHERE (masks.mask_bits & (1 << visible.mask))<>0
+      ) candidate${presentMask}
       ORDER BY candidate.published_at DESC,candidate.listing_id LIMIT 1
-    ) winner WHERE g.kind='model'`:'';
+    ) winner`;
+  const modelWinners=withModels?`UNION ALL
+    SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
+    JOIN model_masks masks ON masks.make_id=g.make_id AND masks.model_id=g.id
+    ${perModelWinner('g.make_id','g.id',' WHERE (masks.mask_bits & (1 << visible.mask))<>0')} WHERE g.kind='model'`:'';
+  // Keep the make label within the selected model, using one ordered lookup
+  // per visible language mask even if few vehicles in this brand match it.
+  const makeWinner=singleModel?perModelWinner('g.id','$3::text',''):`CROSS JOIN LATERAL (
+      SELECT f.listing_id FROM external_catalog_filter f
+      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
+      ${filterOrdered} LIMIT 1
+    ) winner`;
   return `WITH atoms AS MATERIALIZED (
     SELECT f.dimensions[1] AS make_id,f.dimensions[2] AS model_id,f.dimensions[3] AS powertrain,
       f.dimensions[4] AS drivetrain,f.dimensions[5]::integer AS model_year,f.has_trim AS has_trims,
@@ -762,11 +926,7 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
     FROM external_catalog_global_facets f ${groupVisible}${scope}
   )${groups}${modelMasks}, winners AS MATERIALIZED (
     SELECT g.kind,g.id,g.make_id,winner.listing_id FROM facets g
-    CROSS JOIN LATERAL (
-      SELECT f.listing_id FROM external_catalog_filter f
-      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
-      ${filterOrdered} LIMIT 1
-    ) winner WHERE g.kind='make'
+    ${makeWinner} WHERE g.kind='make'
     ${modelWinners}
   ), winner_labels AS MATERIALIZED (
     SELECT winner.kind,winner.id,winner.make_id,
@@ -778,15 +938,78 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='') {
     AND winner.make_id IS NOT DISTINCT FROM g.make_id`;
 }
 
+// Counts come from independently accumulated axes over the signed, overlay-corrected
+// member set. Read only the actual current winner per make; historical nameless
+// winners require the original SQL's within-selection search for the next label.
+export async function externalBlockOverview(tx:Queryable,locale:Locale,total:number,overview:BlockOverviewCounts) {
+  if(!Number.isSafeInteger(total)||total<0||total>2147483647||!overview||
+      typeof overview.hasTrims!=='boolean'||typeof overview.hasGenerations!=='boolean')return;
+  const rows:CatalogFacetRow[]=[];
+  function add(kind:string,id:string|null,count:number,name:string|null=null){
+    rows.push({kind,id,make_id:null,model_id:null,count,name});
+  }
+  add('total',null,total);add('hasTrims',null,Number(overview.hasTrims));add('hasGenerations',null,Number(overview.hasGenerations));
+  const dims=[['make',overview.makes,2048],['year',overview.years,512],['powertrain',overview.powertrains,8],['drivetrain',overview.drivetrains,4]] as const;
+  for(const [kind,items,limit] of dims){
+    if(!Array.isArray(items)||items.length>limit)return;
+    const seen=new Set<string>();let count=0;
+    for(const item of items){
+      if(!item||typeof item.id!=='string'||!item.id||item.id.length>160||seen.has(item.id)||
+        !Number.isSafeInteger(item.count)||item.count<=0)return;
+      seen.add(item.id);count+=item.count;
+      if(kind!=='make')add(kind,item.id,item.count);
+    }
+    if(count>total)return;
+  }
+  if(total===0&&(overview.hasTrims||overview.hasGenerations))return;
+  if(overview.makes.some(m=>!/^[-]?[0-9]{1,18}$/.test(m.publishedUs)||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(m.winner)))return;
+  if(overview.makes.length) {
+    const {rows:labels}=await tx.query<{id:string;name:string|null}>(`SELECT w.id,${externalFacetLabel('make')} AS name
+      FROM jsonb_to_recordset($2::jsonb) AS w(id text,winner uuid,"publishedUs" bigint)
+      CROSS JOIN LATERAL (SELECT f.listing_id FROM external_catalog_filter f ${filterVisible}
+        AND f.listing_id=w.winner AND f.make_id=w.id AND (extract(epoch FROM f.published_at)*1000000)::bigint=w."publishedUs" OFFSET 0) current
+      JOIN external_catalog_search label ON label.listing_id=current.listing_id AND label.locale=$1::text
+      ${facetLabelJoins}`,[locale,JSON.stringify(overview.makes)]);
+    if(labels.length!==overview.makes.length)return;
+    const byId=new Map(labels.map(item=>[item.id,item.name]));
+    for(const make of overview.makes){
+      const name=byId.get(make.id);
+      if(name==null)return;
+      add('make',make.id,make.count,name&&isPublicText(name)?name:fallbackExternalTitle(locale).text);
+    }
+  }
+  return rows;
+}
 export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quote:FxQuote|null=null, pairs?: readonly CatalogModelPair[],
   observe?: (phase:SupplierFacetPhase)=>void, beforeSupplement?:()=>Promise<void>) {
   const {projection}=query;
   const overview=isFacetOverview(projection);
   const shortScoped=isScopedShortKeywordSearch(query);
   const indexedHan=await preferIndexedHanPair(tx,query);
-  const mode=!indexedHan&&(shortScoped||overview&&!pairs) ? await externalKeywordMatchMode(tx,query) : 'legacy';
+  // Full English/Russian facets can match verified compact text and use the
+  // same live filter join as the list to count eligible prices.
+  const probeKeyword=!pairs&&(projection!==undefined||Boolean(query.q&&query.locale!=='zh'));
+  const mode=!indexedHan&&(shortScoped||probeKeyword) ? await externalKeywordMatchMode(tx,query,overview?'overview':'facets') : 'legacy';
   if(isChineseHanPair(query))await beforeSupplement?.();
   const match=matches(query,quote,indexedHan),{values}=match;
+  if(projection==='variants' && !pairs && match.makeModelOnly) {
+    const ready=await tx.query<{generation:string}>(`SELECT generation FROM public.external_variant_scopes
+      WHERE make_id=$1 AND model_id=$2 AND phase='ready'`,[query.make,query.model]);
+    await beforeSupplement?.();
+    if(ready.rows[0]) {
+      observe?.('supplier_variant_projection');
+      const result=await tx.query<CatalogFacetRow>(`SELECT d.kind,d.id,$2::text AS make_id,$3::text AS model_id,
+        count(*)::int AS count,substring(min((m.label_order||d.name) COLLATE "C") FROM 55) AS name
+        FROM public.external_variant_members m CROSS JOIN LATERAL (VALUES
+          ('trim',m.trim_id,m.trim_names[$1::int]),('generation',m.generation_id,m.generation_names[$1::int])
+        ) d(kind,id,name)
+        WHERE m.make_id=$2 AND m.model_id=$3 AND m.generation=$4::uuid AND (m.locale_mask & (1 << ($1::int-1)))<>0
+          AND d.id IS NOT NULL GROUP BY d.kind,d.id`,
+        [['zh','en','ru'].indexOf(query.locale)+1,query.make,query.model,ready.rows[0].generation]);
+      return result.rows.map(row=>row.name && isPublicText(row.name)?row:{...row,name:fallbackExternalTitle(query.locale).text});
+    }
+  }
   const scope=pairs?` AND ${catalogModelScope(values,pairs,'f.make_id','f.model_id')}`:'';
   const where=match.where+scope;
   const matchingValues=[...values];
@@ -795,9 +1018,34 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   const full=projection===undefined;
   const currency=query.priceView==='usd'?'USD':'CNY';
   let priceAvailable='f.price_cny IS NOT NULL';
+  const unpriced=['p.price_cny IS NULL'];
+  let usePriceExceptions=true;
   if(full && query.priceView==='usd') {
     const range=usdSourceRange('CNY',quote);priceAvailable='false';
-    if(range){values.push(range.minimum,range.maximum);priceAvailable=`coalesce(f.price_cny>=$${values.length-1}::numeric AND f.price_cny<=$${values.length}::numeric,false)`;}
+    if(range){
+      values.push(range.minimum,range.maximum);
+      const low=`$${values.length-1}::numeric`,high=`$${values.length}::numeric`;
+      priceAvailable=`coalesce(f.price_cny>=${low} AND f.price_cny<=${high},false)`;
+      // If the FX range cuts through stored numeric(16,2) prices, its complement
+      // can contain almost every listing. Use the normal price join in that case.
+      usePriceExceptions=range.maximum==='99999999999999.99';
+      unpriced.push(`p.price_cny<${low}`,`p.price_cny>${high}`);
+    }
+  }
+  let source=matchSource(query,match,{scope,mode,needsFilter:full});
+  if(full&&usePriceExceptions&&mode==='projection'&&!shortScoped&&!needsExternalFilterRecord(query)) {
+    // The verified text row already proves visibility and all dictionary facts.
+    // Only missing or non-convertible prices affect the currency count.
+    source=matchSource(query,match,{scope,mode});
+    if(priceAvailable!=='false') {
+      const make=match.keywordScope.make;
+      // The make/price index covers label_order, whose final 36 bytes are the UUID.
+      const id=make?'right(p.label_order,36)::uuid':'p.listing_id';
+      const ranges=unpriced.map(predicate=>`SELECT ${id} AS listing_id FROM external_catalog_filter p
+        WHERE p.active AND p.locale_mask<>0${make?` AND p.make_id=${make}`:''} AND ${predicate}`);
+      source=`FROM (SELECT f.* ${source}) f LEFT JOIN (${ranges.join(' UNION ALL ')}) unpriced ON unpriced.listing_id=f.listing_id`;
+      priceAvailable='unpriced.listing_id IS NULL';
+    }
   }
   const inputColumns=overview?[...new Set([...dimensions,'model_id','trim_id','generation_id'])]:dimensions;
   const matchedDimensions=inputColumns.map(column=>column==='price_available'?`${priceAvailable} AS price_available`:`f.${column}`);
@@ -815,7 +1063,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   // exact counts. Overview keeps only overview dimensions in the grouping; variant
   // IDs contribute to availability without producing per-variant dictionaries.
   const useRollup=!pairs&&projection==='overview'&&canUseExternalPowerYearGroups(query);
-  const useGlobal=overview&&!pairs&&!where;
+  const useGlobal=overview&&!pairs&&(!where||match.makeOnly||match.makeModelOnly);
   const useGlobalHomeModels=projection==='home-models'&&pairs!==undefined&&!match.where;
   const useGlobalBrandModels=projection==='models'&&!pairs&&match.makeOnly;
   const useGlobalFacets=useGlobal||useGlobalHomeModels||useGlobalBrandModels;
@@ -823,7 +1071,10 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   // last. Constrain the existing (locale_mask, dimensions) index by brand.
   const globalScope=useGlobalHomeModels
     ?` AND ${catalogModelScope([query.locale],pairs,'f.dimensions[1]','f.dimensions[2]')}`:
-    useGlobalBrandModels?` AND f.dimensions >= ARRAY[$2::text]
+    match.makeModelOnly?` AND f.dimensions >= ARRAY[$2::text,$3::text]
+      AND f.dimensions <= ARRAY[$2::text,$3::text,NULL,NULL,NULL]
+      AND f.dimensions[1]=$2::text AND f.dimensions[2]=$3::text`:
+    match.makeOnly?` AND f.dimensions >= ARRAY[$2::text]
       AND f.dimensions <= ARRAY[$2::text,NULL,NULL,NULL,NULL] AND f.dimensions[1]=$2::text`:'';
   const atoms=useRollup?`atoms AS MATERIALIZED (
     SELECT f.make_id,f.powertrain,f.drivetrain,f.model_year,f.trim_count>0 AS has_trims,
@@ -833,7 +1084,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
     FROM external_catalog_overview_groups f ${groupVisible}${where}
   )`:`matched AS NOT MATERIALIZED (
     SELECT ${matchedDimensions.join(',')},f.label_order
-    ${matchSource(query,match,{scope,mode,needsFilter:full})}${variantPresence}
+    ${source}${variantPresence}
   ), atoms AS MATERIALIZED (
     SELECT ${groupBy},${overview?`${facetAvailability},`:''}
       min(label_order COLLATE "C") FILTER (WHERE make_id IS NOT NULL) AS label_order,count(*)::int AS row_count
@@ -843,7 +1094,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   if(useGlobalFacets)observe?.('supplier_global_rollup');
   // Select the name from the same atom that supplies the ordered winning ID.
   // Tied keys identify the same vehicle, so a filled copy of that name is safe.
-  const statement=useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope):
+  const statement=useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope,match.makeModelOnly):
     useRollup?`WITH ${atoms}${groups}, winner_labels AS (
     SELECT DISTINCT ON (make_id) make_id,make_name,
       CASE WHEN label_pending THEN substring(label_order FROM 19 FOR 36)::uuid END AS pending_make_winner
@@ -875,9 +1126,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
       CROSS JOIN LATERAL (
         SELECT ${name} AS name ${filterFrom(query,'external_catalog_filter',!shortScoped)}${shortScoped?scopedSearchJoin(query,mode!=='legacy'):''}
         JOIN external_catalog_search label ON label.listing_id=f.listing_id AND label.locale=$1::text
-        JOIN external_catalog labels ON labels.listing_id=f.listing_id
-        LEFT JOIN external_listing_overrides overrides ON overrides.listing_id=f.listing_id
-        LEFT JOIN external_vehicle_extras extra ON extra.listing_id=f.listing_id AND extra.locale=$1::text
+        ${facetLabelJoins}
         ${filterVisible}${where} AND ${name} IS NOT NULL AND CASE missing.kind
           WHEN 'make' THEN f.make_id=missing.id
           WHEN 'model' THEN f.make_id=missing.make_id AND f.model_id=missing.id

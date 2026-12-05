@@ -25,7 +25,9 @@ import {emptyLocalization,syncLocalization,applyLocalizationInput,projectDisplay
 import type { LocalMediaStore } from '../media/storage.js';
 import { attachVersionedMediaUrls } from '../media/versions.js';
 import { preparePublication, currentConfirmation, publicationReadiness, requirePublicationReady, checkPreviewProof, requirePublicationActor } from './publication.js';
-import { aggregateCatalogFacets, canCountExternalSearchPage, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalKeywordMatchMode, getExternalPublic, isScopedShortKeywordSearch, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { aggregateCatalogFacets, catalogModelScope, eligibleExternalHomeIds, facetLabelOrder, countExternal, externalFacets, externalBlockOverview, externalKeywordMatchMode, externalListReadPlan, getExternalPublic, isShallowNumberedCardPage, listExternalPage, listingUuid, preferIndexedHanPair, readRegisteredKeywordTerm, readExternalHomeModelPairs, readExternalHomeVehicles, readExternalMarketCards, type CatalogFacetRow, type CatalogAnchor, type CatalogModelPair, type SupplierFacetPhase } from '../external/catalog.js';
+import { literalCountCoversFacts, readLiteralCoverage } from '../external/catalog-literal-coverage.js';
+import { blockOverviewQuery, lockCatalogBlockSources, readCatalogBlockPage, supportsCatalogBlockPage, type CatalogBlockReader, type CatalogBlockTicket } from '../external/catalog-block-page.js';
 import { getStaffReport } from '../external/reports.js';
 import { publicExternalDisplay, publicExternalSource } from '../external/public-source.js';
 import { catalogOrder, catalogSeek, numericSort, usdSortAmount } from '../external/cursor.js';
@@ -65,6 +67,37 @@ const adminUploaderJoin = `LEFT JOIN staff uploader ON uploader.id=(SELECT a.act
   WHERE a.vehicle_id=v.id AND a.operation='vehicle.create' ORDER BY a.created_at,a.id LIMIT 1)`;
 const publicLocalizationJoin='LEFT JOIN publication_localizations pl ON pl.publication_id=p.id';
 const publicFrom=`FROM vehicles v JOIN vehicle_publications p ON p.id=v.published_revision_id ${publicLocalizationJoin}`;
+// Keyword matching and the selected cards each read several fields of the same
+// immutable publication and locale projections. An empty-object concatenation materializes each
+// JSON object once per current revision. OFFSET 0 keeps PostgreSQL from inlining it and
+// fetching/decompressing the full TOAST value again for every field.
+const staffKeywordFrom=`FROM vehicles v JOIN LATERAL (
+  SELECT current_publication.id,current_publication.data || '{}'::jsonb AS data
+  FROM vehicle_publications current_publication WHERE current_publication.id=v.published_revision_id OFFSET 0
+) p ON true LEFT JOIN LATERAL (
+  SELECT current_localization.publication_id,current_localization.data,
+    current_localization.projections || '{}'::jsonb AS projections
+  FROM publication_localizations current_localization WHERE current_localization.publication_id=p.id OFFSET 0
+) pl ON true`;
+// A missing input reads that exact immutable revision. The live vehicle row still
+// owns publication state, inventory, stock number and microsecond ordering.
+const compactStaffFrom=`FROM vehicles v
+  LEFT JOIN public.staff_catalog_publications compact ON compact.publication_id=v.published_revision_id
+  JOIN LATERAL (SELECT coalesce(compact.data,(SELECT original.data || '{}'::jsonb
+    FROM vehicle_publications original WHERE original.id=v.published_revision_id)) AS data OFFSET 0
+  ) p ON v.published_revision_id IS NOT NULL
+  LEFT JOIN public.staff_catalog_localizations localized ON localized.publication_id=v.published_revision_id
+  LEFT JOIN LATERAL (SELECT original.data,original.projections || '{}'::jsonb AS projections
+    FROM publication_localizations original WHERE localized.publication_id IS NULL
+    AND original.publication_id=v.published_revision_id OFFSET 0) missing ON true
+  CROSS JOIN LATERAL (SELECT coalesce(localized.data,missing.data) AS data,
+    coalesce(localized.projections,missing.projections) AS projections) pl`;
+async function staffCatalogFrom(tx:PoolClient) {
+  const {rows:[status]}=await tx.query<{ready:boolean}>(`SELECT
+    has_table_privilege(to_regclass('public.staff_catalog_publications'),'SELECT')
+    AND has_table_privilege(to_regclass('public.staff_catalog_localizations'),'SELECT') AS ready`);
+  return status?.ready?compactStaffFrom:staffKeywordFrom;
+}
 const publicColumns = `v.*,p.data AS publication_data,${localizationDataSql('pl')} AS published_localization,pl.bindings AS published_bindings,pl.projections`;
 const publicSelect = `SELECT ${publicColumns} ${publicFrom}`;
 // A change to any of these visible rows invalidates the ordinary manual detail.
@@ -126,7 +159,7 @@ function staffEnglishTitle(row: Row, vehicle: PublicVehicle, locale: Locale) {
   return englishCatalogTitle(display, p.facts.modelYear);
 }
 /** Card SQL projects only the selected locale and cover before rows leave PostgreSQL. */
-function staffCardSelect(locale: Locale, params: unknown[]) {
+function staffCardSelect(locale: Locale, params: unknown[], from=publicFrom) {
   params.push(locale);const lang=`$${params.length}::text`;
   const image=`(SELECT image FROM jsonb_array_elements(p.data->'images') WITH ORDINALITY AS media(image,position)
     ORDER BY coalesce((image->>'isCover')::boolean,false) DESC,position LIMIT 1)`;
@@ -145,7 +178,7 @@ function staffCardSelect(locale: Locale, params: unknown[]) {
       AND (value->>'ref' NOT LIKE 'media.%' OR value->>'ref'='media.'||lower((${image})->>'id')||'.alt')),'[]'::jsonb)) END AS published_localization,
     CASE WHEN ${projection} IS NOT NULL THEN jsonb_build_object('policyVersion',${staffProjectionPolicy},${lang},jsonb_build_object('facts',${projection}->'facts','price',${projection}->'price',
       'source',${projection}->'source','images',jsonb_build_array(${cover}),'display',${display})) END AS projections
-    ${publicFrom}`;
+    ${from}`;
 }
 function toCard(row:Row,locale:Locale,view?:'legacy'|'localized',priceView?:'usd',quote:FxQuote|null=null):PublicVehicleCard {
   const p=row.publication_data!;
@@ -268,7 +301,20 @@ function vehicleOptions(factsRows:VehicleDraftInput['facts'][],selectedMake?:str
     models:[...models.values()].filter(m=>!selectedMake||m.makeId===selectedMake).sort((a,b)=>a.makeId.localeCompare(b.makeId)||a.id.localeCompare(b.id)),
     powertrains:[...powers].map(([id,count])=>({id,count})).sort((a,b)=>a.id.localeCompare(b.id))};
 }
-const brandLabels={ids:Object.fromEntries(BRAND_CATALOG.map(brand=>[brand.catalogId,brand.labels])),aliases:Object.fromEntries(BRAND_CATALOG.flatMap(brand=>brand.aliases.map(alias=>[normalizeBrandAlias(alias),brand.labels])))};
+// Look up a scalar directly. Taking an entire nested aliases/IDs object first makes
+// PostgreSQL copy most of the dictionary for every candidate vehicle.
+const brandLabels=Object.fromEntries(locales.map(locale=>[locale,JSON.stringify(Object.fromEntries(
+  BRAND_CATALOG.flatMap(brand=>[
+    ['id:'+brand.catalogId,brand.labels[locale]],
+    ...brand.aliases.map(alias=>['name:'+normalizeBrandAlias(alias),brand.labels[locale]]),
+  ])
+))]));
+function staffBrandSql(locale:Locale,params:unknown[]) {
+  params.push(brandLabels[locale]);
+  const dictionary=`$${params.length}::jsonb`,make="p.data->'facts'->'make'";
+  return `coalesce(${dictionary}->>('id:'||lower(${make}->>'id')),
+    ${dictionary}->>('name:'||lower(btrim(regexp_replace(normalize(${make}->>'name',NFKC),'[\\s﻿]+',' ','g')))))`;
+}
 // PostgreSQL btrim defaults to ASCII space. Use the ECMAScript trim set so
 // SQL eligibility, fallbacks and DTO construction agree for every locale.
 const trimCharacters="U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'";
@@ -278,15 +324,14 @@ function staffDisplayTextSql(ref:string,locale:string) {
   return `(CASE WHEN ${currentStaffProjectionSql} THEN pl.projections->${locale}->'display'->'${ref}'->>'text'
     ELSE (SELECT ${text} FROM jsonb_array_elements(pl.data->'fields') AS field WHERE field->>'ref'='${ref}' AND ${textPresent(text)} LIMIT 1) END)`;
 }
-function publicSearch(query:Pick<PublicVehicleQuery,'q'|'locale'|'view'>,params:unknown[]):string|null {
+function publicSearch(query:Pick<PublicVehicleQuery,'q'|'locale'|'view'>,params:unknown[],brandSql?:string):string|null {
   const keyword=query.q?.trim();if(!keyword) return null;
   params.push(query.locale);const localeParameter=`$${params.length}::text`;
   params.push(keyword);const searchParameter=`$${params.length}`;
   let make="p.data->'facts'->'make'->>'name'",model="p.data->'facts'->'model'->>'name'";
   if(query.view==='localized'){
-    params.push(JSON.stringify(brandLabels));const dictionary=`$${params.length}::jsonb`;
-    const labels=`coalesce(${dictionary}->'ids'->lower(p.data->'facts'->'make'->>'id'),${dictionary}->'aliases'->lower(btrim(regexp_replace(normalize(p.data->'facts'->'make'->>'name',NFKC),'[\\s﻿]+',' ','g'))))`;
-    make=`coalesce(${labels}->>${localeParameter},${staffDisplayTextSql('make',localeParameter)})`;
+    const label=brandSql??staffBrandSql(query.locale,params);
+    make=`coalesce(${label},${staffDisplayTextSql('make',localeParameter)})`;
     model=staffDisplayTextSql('model',localeParameter);
   }
   const fields=["'HD-' || lpad(v.stock_number::text,greatest(6,length(v.stock_number::text)),'0')",make,model,
@@ -297,7 +342,7 @@ function localeVisible(locale:Locale,params:unknown[]):string {
   params.push(locale);
   return textPresent(`p.data->'content'->'title'->'translations'->$${params.length}::text->>'text'`);
 }
-function publicConditions(query:Omit<PublicFilterQuery,'projection'>,params:unknown[],quote:FxQuote|null=null):string {
+function publicConditions(query:Omit<PublicFilterQuery,'projection'>,params:unknown[],quote:FxQuote|null=null,brandSql?:string):string {
   const where=[catalogVisible,localeVisible(query.locale,params)];
   for(const [key,jsonPath] of [['make',"p.data->'facts'->'make'->>'id'"],['model',"p.data->'facts'->'model'->>'id'"],['trim',"p.data->'facts'->'trim'->>'id'"],['powertrain',"p.data->'facts'->>'powertrain'"],['generation',"pl.data->'facts'->'generation'->>'id'"],['drivetrain',"pl.data->'facts'->>'drivetrain'"]] as const){
     if(query[key]){params.push(query[key]);where.push(`${jsonPath}=$${params.length}`);}
@@ -315,25 +360,18 @@ function publicConditions(query:Omit<PublicFilterQuery,'projection'>,params:unkn
     }
   }
   if(query.exportStatus&&query.exportStatus!=='all'){params.push(query.exportStatus);where.push(`coalesce(p.data->>'exportStatus','unknown')=$${params.length}`);}
-  const search=publicSearch(query,params);if(search)where.push(search);
+  const search=publicSearch(query,params,brandSql);if(search)where.push(search);
   return where.join(' AND ');
 }
 const staffPublishedAtSql=`to_char(v.published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_published_at`;
 type StaffPageRow=Row & {cursor_published_at:string;cursor_sort_value?:string|null};
-async function readStaffKeywordPage(tx:PoolClient,locale:Locale,where:string,params:unknown[],limit:number,offset:number) {
-  const selection=staffCardSelect(locale,params).replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},`);
+async function readStaffKeywordPage(tx:PoolClient,locale:Locale,where:string,params:unknown[],limit:number,offset:number,matchFrom:string) {
+  const selection=staffCardSelect(locale,params,staffKeywordFrom).replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},`);
   params.push(limit,offset);
   const limitParameter=`$${params.length-1}`,offsetParameter=`$${params.length}`;
-  // Keep the publication lookup keyed by current revision. Flattening the join can
-  // scan historical snapshots and evaluate their large JSON fields before joining.
   const result=await tx.query<(StaffPageRow|{id:null}) & {total:number}>(`
     WITH matched_staff AS MATERIALIZED (
-      SELECT v.id,v.published_at FROM vehicles v
-      JOIN LATERAL (
-        SELECT current_publication.id,current_publication.data FROM vehicle_publications current_publication
-        WHERE current_publication.id=v.published_revision_id OFFSET 0
-      ) p ON true
-      ${publicLocalizationJoin}${where}
+      SELECT v.id,v.published_at ${matchFrom}${where}
     ), staff_total AS MATERIALIZED (
       SELECT count(*)::int AS total FROM matched_staff
     ), picked_staff AS MATERIALIZED (
@@ -346,8 +384,9 @@ async function readStaffKeywordPage(tx:PoolClient,locale:Locale,where:string,par
     ) cards ON true ORDER BY cards.published_at DESC,cards.id`,params);
   return {total:result.rows[0]!.total,rows:result.rows.filter(row=>row.id!==null)};
 }
-function staffFacetSelection(query:PublicFilterQuery,params:unknown[],quote:FxQuote|null=null,pairs?:readonly CatalogModelPair[]) {
-  const conditions=publicConditions(query,params,quote),fact="p.data->'facts'";
+function staffFacetSelection(query:PublicFilterQuery,params:unknown[],from:string,quote:FxQuote|null=null,pairs?:readonly CatalogModelPair[]) {
+  const brandSql=query.view==='localized'?staffBrandSql(query.locale,params):undefined;
+  const conditions=publicConditions(query,params,quote,brandSql),fact="p.data->'facts'";
   const where=pairs ? `${conditions} AND ${catalogModelScope(params,pairs,`${fact}->'make'->>'id'`,`${fact}->'model'->>'id'`)}` : conditions;
   const overview=query.projection==='overview';
   // The overview displays make names and needs variant IDs for availability.
@@ -355,11 +394,9 @@ function staffFacetSelection(query:PublicFilterQuery,params:unknown[],quote:FxQu
   const names:Record<string,string>={};
   if(query.view==='localized') {
     params.push(query.locale);const language=`$${params.length}::text`;
-    params.push(JSON.stringify(brandLabels));const dictionary=`$${params.length}::jsonb`;
     params.push({zh:'待翻译',en:'Awaiting translation',ru:'Ожидает перевода'}[query.locale]);const placeholder=`$${params.length}::text`;
-    const knownBrand=`coalesce(${dictionary}->'ids'->lower(${fact}->'make'->>'id'),${dictionary}->'aliases'->lower(btrim(regexp_replace(normalize(${fact}->'make'->>'name',NFKC),'[\\s﻿]+',' ','g'))))->>${language}`;
     for(const field of nameFields)
-      names[field]=`coalesce(${field==='make'?`${knownBrand},`:''}${staffDisplayTextSql(field,language)},${placeholder})`;
+      names[field]=`coalesce(${field==='make'?`${brandSql},`:''}${staffDisplayTextSql(field,language)},${placeholder})`;
   } else for(const field of nameFields) names[field]=`${fact}->'${field}'->>'name'`;
   let currency='';
   if(!overview) {
@@ -371,7 +408,7 @@ function staffFacetSelection(query:PublicFilterQuery,params:unknown[],quote:FxQu
     ${nameFields.map(field=>`${names[field]} AS ${field}_name`).join(',')},
     ${fact}->>'powertrain' AS powertrain,pl.data->'facts'->>'drivetrain' AS drivetrain,
     (${fact}->>'modelYear')::integer AS model_year${currency}
-    ${publicFrom} WHERE ${where}`;
+    ${from} WHERE ${where}`;
 }
 function facetData(staff:CatalogFacetRow[],external:CatalogFacetRow[],query:PublicFilterQuery,includeExternal:boolean) {
   const groups=new Map<string,CatalogFacetRow>();
@@ -410,8 +447,8 @@ async function observeCatalogRevision(tx:PoolClient,priceView:'usd'|undefined,ca
   return revision;
 }
 export type HomeModelFilterPhase = 'database'|'revision'|'home_scope'|'staff_facets'|'supplier_facets'|SupplierFacetPhase|'result';
-type FilterReadBudget = {deadline:number; signal?:AbortSignal; onBackend?:(pid:number)=>void};
-export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_count'|'supplier_page'|'result';
+type FilterReadBudget = {deadline:number; signal?:AbortSignal; ticket?:CatalogBlockTicket; onBackend?:(pid:number)=>void};
+export type PublicListReadPhase = 'database'|'revision'|'staff_count'|'staff_page'|'staff_keyword_page'|'supplier_blocks'|'supplier_block_cards'|'supplier_block_fallback'|'supplier_capabilities'|'supplier_count'|'supplier_page'|'result';
 // These short indexed catalog queries should spend their budget on data, not LLVM compilation.
 // The catalog's origin queue already limits concurrent reads. Keep each read
 // within one database worker so cold aggregate queries do not multiply that load.
@@ -492,7 +529,7 @@ export class InventoryService {
     return cards;
   }
 
-  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false) {}
+  constructor(private db: Database, private externalCatalog=false, private mediaStore?: Pick<LocalMediaStore, 'prepareDelivery'>, private publicSeoEnabled=false, private publicKeywordTermPostings=false, private catalogBlocks?:CatalogBlockReader, private publicLiteralGroups=false) {}
 
   async getTranslationBundle(id:string,actor:Actor) {
     return this.db.transaction(async tx=>{
@@ -945,9 +982,17 @@ export class InventoryService {
   async listPublic(query:PublicVehicleQuery,requestId:string,phase?: (phase:PublicListReadPhase)=>void,captureRevision?:CatalogRevisionObserver,
     budget?:FilterReadBudget,captureFxExpiry?:(expiresAt:number|undefined)=>void) {
     phase?.('database');
+    const eligible=this.externalCatalog && this.catalogBlocks && budget && supportsCatalogBlockPage(query);
+    // Reserve before the first await, including while waiting for a connection or checking staff stock.
+    const selectionDone=eligible ? this.catalogBlocks?.reserveForeground?.() : undefined;
     return this.db.transaction(async connection=>{
       if(budget)remainingFilterTime(budget);
       await connection.query(catalogReadTransaction);
+      // A bounded client's timeout probe is itself a SELECT. Lock before
+      // constructing the first snapshot, including revision and FX reads.
+      const blockReader=eligible && await lockCatalogBlockSources(connection,remainingFilterTime(budget!)) ? this.catalogBlocks : undefined;
+      if (!blockReader) selectionDone?.();
+      if(budget)remainingFilterTime(budget);
       const tx=budget?boundedReadClient(connection,budget):connection;
       phase?.('revision');
       const observedRevision=captureRevision?await observeCatalogRevision(tx,query.priceView,captureRevision):null;
@@ -964,21 +1009,11 @@ export class InventoryService {
       const fuseStaffKeywordPage=localized&&!!query.q?.trim()&&isShallowNumberedCardPage(query);
       phase?.(fuseStaffKeywordPage?'staff_keyword_page':'staff_count');
       const params:unknown[]=[];const where=` WHERE ${publicConditions(query,params,quote)}`;
+      const matchFrom=await staffCatalogFrom(tx);
       const staffPage=fuseStaffKeywordPage
-        ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset) : null;
-      const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${publicFrom}${where}`,params)).rows[0]!.total;
+        ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset,matchFrom) : null;
+      const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${matchFrom}${where}`,params)).rows[0]!.total;
       const sort=query.sort??'newest',numeric=numericSort(sort);
-      const indexedHan=includeExternal&&await preferIndexedHanPair(tx,query);
-      const keywordMode=includeExternal&&!indexedHan&&(isScopedShortKeywordSearch(query)||isShallowNumberedCardPage(query))
-        ? await externalKeywordMatchMode(tx,query) : 'legacy';
-      const countWithSearchPage=includeExternal&&canCountExternalSearchPage(query,indexedHan,keywordMode);
-      const term=this.publicKeywordTermPostings&&includeExternal
-        ? await readRegisteredKeywordTerm(tx,query,keywordMode) : undefined;
-      let externalTotal=term?.total;
-      if(includeExternal&&!countWithSearchPage&&externalTotal===undefined) {
-        phase?.('supplier_count');
-        externalTotal=await countExternal(tx,query,quote,indexedHan,keywordMode);
-      }
       if(!staffPage)phase?.('staff_page');
       const time=Date.now();
       const usdPriceOrder=fx!==undefined&&sort.startsWith('price_');
@@ -986,7 +1021,8 @@ export class InventoryService {
       if(!staffPage&&cursor?.stream!=='external'&&(cursor||offset<staffTotal)) {
         let column=sort==='mileage_asc'?"(p.data->'facts'->>'mileageKm')::numeric":sort==='year_desc'?"(p.data->'facts'->>'modelYear')::numeric":staffPriceAmountSql;
         if(usdPriceOrder)column=usdSortAmount(column,"p.data->'price'->'money'->>'currency'",quote,params);
-        const selection=query.projection==='card'?staffCardSelect(query.locale,params):publicSelect;
+        const card=query.projection==='card';
+        const selection=card?`SELECT v.id,v.published_at ${matchFrom}`:publicSelect;
         // SQL regexes contain dollar tokens such as $': callback replacement preserves them literally.
         const selected=selection.replace('SELECT ',()=>`SELECT ${staffPublishedAtSql},${numeric?`(${column})::text AS cursor_sort_value,`:''}`);
         const order=numeric?`ORDER BY ${catalogOrder(column,'v.id',sort)}`:'ORDER BY v.published_at DESC,v.id';
@@ -1003,23 +1039,84 @@ export class InventoryService {
           const seek=cursor?.stream==='staff'?` AND ${catalogSeek(column,'v.id',cursor.after,sort,params)}`:'';
           sql=`${selected}${where}${seek} ${order} LIMIT $${params.length+1} OFFSET $${params.length+2}`;params.push(limit,cursor?0:offset);
         }
+        if(card) {
+          const cards=staffCardSelect(query.locale,params,staffKeywordFrom);
+          const finalOrder=numeric?catalogOrder('picked.cursor_sort_value::numeric','picked.id',sort):'picked.published_at DESC,picked.id';
+          // Filter and sort narrow rows first. Hydrate only the selected IDs,
+          // preserving numeric null ordering and the original timestamp cursor.
+          sql=`WITH picked AS MATERIALIZED (${sql}) SELECT cards.*,picked.cursor_published_at,
+            ${numeric?'picked.cursor_sort_value':'null::text AS cursor_sort_value'}
+            FROM picked CROSS JOIN LATERAL (${cards} WHERE v.id=picked.id OFFSET 0) cards
+            ORDER BY ${finalOrder}`;
+        }
         staff=(await tx.query<StaffPageRow>(sql,params)).rows;
       }
       const items:Array<PublicVehicle|PublicVehicleCard>=staff.map(row=>query.projection==='card'?toCard(row,query.locale,query.view,query.priceView,quote):toPublic(row,query.locale,query.view,query.priceView,quote));
       const anchors:Array<{stream:'staff'|'external';after:CatalogAnchor}>=staff.map(row=>({stream:'staff',after:{id:row.id,publishedAt:row.cursor_published_at,...(numeric?{sortValue:row.cursor_sort_value??null}:{})}}));
-      if(includeExternal&&items.length<limit) {
-        phase?.('supplier_page');
-        const external=await listExternalPage(tx,query,limit-items.length,cursor?0:Math.max(0,offset-staffTotal),time,
-          cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,indexedHan,keywordMode,term);
-        items.push(...external.items);anchors.push(...external.anchors.map(after=>({stream:'external' as const,after})));
-        externalTotal=external.total??externalTotal;
-      }
-      if(includeExternal&&externalTotal===undefined) {
-        phase?.('supplier_count');
-        externalTotal=await countExternal(tx,query,quote,indexedHan,keywordMode);
+      let externalTotal=0;
+      if(includeExternal) {
+        const supplierOffset=cursor?0:Math.max(0,offset-staffTotal);
+        const supplierLimit=limit-items.length;
+        let blockPage:Awaited<ReturnType<typeof readCatalogBlockPage>>;
+        if(blockReader && budget && (query.priceView!=='usd' || quote?.rates.CNY)) {
+          phase?.('supplier_blocks');
+          // A failed optional SQL read (e.g. an unavailable manifest) aborts a
+          // PostgreSQL transaction until rolled back. Preserve this snapshot and
+          // the original deadline when returning to the authoritative read.
+          remainingFilterTime(budget);
+          await connection.query('SAVEPOINT catalog_blocks_read');
+          try {
+            blockPage=await readCatalogBlockPage(blockReader,{
+              tx,query,quote,offset:supplierOffset,limit:supplierLimit,remainingMs:remainingFilterTime(budget),signal:budget.signal,ticket:budget.ticket,onSelectionDone:selectionDone,
+            },time,()=>phase?.('supplier_block_cards'));
+          } catch {
+            await connection.query('ROLLBACK TO SAVEPOINT catalog_blocks_read');
+          }
+          await connection.query('RELEASE SAVEPOINT catalog_blocks_read');
+          remainingFilterTime(budget);
+          if(!blockPage)phase?.('supplier_block_fallback');
+        }
+        if(blockPage) {
+          externalTotal=blockPage.total;
+          items.push(...blockPage.items);
+          anchors.push(...blockPage.anchors.map(after=>({stream:'external' as const,after})));
+        } else {
+          phase?.('supplier_capabilities');
+          const indexedHan=await preferIndexedHanPair(tx,query);
+          const countMode=indexedHan?'legacy':await externalKeywordMatchMode(tx,query,'count');
+          const term=this.publicKeywordTermPostings?await readRegisteredKeywordTerm(tx,query,countMode):undefined;
+          const coverage=this.publicLiteralGroups && term?.total===undefined?await readLiteralCoverage(tx,query):undefined;
+          // Only full language membership proves that a universal literal can
+          // be dropped before applying the remaining structured filters.
+          const coversScope=coverage?.completeLocale===true && coverage.matches===coverage.members;
+          const supplierQuery=coversScope?{...query,q:undefined}:query;
+          const sourceMode=coversScope?'legacy':countMode;
+          const supplierHan=!coversScope && indexedHan;
+          const supplierTerm=coversScope?undefined:term;
+          const checkedCount=coverage && (coverage.matches===0 || literalCountCoversFacts(query))?coverage.matches:undefined;
+          const {pageMode,pageTerm,countWithSearchPage}=externalListReadPlan(supplierQuery,sourceMode,supplierHan,supplierTerm);
+          let knownCount=checkedCount??supplierTerm?.total;
+          if(!countWithSearchPage && knownCount===undefined) {
+            phase?.('supplier_count');
+            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+          }
+          if(knownCount!==0 && supplierLimit>0) {
+            phase?.('supplier_page');
+            const page=await listExternalPage(tx,supplierQuery,supplierLimit,supplierOffset,time,
+              cursor?.stream==='external'?cursor.after:undefined,quote,countWithSearchPage,undefined,supplierHan,pageMode,pageTerm,checkedCount);
+            items.push(...page.items);
+            anchors.push(...page.anchors.map(after=>({stream:'external' as const,after})));
+            knownCount=page.total??knownCount;
+          }
+          if(knownCount===undefined) {
+            phase?.('supplier_count');
+            knownCount=await countExternal(tx,supplierQuery,quote,supplierHan,sourceMode,supplierTerm);
+          }
+          externalTotal=knownCount;
+        }
       }
       phase?.('result');
-      const total=staffTotal+(externalTotal??0);
+      const total=staffTotal+externalTotal;
       const page=cursor?.page??query.page,hasMore=cursorMode?items.length>query.pageSize:offset+items.length<total;
       items.splice(query.pageSize);anchors.splice(query.pageSize);
       await attachVersionedMediaUrls(tx,items.flatMap(vehicle=>vehicle.source.kind==='manual'?vehicle.images:[]));
@@ -1034,7 +1131,7 @@ export class InventoryService {
     }).catch(error=>{
       if(budget)throwBoundedReadError(error);
       throw error;
-    });
+    }).finally(selectionDone);
   }
   private async verifyOffsetPage(query:PublicVehicleQuery,items:readonly (PublicVehicle|PublicVehicleCard)[],budget:FilterReadBudget) {
     return this.db.transaction(async connection=>{
@@ -1068,38 +1165,57 @@ export class InventoryService {
   }
 
   async filterResult(query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,budget?:FilterReadBudget) {
-    return this.filterRead(phase,budget,(tx,refresh)=>this.readFilters(tx,query,phase,refresh));
+    return this.filterRead(query,phase,budget,(tx,refresh,overview)=>this.readFilters(tx,query,phase,refresh,overview));
   }
 
   async filterSnapshot(query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,budget?:FilterReadBudget) {
-    return this.filterRead(phase,budget,async(tx,refresh)=>{
+    return this.filterRead(query,phase,budget,async(tx,refresh,overview)=>{
       phase?.('revision');
       const revision = await readPublicCatalogRevision({pool:tx},query.priceView==='usd','filters');
-      return { revision, ...await this.readFilters(tx,query,phase,refresh) };
+      return { revision, ...await this.readFilters(tx,query,phase,refresh,overview) };
     });
   }
 
-  private async filterRead<T>(phase:((phase:HomeModelFilterPhase)=>void)|undefined,budget:FilterReadBudget|undefined,
-    read:(tx:PoolClient,refresh?:()=>Promise<void>)=>Promise<T>) {
+  private async filterRead<T>(query:PublicFilterQuery,phase:((phase:HomeModelFilterPhase)=>void)|undefined,budget:FilterReadBudget|undefined,
+    read:(tx:PoolClient,refresh?:()=>Promise<void>,overview?:()=>Promise<CatalogFacetRow[]|undefined>)=>Promise<T>) {
     phase?.('database');
+    const reader=this.externalCatalog && budget ? this.catalogBlocks : undefined;
+    const request=reader && blockOverviewQuery(query);
+    const selectionDone=request ? reader?.reserveForeground?.() : undefined;
     try {
       return await this.db.transaction(async tx=>{
         if(budget)remainingFilterTime(budget);
         await tx.query(catalogReadTransaction);
         if(!budget)return read(tx);
+        const locked=request&&await lockCatalogBlockSources(tx,remainingFilterTime(budget),true);
+        if (!locked) selectionDone?.();
         const pid=await boundFilterStatement(tx,budget);
         budget.onBackend?.(pid);
-        const result=await read(tx,async()=>{await boundFilterStatement(tx,budget);});
+        const overview=locked&&reader&&request?async()=>{
+          await tx.query('SAVEPOINT catalog_overview');
+          try {
+            const bounded=boundedReadClient(tx,budget);
+            const proof=await reader.selectSupplier({tx:bounded,query:request,quote:null,offset:0,limit:0,
+              remainingMs:remainingFilterTime(budget),signal:budget.signal,overview:true}).finally(selectionDone);
+            if('ids' in proof&&proof.overview)return await externalBlockOverview(bounded,query.locale,proof.total,proof.overview);
+          } catch {
+            await tx.query('ROLLBACK TO SAVEPOINT catalog_overview');
+          } finally {
+            await tx.query('RELEASE SAVEPOINT catalog_overview');
+          }
+        }:undefined;
+        const result=await read(tx,async()=>{await boundFilterStatement(tx,budget);},overview);
         remainingFilterTime(budget);
         return result;
       });
     } catch(error) {
       if(budget)throwBoundedReadError(error);
       throw error;
-    }
+    } finally { selectionDone?.(); }
   }
 
-  private async readFilters(tx: PoolClient, query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,refresh?:()=>Promise<void>) {
+  private async readFilters(tx: PoolClient, query: PublicFilterQuery, phase?: (phase: HomeModelFilterPhase)=>void,refresh?:()=>Promise<void>,
+    overview?:()=>Promise<CatalogFacetRow[]|undefined>) {
     const homeModels=query.projection==='home-models';
     const needsQuote=query.priceView==='usd'&&!homeModels;
     if(needsQuote) phase?.('revision');
@@ -1112,14 +1228,20 @@ export class InventoryService {
       return {value:facetData([],[],query,includeExternal)};
     }
     phase?.('staff_facets');
-    const params:unknown[]=[];const selection=staffFacetSelection(query,params,quote,scope?.pairs);
+    const params:unknown[]=[];const selection=staffFacetSelection(query,params,await staffCatalogFrom(tx),quote,scope?.pairs);
     await refresh?.();
     const staff=await aggregateCatalogFacets(tx,selection,params,query.projection);
     let external:CatalogFacetRow[]=[];
     if(includeExternal) {
       phase?.('supplier_facets');
       await refresh?.();
-      external=await externalFacets(tx,query,quote,scope?.pairs,phase,refresh);
+      if(overview)phase?.('supplier_block_overview');
+      const verified=await overview?.();
+      if(overview&&!verified){
+        phase?.('supplier_facets');
+        await refresh?.();
+      }
+      external=verified??await externalFacets(tx,query,quote,scope?.pairs,phase,refresh);
     }
     phase?.('result');
     const expiresAt=Math.min(scope?.expiresAt??Infinity,quote?Date.parse(quote.expiresAt):Infinity);

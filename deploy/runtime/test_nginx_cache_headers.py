@@ -8,6 +8,10 @@ CATALOG_QUERY='locale=zh&view=localized'
 CATALOG_JSON=json.dumps({'items': [{'id': i, 'name': 'Example vehicle'} for i in range(24)]}).encode()
 HOME_HTML=b'<html>'+b'<p>Example vehicles on the homepage</p>'*60+b'</html>'
 HOME_GZIP=gzip.compress(HOME_HTML,mtime=0)
+ADMIN_COMPRESSIBLE = {
+    '/admin/assets/chunk-Asset123.js': b'console.log("public admin asset");\n' * 80,
+    '/admin/assets/layout-Asset123.css': b'.admin-list { color: #323232; }\n' * 80,
+}
 NEXT_ASSETS={
     '/_next/static/chunks/retained-12345678.js': ('application/javascript', b'console.log("retained asset");\n'*80),
     '/_next/static/css/retained-12345678.css': ('text/css', b'.vehicle-card { color: #101010; }\n'*80),
@@ -188,6 +192,9 @@ class DomainCacheHeaders(unittest.TestCase):
         cls.temp=tempfile.TemporaryDirectory(prefix='hd-rel03-edge-');cls.addClassCleanup(cls.temp.cleanup);cls.root=pathlib.Path(cls.temp.name).resolve();r=cls.root
         for n in ['admin/assets','body','proxy','media']:(r/n).mkdir(parents=True)
         (r/'admin/index.html').write_text('admin');(r/'admin/assets/index-Abc12345.js').write_text('hashed');(r/'admin/assets/plain.js').write_text('plain')
+        for path, body in ADMIN_COMPRESSIBLE.items():
+            (r/path.lstrip('/')).write_bytes(body)
+        (r/'admin/assets/plain.js').write_bytes(ADMIN_COMPRESSIBLE['/admin/assets/chunk-Asset123.js'])
         for suffix,body in MEDIA_REPRESENTATIONS.values():
             (r/'media'/(MEDIA_ID+suffix)).write_bytes(body)
         for path,(_,body) in (NEXT_ASSETS | FINGERPRINTED_SITE_ASSETS).items():
@@ -288,7 +295,8 @@ class DomainCacheHeaders(unittest.TestCase):
             s.sendall(message+(body or b''))
             res=http.client.HTTPResponse(s,method=method);res.begin()
             headers={k.lower():v for k,v in res.getheaders()}
-            for name in ('Cache-Control','ETag','Strict-Transport-Security','X-Content-Type-Options','Vary'):
+            for name in ('Cache-Control','ETag','Strict-Transport-Security','X-Content-Type-Options','Vary',
+                         'Content-Security-Policy','X-Frame-Options'):
                 if values:=res.headers.get_all(name):
                     headers[name.lower()]=', '.join(values)
             return res.status,headers,res.read()
@@ -629,6 +637,60 @@ class DomainCacheHeaders(unittest.TestCase):
         for path,status,cache in [('/admin/assets/index-Abc12345.js',200,'public, max-age=31536000, immutable'),('/admin/assets/missing-Abc12345.js',404,'no-store'),('/admin/assets/plain.js',200,'no-store'),('/admin/vehicles',200,'no-store')]:
             actual,headers,_=self.request('admin.hongdingauto.com',path);self.assertEqual(actual,status);self.assertEqual(headers['cache-control'],cache)
             self.assertEqual(headers['x-content-type-options'],'nosniff')
+
+    def test_admin_shell_disallows_framing_without_changing_sibling_routes(self):
+        admin = 'admin.hongdingauto.com'
+        for profile in ({}, {'slot': True}, {'apex': True}):
+            for path in ('/admin/', '/admin/index.html', '/admin/vehicles'):
+                with self.subTest(profile=profile, path=path):
+                    status, headers, _ = self.request(admin, path, **profile)
+                    self.assertEqual(status, 200)
+                    for name, value in {
+                        'x-frame-options': 'DENY',
+                        'content-security-policy': "frame-ancestors 'none'",
+                        'cache-control': 'no-store',
+                        'x-content-type-options': 'nosniff',
+                        'x-robots-tag': 'noindex, nofollow',
+                        'strict-transport-security': 'max-age=300',
+                    }.items():
+                        self.assertEqual(headers[name], value)
+            status, headers, _ = self.request(admin, '/admin/assets/index-Abc12345.js', **profile)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['cache-control'], 'public, max-age=31536000, immutable')
+            self.assertNotIn('x-frame-options', headers)
+            self.assertNotIn('content-security-policy', headers)
+
+    def test_admin_fingerprinted_js_and_css_negotiate_gzip_without_compressing_private_routes(self):
+        admin = 'admin.hongdingauto.com'
+        for profile in ({}, {'slot': True}, {'apex': True}):
+            for path, expected in ADMIN_COMPRESSIBLE.items():
+                for extra, expected_status, compressed, body_expected in (
+                    ({'Accept-Encoding': 'br, gzip', 'Via': '1.1 fixture'}, 200, True, expected),
+                    ({'Accept-Encoding': 'gzip;q=0'}, 200, False, expected),
+                    ({'Accept-Encoding': 'identity'}, 200, False, expected),
+                    ({'Accept-Encoding': 'gzip', 'Range': 'bytes=5-25'}, 206, False, expected[5:26]),
+                ):
+                    with self.subTest(profile=profile, path=path, request_headers=extra):
+                        status, headers, body = self.request(admin, path, extra, paced=False, **profile)
+                        self.assertEqual(status, expected_status)
+                        self.assertEqual(headers.get('content-encoding'), 'gzip' if compressed else None)
+                        self.assertEqual(gzip.decompress(body) if compressed else body, body_expected)
+                        self.assertEqual(headers['vary'], 'Accept-Encoding')
+                        self.assertEqual(headers['cache-control'], 'public, max-age=31536000, immutable')
+                        self.assertEqual(headers['x-content-type-options'], 'nosniff')
+                        if status == 206:
+                            self.assertEqual(headers['content-range'], f'bytes 5-25/{len(expected)}')
+                _, headers, _ = self.request(admin, path, paced=False, **profile)
+                status, headers, body = self.request(admin, path, {
+                    'If-None-Match': headers['etag'], 'Accept-Encoding': 'gzip',
+                }, paced=False, **profile)
+                self.assertEqual((status, body, headers['vary']), (304, b'', 'Accept-Encoding'))
+                self.assertEqual(headers['cache-control'], 'public, max-age=31536000, immutable')
+            for path in ('/admin/assets/plain.js', '/admin/', '/api/v1/admin/me', '/admin/assets/missing-Abc12345.css'):
+                with self.subTest(profile=profile, path=path):
+                    _, headers, _ = self.request(admin, path, {'Accept-Encoding': 'gzip'}, paced=False, **profile)
+                    self.assertNotIn('content-encoding', headers)
+                    self.assertEqual(headers['cache-control'], 'no-store')
 
     def test_production_slot_serves_fingerprinted_site_assets_from_retained_tree(self):
         for path,(content_type,expected_body) in FINGERPRINTED_SITE_ASSETS.items():

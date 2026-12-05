@@ -1,0 +1,14 @@
+[Unit]
+Description=HD Auto catalog block maintenance opportunity
+ConditionPathExists=/etc/hd-auto/catalog-block-refresh.enabled
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+RandomizedDelaySec=30s
+Persistent=false
+Unit=hd-auto-catalog-block-refresh.service
+
+[Install]
+WantedBy=timers.target

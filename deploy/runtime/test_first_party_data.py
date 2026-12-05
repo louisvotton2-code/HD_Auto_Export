@@ -4,6 +4,7 @@ import hashlib
 import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import re
 import sys
 import tarfile
 import tempfile
@@ -115,6 +116,122 @@ class FirstPartyMarketProjection(unittest.TestCase):
         results = iter((b'{"migrated":true,"tables":3}', b'f\n'))
         with self.assertRaisesRegex(ValueError, 'contains supplier market projection data'):
             restore.verify_empty_market_projection(lambda _sql: next(results))
+
+
+class FirstPartyCatalogProjections(unittest.TestCase):
+    PROJECTIONS = (
+        (1794182400065, ('external_variant_scopes', 'external_variant_members'), 'variant'),
+        (1794182400066, ('external_dictionary_state', 'external_dictionary_terms', 'external_dictionary_members'),
+         'dictionary'),
+        (1794182400068, ('external_literal_group_state', 'external_literal_groups'), 'literal group'),
+        (1794182400069, ('external_catalog_read_block_state', 'external_catalog_read_block_versions'),
+         'catalog read block'),
+    )
+
+    def test_first_party_omits_only_data_and_full_retains_all_projection_tables(self):
+        options = data.dump_options()
+        full = data.dump_options(data.FULL_SCOPE)
+        schema_gate = data._validate_supplier_tables_sql()
+        measurement = data.measurement_sql()
+        supplement = data._supplement_sql(True, seo_selection=True)
+        for _, tables, _ in self.PROJECTIONS:
+            for table in tables:
+                with self.subTest(table=table):
+                    self.assertIn(f'--exclude-table-data=public.{table}', options)
+                    self.assertNotIn(f'--exclude-table=public.{table}', options)
+                    self.assertNotIn(f'--exclude-table-data=public.{table}', full)
+                    self.assertIn(f"'{table}'", schema_gate)
+                    self.assertIn(f"'{table}'", measurement)
+                    self.assertNotIn(table, supplement)
+
+    def test_restore_accepts_legacy_snapshots_and_empty_projections(self):
+        ledgers = [tuple(migration for migration, _, _ in self.PROJECTIONS[:length])
+                   for length in range(len(self.PROJECTIONS) + 1)]
+        ledgers.append((1794182400065, 1794182400066, 1794182400069))
+        for applied in ledgers:
+            with self.subTest(applied=applied):
+                expected = []
+                for migration, tables, _ in self.PROJECTIONS:
+                    present = migration in applied
+                    expected.append((f'created_at={migration}', json.dumps({
+                        'migrated': present, 'tables': len(tables) if present else 0,
+                    }).encode()))
+                    if present:
+                        expected.append((' AND '.join(
+                            f'NOT EXISTS (SELECT FROM public.{table})' for table in tables
+                        ), b't\n'))
+
+                def read(sql):
+                    expected_sql, result = expected.pop(0)
+                    self.assertIn(expected_sql, sql)
+                    return result
+
+                restore.verify_empty_catalog_projections(read)
+                self.assertEqual(expected, [])
+
+    def test_restore_rejects_partial_and_nonempty_catalog_projections(self):
+        for migration, tables, name in self.PROJECTIONS:
+            for migrated, count in ((False, 1), (True, 0), (True, len(tables) - 1)):
+                with self.subTest(name=name, migrated=migrated, count=count):
+                    result = json.dumps({'migrated': migrated, 'tables': count}).encode()
+                    with self.assertRaisesRegex(ValueError, f'Unexpected {name} projection schema'):
+                        restore.verify_empty_supplier_projection(lambda _sql: result, migration, tables, name)
+            with self.subTest(name=name, contains_data=True):
+                results = iter((json.dumps({'migrated': True, 'tables': len(tables)}).encode(), b'f\n'))
+                with self.assertRaisesRegex(ValueError, f'contains supplier {name} projection data'):
+                    restore.verify_empty_supplier_projection(lambda _sql: next(results), migration, tables, name)
+
+
+class StaffCatalogRestoreAcl(unittest.TestCase):
+    def test_recovery_helper_passes_exact_database_and_configured_restricted_role(self):
+        with patch.object(restore.subprocess, 'run', return_value=SimpleNamespace(stdout=b'verified\n')) as command:
+            self.assertEqual(restore.restore_staff_catalog_acl(['psql'], 'recovery_target', 'restricted_writer'),
+                             'verified')
+        args, options = command.call_args
+        self.assertEqual(args[0], ['psql', '-d', 'recovery_target', '--set=restore_database=recovery_target',
+                                  '--set=restricted_role=restricted_writer', '-f', '-'])
+        self.assertEqual(options['input'], (restore.HERE/'restore-staff-catalog-acl.sql').read_bytes())
+        self.assertTrue(options['check'])
+
+    def test_pre_0067_noop_and_unexpected_response(self):
+        for response, expected in [(b'not-applicable\n', 'not-applicable'), (b'unknown\n', None)]:
+            with self.subTest(response=response), patch.object(
+                restore.subprocess, 'run', return_value=SimpleNamespace(stdout=response),
+            ) as command:
+                if expected:
+                    self.assertEqual(restore.restore_staff_catalog_acl(['psql'], 'old_recovery', None), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Unexpected 0067'):
+                        restore.restore_staff_catalog_acl(['psql'], 'old_recovery', None)
+                self.assertIn('--set=restricted_role=', command.call_args.args[0])
+
+    def test_recovery_sql_binds_exact_migration_and_three_functions(self):
+        migration = restore.HERE.parents[2]/'apps/api/migrations/0067_staff_catalog_inputs.sql'
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        self.assertIn(hashlib.sha256(migration.read_bytes()).hexdigest(), sql)
+        for function in ('insert_staff_catalog_publication()', 'insert_staff_catalog_localization()',
+                         'fill_staff_catalog_inputs(uuid,integer)'):
+            self.assertIn('public.'+function, sql[sql.index('REVOKE EXECUTE'):])
+        self.assertIn("has_function_privilege(restricted,id,'EXECUTE')", sql)
+        self.assertIn('AND NOT later_entry THEN', sql)
+        self.assertIn("current_database() <> current_setting('hd.restore_database')", sql)
+
+    def test_recovery_sql_binds_exact_catalog_predecessor_migration(self):
+        migration = (restore.HERE.parents[2]/'apps/api/migrations/0070_catalog_block_predecessors.sql').read_bytes()
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        self.assertIn(hashlib.sha256(migration).hexdigest(), sql)
+        functions = re.findall(rb'^CREATE (?:OR REPLACE )?FUNCTION public\.(\w+)\(.*?AS \$\$(.*?)\$\$;',
+                               migration, re.MULTILINE | re.DOTALL)
+        self.assertEqual([name for name, _ in functions], [b'reset_catalog_read_blocks',
+                         b'retain_catalog_block_predecessors', b'read_catalog_block_delta'])
+        for name, source in functions:
+            with self.subTest(name=name.decode()):
+                self.assertIn(hashlib.sha256(source).hexdigest(), sql)
+        self.assertIn('created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash', sql)
+        self.assertIn("ARRAY['prior_from','prior_ids','older_from','older_ids']", sql)
+        self.assertIn('catalog_read_block_seal_predecessors', sql)
+        self.assertIn('REVOKE EXECUTE ON FUNCTION public.retain_catalog_block_predecessors() FROM PUBLIC', sql)
+        self.assertIn("has_function_privilege(restricted,predecessor_function,'EXECUTE')", sql)
 
 
 class FirstPartyPixelSettings(unittest.TestCase):

@@ -25,7 +25,7 @@ const examples: Example[] = [
   { name: 'TJ electric on the documented anniversary', car: 16, country: 'TJ', rate: '10', price: '20000',
     amounts: { duty: 0, excise: 0, vat: 0, customsFee: 700, recycling: 11232 } },
   { name: 'TJ electric a day after the anniversary', car: 16, country: 'TJ', rate: '10', price: '20000',
-    date: '2026-11-24', review: /production day/ },
+    date: '2026-11-24', amounts: { duty: 20000, excise: 28000, vat: 36390.48, customsFee: 700, recycling: 11232 } },
   { name: 'AL documented never-registered zero-km electric', car: 16, country: 'AL', rate: '100', price: '10000',
     amounts: { vat: 0 } },
   { name: 'AL registered zero-km electric', car: 17, country: 'AL', rate: '100', price: '10000',

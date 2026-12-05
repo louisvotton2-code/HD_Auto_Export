@@ -5,3 +5,21 @@
 .uploaderFilters { margin-top: 14px; }
 .noteText { max-height: 5.75em; margin: 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 .noteDetails { padding-inline: 0; }
+.cover { position: relative; }
+.coverButton {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.coverButton[aria-disabled='true'] { cursor: default; }
+.coverButton:focus-visible { outline: 2px solid #94701f; outline-offset: 2px; }
+.coverButton img[hidden] { display: none; }
+.coverRetry { color: #735613; font-size: 13px; }

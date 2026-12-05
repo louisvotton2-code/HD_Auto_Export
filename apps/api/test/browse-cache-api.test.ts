@@ -10,9 +10,9 @@ import { buildApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { createDatabase, type PublicFailureDiagnostic } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
-import { readRegisteredKeywordTerm } from '../src/external/catalog.js';
+import { externalFacets, readRegisteredKeywordTerm } from '../src/external/catalog.js';
 import { advanceKeywordMatch } from '../src/external/keyword-match-maintenance.js';
-import { PublicVehicleQuerySchema } from '@hd/contracts/public';
+import { PublicFilterQuerySchema, PublicVehicleQuerySchema } from '@hd/contracts/public';
 import { applyFormalCandidate, ExternalStore } from '../src/external/store.js';
 
 async function createBrowseFixture(t:TestContext,useFence=false,useTerms=false) {
@@ -224,6 +224,28 @@ test('a real PostgreSQL connection limit fails a warm browse read safely and rec
   }
 });
 
+test('filtered model and variant dictionaries remain identical when compact substring matching becomes ready',async t=>{
+  const {db,supplier}=await createBrowseFixture(t);
+  const {rows:[identity]}=await db.pool.query<{make:string;model:string}>(
+    'SELECT make_id AS make,model_id AS model FROM external_catalog_filter WHERE listing_id=$1',[supplier]);
+  assert.ok(identity?.make && identity.model);
+  const options={locale:'en',view:'localized',catalog:'curated',q:'supplier fixt',make:identity.make};
+  const read=async(projection:'models'|'variants')=>(await externalFacets(db.pool,
+    PublicFilterQuerySchema.parse({...options,projection,model:projection==='variants'?identity.model:undefined})))
+    .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const beforeModels=await read('models'),beforeVariants=await read('variants');
+  assert.ok(beforeModels.some(row=>row.id===identity.model&&row.count===1));
+  for(const action of ['start','backfill','verify','activate'] as const)await advanceKeywordMatch(db,action,8);
+  assert.deepEqual(await read('models'),beforeModels);
+  assert.deepEqual(await read('variants'),beforeVariants);
+  await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+  assert.deepEqual(await read('models'),[]);
+  assert.deepEqual(await read('variants'),[]);
+  await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[supplier]);
+  assert.deepEqual(await read('models'),beforeModels);
+  assert.deepEqual(await read('variants'),beforeVariants);
+});
+
 test('verified keyword postings serve the exact start of the public list and follow source changes',async t=>{
   const {db,call,manual,supplier,source}=await createBrowseFixture(t,false,true);
   const q='Browse supplier fixture';
@@ -258,9 +280,27 @@ test('verified keyword postings serve the exact start of the public list and fol
   assert.equal(await status(),undefined);
   assert.equal(await step(),'ready');
   assert.deepEqual(await status(),{id:term,total:1});
-  for(const variant of [{q:'not-registered'},{make:'toyota'},{page:4},{sort:'price_asc'},{priceMin:'1',priceCurrency:'USD',priceView:'usd'}]){
+  for(const variant of [{q:'not-registered'},{make:'toyota'}]){
     const query=PublicVehicleQuerySchema.parse({...input,...variant});
     assert.equal(await readRegisteredKeywordTerm(db.pool,query,'projection'),undefined);
+  }
+  for(const suffix of ['&sort=price_asc','&sort=mileage_asc','&sort=year_desc','&pagination=cursor']){
+    const sorted=await call(route+suffix);
+    assert.equal(sorted.statusCode,200,sorted.body);
+    assert.equal(sorted.json().meta.total,1);
+    assert.deepEqual(sorted.json().data.items.map((item:{id:string})=>item.id),[source]);
+  }
+  const late=await call(route.replace('page=1','page=4'));
+  assert.equal(late.statusCode,200,late.body);
+  assert.equal(late.json().meta.total,1);
+  assert.deepEqual(late.json().data.items,[]);
+  const range=PublicVehicleQuerySchema.parse({...input,priceMin:'1',priceCurrency:'CNY'});
+  assert.deepEqual(await readRegisteredKeywordTerm(db.pool,range,'legacy'),{id:term});
+  for(const [suffix,expected] of [['&priceCurrency=CNY&priceMin=1',1],['&priceCurrency=CNY&priceMax=1',0]] as const){
+    const priced=await call(route+suffix);
+    assert.equal(priced.statusCode,200,priced.body);
+    assert.equal(priced.json().meta.total,expected);
+    assert.deepEqual(priced.json().data.items.map((item:{id:string})=>item.id),expected?[source]:[]);
   }
   const fetched=await call(route);
   assert.equal(fetched.statusCode,200,fetched.body);
@@ -418,4 +458,97 @@ test('the OPS hold bypasses browse snapshots and persists through rollback and A
   const afterArchive=await generation();
   assert.notEqual(afterArchive,resumed);
   await expectBrowse(afterArchive,0,false,true);
+});
+
+test('a verified dictionary matches literal aliases in any public title and follows publication changes', async t => {
+  const {db,call,supplier}=await createBrowseFixture(t,false,true);
+  const token=randomUUID();
+  const q=PublicVehicleQuerySchema.parse({locale:'en',q:'BMW',projection:'card',view:'localized',page:1,pageSize:24});
+  const status=(word:string)=>readRegisteredKeywordTerm(db.pool,{...q,q:word},'projection');
+  const setTitle=(s:string)=>db.pool.query("UPDATE external_catalog_search SET title_text=$2 WHERE locale='en' AND listing_id=$1",[supplier,s]);
+  const phase=async()=> (await db.pool.query<{phase:string}>('SELECT step_external_dictionary($1,$2,1) AS phase',['en',token])).rows[0]!.phase;
+  for(const action of ['start','backfill','verify','activate'] as const)await advanceKeywordMatch(db,action,8);
+  const title='Other make comparing BmW Coupe / A4L 100% X_Y école';
+  const words=['bmw','BMW','bmw coupe','w coupe','a4l','100%','x_y','école','absent term'];
+  await setTitle(title);
+  await db.pool.query('SELECT begin_external_dictionary($1,$2,$3)',['en',token,words]);
+  assert.equal(await status('BMW'),undefined);
+  assert.equal(await phase(),'fill');
+  assert.equal(await phase(),'verify');
+  assert.equal(await phase(),'verify');
+  await setTitle('temporary lowercase absence');
+  await setTitle(title);
+  assert.equal(await phase(),'ready');
+  await assert.rejects(db.pool.query('SELECT step_external_dictionary($1,$2,1)',['en',randomUUID()]),{code:'P0002'});
+  for(const word of words)assert.equal((await status(word))?.total,word==='absent term'?0:1,word);
+  const englishTerm=(await status('BMW'))!.id;
+  await assert.rejects(db.pool.query(`INSERT INTO external_dictionary_members(locale,listing_id,term_id,published_at)
+    VALUES('ru',$1,$2,now())`,[randomUUID(),englishTerm]),{code:'23503'});
+  await assert.rejects(db.pool.query("UPDATE external_dictionary_members SET locale='ru' WHERE term_id=$1",[englishTerm]),{code:'23503'});
+  assert.equal((await status('BMW'))?.total,1);
+  assert.equal(await status('other unlisted text'),undefined);
+  assert.equal(await readRegisteredKeywordTerm(db.pool,{...q,yearMin:2000},'projection'),undefined);
+  const page=await call('/vehicles?locale=en&catalog=curated&view=localized&q=BMW&projection=card&pageSize=24');
+  assert.equal(page.statusCode,200,page.body);
+  assert.ok(page.json().data.items.some((v:{id:string})=>v.id==='ext-'+supplier));
+  const members=async()=> (await db.pool.query('SELECT term_id,published_at,xmin::text FROM external_dictionary_members WHERE listing_id=$1 AND locale=$2 ORDER BY term_id',[supplier,'en'])).rows;
+  const original=await members();
+  await db.pool.query('UPDATE external_catalog SET price_cny=coalesce(price_cny,1000)+1 WHERE listing_id=$1',[supplier]);
+  await setTitle(title+' !');
+  assert.deepEqual(await members(),original);
+  await db.transaction(async tx=>{
+    await tx.query('SAVEPOINT hide');
+    await tx.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+    assert.equal((await readRegisteredKeywordTerm(tx,q,'projection'))?.total,0);
+    await tx.query('ROLLBACK TO hide');
+    assert.equal((await readRegisteredKeywordTerm(tx,q,'projection'))?.total,1);
+  });
+  await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+  assert.equal((await status('BMW'))?.total,0);
+  await db.pool.query("UPDATE external_listings SET upstream_state='active' WHERE id=$1",[supplier]);
+  assert.equal((await status('BMW'))?.total,1);
+  await setTitle('');
+  assert.equal((await status('BMW'))?.total,0);
+  await setTitle(title);
+  const reader=await db.pool.connect();
+  try {
+    await reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    // Do not acquire a relation lock on members before the writer's TRUNCATE.
+    const {rows:[term]}=await reader.query(`SELECT term_id,member_count FROM external_dictionary_terms_ready
+      WHERE locale='en' AND literal='bmw'`);
+    assert.equal(term.member_count,1);
+    await assert.rejects(db.pool.query('TRUNCATE external_dictionary_members'),{code:'55000'});
+    await db.pool.query('SELECT disable_external_dictionary($1,$2)',['en',token]);
+    assert.equal(await status('BMW'),undefined);
+    await assert.rejects(db.pool.query('TRUNCATE external_dictionary_members'),{code:'55000'});
+    await assert.rejects(db.transaction(async writer=>{
+      await writer.query("SET LOCAL session_replication_role='replica'");
+      await writer.query('TRUNCATE external_dictionary_members');
+    }),{code:'55000'});
+    await assert.rejects(db.pool.query('SELECT clean_external_dictionary($1,$2,8)',['en',randomUUID()]),{code:'55000'});
+    await db.pool.query('SELECT clean_external_dictionary($1,$2,64)',['en',token]);
+    assert.equal((await db.pool.query('SELECT 1 FROM external_dictionary_state')).rowCount,0);
+    assert.deepEqual((await reader.query('SELECT listing_id FROM external_dictionary_members WHERE term_id=$1',[term.term_id])).rows,
+      [{listing_id:supplier}]);
+  } finally {
+    try { await reader.query('ROLLBACK'); } finally { reader.release(); }
+  }
+  await assert.rejects(db.pool.query('TRUNCATE external_dictionary_terms CASCADE'),{code:'55000'});
+  const nextGeneration=randomUUID();
+  const step=()=>db.pool.query('SELECT step_external_dictionary($1,$2,8)',['en',nextGeneration]);
+  await db.pool.query('SELECT begin_external_dictionary($1,$2,$3)',['en',nextGeneration,words]);
+  await step();
+  // A stale sort key must block eligibility even when all counts are intact.
+  await db.pool.query(`UPDATE external_dictionary_members SET published_at=published_at+interval '1 day'
+    WHERE locale='en' AND listing_id=$1`,[supplier]);
+  await assert.rejects(step(),/membership or order mismatch/);
+  assert.equal(await status('BMW'),undefined);
+  await setTitle(title+'!');
+  await step();
+  assert.equal((await status('BMW'))?.total,1);
+  await setTitle('BMW '+ 'a'.repeat(8193));
+  assert.equal(await status('BMW'),undefined);
+  const state=await db.pool.query("SELECT phase,disabled_reason FROM external_dictionary_state WHERE locale='en'");
+  assert.deepEqual(state.rows,[{phase:'disabled',disabled_reason:'document_bytes'}]);
+  assert.equal((await db.pool.query("SELECT 1 FROM external_catalog_keyword_match WHERE locale='en' AND listing_id=$1 AND search_document LIKE '%bmw%'",[supplier])).rowCount,1);
 });

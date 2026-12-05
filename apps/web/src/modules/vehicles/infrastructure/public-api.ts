@@ -22,6 +22,9 @@ export { parseCatalogQuery, parseCatalogPageQuery } from '../public-query';
 export { publicQueryString as queryString } from '../public-query';
 export { PublicApiError, publicApiOrigin } from './public-http';
 
+// The private API generates its own v4 request IDs and ignores caller-supplied IDs.
+const upstreamRequestId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** Parallel page reads, including facets, share the public JSON rate bucket. */
 export function publicRetryAfter(...outcomes: PromiseSettledResult<unknown>[]): number {
   return Math.max(
@@ -60,12 +63,14 @@ export async function requestPublicApi(
       },
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      const requestId = response.headers.get('x-request-id');
+      await response.body?.cancel().catch(() => undefined);
       throw new PublicApiError(
         [400, 404, 409, 429].includes(response.status) ? response.status : 503,
         response.status === 429
           ? String(retryAfterSeconds(response.headers.get('retry-after')))
           : undefined,
+        requestId && upstreamRequestId.test(requestId) ? requestId : undefined,
       );
     }
     return response;

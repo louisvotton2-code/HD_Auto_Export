@@ -30,7 +30,9 @@ import {
 } from '../localized-projection';
 
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
-function failure(status: number, retryAfter?: string, searchIssue?: typeof CATALOG_SEARCH_TERM_TOO_SHORT) {
+function failure(status: number, {
+  retryAfter, searchIssue, requestId = crypto.randomUUID(),
+}: { retryAfter?: string; searchIssue?: typeof CATALOG_SEARCH_TERM_TOO_SHORT; requestId?: string } = {}) {
   return Response.json(
     {
       error: {
@@ -56,12 +58,13 @@ function failure(status: number, retryAfter?: string, searchIssue?: typeof CATAL
                 : 'Service temporarily unavailable',
         retryable: status === 503 || status === 429 || status === 409,
       },
-      meta: { requestId: crypto.randomUUID() },
+      meta: { requestId },
     },
     {
       status,
       headers: {
         ...headers,
+        'X-Request-Id': requestId,
         ...(status === 429 && retryAfter !== undefined ? { 'Retry-After': retryAfter } : {}),
       },
     },
@@ -111,14 +114,14 @@ export async function proxyPublicRequest(
         const parsed = parseCatalogQuery(raw, locale);
         if (!parsed || (raw.catalog && raw.catalog !== 'curated')) return failure(400);
         const issue = publicCatalogSearchIssue(parsed);
-        if (issue) return failure(400, undefined, issue);
+        if (issue) return failure(400, { searchIssue: issue });
         query = parsed;
       } else if (path === 'vehicle-filters') {
         const locale = PublicLocaleQuerySchema.parse({ locale: raw.locale }).locale;
         const parsed = parseFilterQuery(raw, locale);
         if (!parsed || (raw.catalog && raw.catalog !== 'curated')) return failure(400);
         const issue = publicCatalogSearchIssue(parsed);
-        if (issue) return failure(400, undefined, issue);
+        if (issue) return failure(400, { searchIssue: issue });
         query = parsed;
       } else query = (isDetail ? PublicVehicleDetailQuerySchema : PublicLocaleQuerySchema).parse(raw);
     }
@@ -208,9 +211,6 @@ export async function proxyPublicRequest(
     );
     return Response.json(value, { headers });
   } catch (error) {
-    return failure(
-      error instanceof PublicApiError ? error.status : 400,
-      error instanceof PublicApiError ? error.retryAfter : undefined,
-    );
+    return error instanceof PublicApiError ? failure(error.status, error) : failure(400);
   }
 }

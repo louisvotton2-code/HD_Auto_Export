@@ -98,6 +98,60 @@ describe('public HTTP adapter and same-origin proxy', () => {
     expect(response.status).toBe(503);
     expect(await response.text()).not.toMatch(/secret|127\.0\.0\.1|internal/);
   });
+  it.each([503, 429])('correlates a sanitized facet failure with upstream HTTP %s', async (status) => {
+    const requestId = '8e670aab-2960-4b9f-b0b4-5a9cdf30ed4c';
+    const fetcher = vi.fn().mockResolvedValue(Response.json({
+      error: { message: 'private database details' },
+      meta: { requestId: 'untrusted-body' },
+    }, { status, headers: { 'X-Request-Id': requestId, 'Retry-After': '2' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const response = await proxyPublicRequest(
+      new Request('https://website.test/catalog-facets.json?locale=en&q=BMW', {
+        headers: { 'X-Request-Id': '00000000-0000-4000-8000-000000000000' },
+      }),
+      ['vehicle-filters'], true,
+    );
+    const body = await response.json();
+    expect(response.status).toBe(status);
+    expect(response.headers.get('x-request-id')).toBe(requestId);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('retry-after')).toBe(status === 429 ? '2' : null);
+    expect(body.meta.requestId).toBe(requestId);
+    expect(body.error).toMatchObject({ code: status === 429 ? 'RATE_LIMITED' : 'SERVICE_UNAVAILABLE', retryable: true });
+    expect(JSON.stringify(body)).not.toMatch(/private database details|untrusted-body/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new Headers(fetcher.mock.calls[0][1].headers).has('x-request-id')).toBe(false);
+  });
+  it('generates its own correlation ID for invalid upstream IDs and local validation', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, {
+      status: 503, headers: { 'X-Request-Id': 'invalid-id' },
+    }));
+    vi.stubGlobal('fetch', fetcher);
+    const facetUrl = 'https://website.test/catalog-facets.json?locale=en';
+    for (const [url, status] of [[facetUrl, 503], [facetUrl + '&locale=ru', 400]] as const) {
+      const response = await proxyPublicRequest(new Request(url), ['vehicle-filters'], true);
+      const { meta: { requestId } } = await response.json();
+      expect(response.status).toBe(status);
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(response.headers.get('x-request-id')).toBe(requestId);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('retains the upstream failure ID when the error response body is interrupted', async () => {
+    const requestId = 'bf6311f5-8c79-4f82-8890-f56a4860332b';
+    const stream = new ReadableStream({
+      start: (controller) => controller.error(new Error('upstream disconnected')),
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream, {
+      status: 503, headers: { 'X-Request-Id': requestId },
+    })));
+    const response = await proxyPublicRequest(
+      new Request('https://website.test/catalog-facets.json?locale=en&q=BMW'),
+      ['vehicle-filters'], true,
+    );
+    expect(response.status).toBe(503);
+    expect((await response.json()).meta.requestId).toBe(requestId);
+  });
   it('treats an upstream invalid identifier as a missing detail, not a successful outage page', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 400 })));
     expect(await getPublicVehicle('not-a-uuid', 'en')).toBeNull();

@@ -224,12 +224,19 @@ test('the original CSV drains to one fixed boundary and normal delta polling sur
   // the real DB schedules a future, five-minute-aligned deadline.
   await f.duePoll();
   await worker.tick();
+  assert.equal(f.requests.length, beforePoll + 1);
   assert.equal(f.requests[beforePoll]?.cursor, '13');
   assert.equal((await f.sync()).receive_cursor, '14');
   assert.equal((await f.sync()).next_slot, true);
   assert.equal((await f.policy())?.high_water, '13');
   assert.equal((await f.event(11)).applied, true);
+  // Auditing may span another five-minute boundary. Exercise its normal empty poll.
+  const beforeAuditPoll = f.requests.length;
+  await f.duePoll();
   await worker.tick();
+  assert.equal(f.requests.length, beforeAuditPoll + 1);
+  assert.equal(f.requests[beforeAuditPoll]?.cursor, '14');
+  assert.equal((await f.sync()).next_slot, true);
   const ready = await f.policy();
   assert.equal(ready?.phase, 'ready');
   assert.equal(ready?.audit_missing, '0');
@@ -239,22 +246,26 @@ test('the original CSV drains to one fixed boundary and normal delta polling sur
   assert.equal(activated.phase, 'delta');
   assert.deepEqual(await armDeltaPolicy(f.db, actor, snapshot), activated);
   const deadline = (await worker.state()).next_delta_at as Date;
+  const beforeEarlyTick = f.requests.length;
   const beforeDeadline = t.mock.method(Date, 'now', () => deadline.getTime() - 1);
   try {
     await worker.tick();
   } finally {
     beforeDeadline.mock.restore();
   }
-  assert.equal(f.requests.length, beforePoll + 1, 'No extra poll before the next deadline');
+  assert.equal(f.requests.length, beforeEarlyTick, 'No extra poll before the next deadline');
+  assert.equal(((await worker.state()).next_delta_at as Date).getTime(), deadline.getTime());
   await worker.close();
   worker = await f.start();
 
   f.feed.changes = [change(15, '102', 'relisted', latestAt)];
   f.details.set('102', { price: 68000, at: latestAt });
   await f.db.pool.query("UPDATE external_full_sync SET next_snapshot_at=clock_timestamp()-interval '1 day' WHERE id=1");
+  const beforeRestartPoll = f.requests.length;
   await f.duePoll();
   await worker.tick();
-  assert.equal(f.requests[beforePoll + 1]?.cursor, '14');
+  assert.equal(f.requests.length, beforeRestartPoll + 1);
+  assert.equal(f.requests[beforeRestartPoll]?.cursor, '14');
   assert.equal((await f.sync()).receive_cursor, '15');
   assert.equal((await f.sync()).next_slot, true);
   assert.equal((await f.policy())?.high_water, '13');
@@ -668,13 +679,43 @@ async function historicalRelistAudit(t: TestContext, count = 2, source: Source =
     WHERE snapshot_id=$1`, [snapshotId, observedAt]);
 
   let worker = await f.start();
+  const prepareDetails = async (stage: string, ids: string[]) => {
+    const pending = async () => (await f.db.pool.query<{
+      external_id: string; generation: string; attempts: number; last_error_code: string | null; due_at: Date;
+    }>(`SELECT external_id,generation::text,attempts,last_error_code,due_at FROM external_full_work
+      WHERE source=$1 AND kind='detail' ORDER BY external_id`, [source])).rows;
+    const planned = await pending();
+    assert.deepEqual(planned.map(job => job.external_id), [...ids].sort(), `${stage}: queued identities for ${source}`);
+    const generations = new Map(planned.map(job => [job.external_id, job.generation]));
+    let completed = 0;
+    // A normal turn may yield between vehicle commits. Every turn must make measurable progress.
+    for (let round = 1; completed < ids.length && round <= ids.length; round++) {
+      const applied = await worker.details();
+      const remaining = await pending();
+      const status = `${stage} (${source}), round ${round}, committed ${applied}, pending ${JSON.stringify(remaining)}`;
+      assert.ok(remaining.every(job => job.attempts === 0 && job.last_error_code === null), `Detail write failed: ${status}`);
+      assert.ok(applied > 0, `No detail progress: ${status}`);
+      assert.ok(remaining.every(job => generations.get(job.external_id) === job.generation), `Detail generation changed: ${status}`);
+      completed += applied;
+      assert.equal(completed + remaining.length, ids.length, `Unexpected detail count: ${status}`);
+    }
+    assert.equal(completed, ids.length, `${stage}: all planned detail writes must finish`);
+    const { rows: published } = await f.db.pool.query(`SELECT m.external_id,m.applied_generation::text AS generation
+      FROM external_full_members m JOIN external_listings l
+        ON l.provider='chinacarapi' AND (l.platform_id,l.external_id)=(m.source,m.external_id)
+      JOIN external_catalog_filter f ON f.listing_id=l.id
+      WHERE m.source=$1 AND m.external_id=ANY($2::text[]) AND m.state='active' AND m.applied_generation=m.desired_generation
+        AND l.formal_primary AND l.upstream_state='active' AND f.active AND f.locale_mask=7 ORDER BY m.external_id`, [source, ids]);
+    assert.deepEqual(published, planned.map(({ external_id, generation }) => ({ external_id, generation })),
+      `${stage}: published identities and generations must match the planned work`);
+  };
   await f.ingest(worker, identities.map((id, index) => ({ ...change(index + 1, id, 'new', baseAt), source })));
   assert.equal(await worker.applyEvents(), identities.length);
-  assert.equal(await worker.details(), identities.length);
+  await prepareDetails('initial listings', identities);
   const earlierSnapshot = await f.seedSnapshot(rows);
   await applyPayload(earlierSnapshot, baseAt);
   assert.equal(await worker.promoteSnapshot(earlierSnapshot), count);
-  assert.equal(await worker.details(), count);
+  await prepareDetails('snapshot refresh', relisted);
 
   const removals = relisted.map((id, index) => ({ ...change(index + identities.length + 1, id, 'removed', changedAt), source }));
   await f.ingest(worker, removals);
@@ -695,7 +736,7 @@ async function historicalRelistAudit(t: TestContext, count = 2, source: Source =
   const highWater = String(relistEvents.at(-1)!.id);
   await f.ingest(worker, relistEvents);
   assert.equal(await worker.applyEvents(), count);
-  assert.equal(await worker.details(), count);
+  await prepareDetails('relisted vehicles', relisted);
 
   const observations = async () => (await f.db.pool.query<{
     event_id: string; external_id: string; applied_at: Date; detail_updated_at: Date;

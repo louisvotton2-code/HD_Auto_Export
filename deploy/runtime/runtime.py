@@ -85,6 +85,8 @@ def main():
     p.add_argument('action',choices=['init','backup','restore','validate'])
     p.add_argument('--backup',type=pathlib.Path)
     p.add_argument('--keep-stopped',action='store_true',help='Backup maintenance window: never restart paused writers')
+    p.add_argument('--staff-catalog-restricted-role',
+                   help='Restore only: existing restricted PostgreSQL role required for 0067')
     a=p.parse_args(); values,root=config(a.env)
     app_uid,app_gid=validate_operator(values)
     if not re.fullmatch('[a-z0-9][a-z0-9_-]+',a.project): raise ValueError('Invalid project')
@@ -98,6 +100,8 @@ def main():
     database=values.get('HD_DATABASE_NAME','hd_auto')
     if not re.fullmatch(r'hd_auto|hd_release_[a-f0-9]{12,40}',database): raise ValueError('Invalid release database target')
     if a.keep_stopped and a.action!='backup': raise ValueError('--keep-stopped is only valid for backup')
+    if a.staff_catalog_restricted_role is not None and a.action!='restore':
+        raise ValueError('--staff-catalog-restricted-role is only valid for restore')
     for override in a.compose_override:
         if override.name=='compose.production.yaml':
             validate_production(values,root)
@@ -207,6 +211,16 @@ def main():
                 spec = spec_from_file_location('first_party_data', HERE/'production/first_party_data.py')
                 first_party = module_from_spec(spec)
                 spec.loader.exec_module(first_party)
+                try:
+                    staff_catalog_acl = first_party.restore_staff_catalog_acl(
+                        ['exec','-T','postgres','psql','-XAtq','-U','postgres'], database,
+                        a.staff_catalog_restricted_role, restore_owner='hd_app',
+                        execute=lambda args, **kwargs: compose(*args, **kwargs),
+                    )
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    print('0067 ACL recovery could not be verified. Keep the restored database isolated.',
+                          file=sys.stderr)
+                    raise
                 compose('exec','-T','postgres','psql','-X','-U','postgres','-d',database,'-v','ON_ERROR_STOP=1','-q','-f','-',
                         input=first_party.analytics_restore_retention_sql().encode())
                 if scale:
@@ -215,9 +229,10 @@ def main():
                         capture_output=True,text=True).stdout.strip()
                     if epoch!='1': raise ValueError('Restored public catalog epoch was not rotated')
                 for file in pathlib.Path(tmp).iterdir(): shutil.copyfile(file,root/'media'/file.name)
-            print('Restored database and verified media. Run migrations once, then start API/web/proxy and verify before cutover.')
+            print(f'Restored database and verified media. 0067 ACL {staff_catalog_acl}. '
+                  'Follow the restored migration ledger, then verify API/web/proxy before cutover.')
 
 if __name__=='__main__':
     try: main()
-    except (ValueError,KeyError,OSError,subprocess.CalledProcessError) as e:
+    except (ValueError,KeyError,OSError,subprocess.SubprocessError) as e:
         print(f'Operation failed ({type(e).__name__}); keep partial data for diagnosis. No secrets printed.',file=sys.stderr);sys.exit(1)

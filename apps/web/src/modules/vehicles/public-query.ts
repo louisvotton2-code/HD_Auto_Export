@@ -51,7 +51,13 @@ export function publicUsdFilterQuery(locale: Locale, scope: UsdFilterScope = {})
 
 export function publicUsdCatalogQuery(query: PublicVehicleQuery) {
   const { exportStatus: _ignored, ...allListings } = query;
-  return { ...allListings, ...websitePriceBounds(query), ...publicUsdView, projection: 'card' as const };
+  return {
+    ...allListings,
+    sort: query.sort === 'newest' ? undefined : query.sort,
+    ...websitePriceBounds(query),
+    ...publicUsdView,
+    projection: 'card' as const,
+  };
 }
 
 export const catalogFilterKeys = [

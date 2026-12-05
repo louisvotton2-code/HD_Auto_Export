@@ -2,7 +2,7 @@
 const apiErrorIdentity = Symbol.for('hd-auto.public-api-error.v1');
 export class PublicApiError extends Error {
   readonly [apiErrorIdentity] = true;
-  constructor(readonly status: number, readonly retryAfter?: string) {
+  constructor(readonly status: number, readonly retryAfter?: string, readonly requestId?: string) {
     super('Public vehicle service unavailable');
   }
 }
