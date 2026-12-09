@@ -167,6 +167,20 @@
     "hybridPower": "Engine + certified motor power · hp",
     "uzDutyHelp": "Value-based duty and per-cc supplement depend on registration status, powertrain, age and capacity"
   },
+  "CalculatorDocs": {
+    "unconfirmed": "Not confirmed",
+    "confirmed": "Confirmed by documents",
+    "meetsClass5": "Class 5 or higher",
+    "belowClass5": "Below class 5",
+    "neverRegistered": "Never registered",
+    "registered": "Previously registered",
+    "kgCommodityCode": "Confirmed commodity code",
+    "kzEmissionClass": "Documented emissions class",
+    "amEvQuotaApproved": "Approved 2026 EV duty quota",
+    "alVatImportTaxable": "Importer qualifies as a taxable person for VAT exemption",
+    "vehicleRegistration": "Documented registration status",
+    "mileageKm": "Vehicle mileage"
+  },
   "Fees": {
     "byUnifiedDuty": "Unified import duty and taxes",
     "duty": "Customs duty",
@@ -194,13 +208,26 @@
     "out_of_range": "Value is outside the supported range"
   },
   "Reasons": {
+    "am_ev_quota_ineligible": "Verify the quota approval, manufacture date and effective period in 2026.",
+    "kg_company_age_review": "The corporate duty changes at three or seven years. Enter the manufacture day from the vehicle documents.",
     "country_pending": "Import fee rules for this destination are being confirmed.",
     "company_pending": "Business import rules need confirmation before an amount can be shown.",
     "powertrain_pending": "Rules for this powertrain are being confirmed.",
     "ru_recycling_age_review": "The vehicle is near the three-year recycling fee boundary. Confirm the exact manufacture and payment dates for a manual quote.",
     "power_pending": "Recycling fee rules for this power range are being confirmed.",
     "displacement_pending": "Rules for this engine size are being confirmed.",
-    "year_pending": "This reference snapshot covers clearance in 2026 only. Other years require the corresponding rules to be reviewed.",
+    "year_pending": "This clearance date falls outside the verified rules.",
+    "uz_classic_age_review": "The classic-car recycling exemption requires a vehicle age of at least 30 years. Check the date and approval.",
+    "kz_vehicle_age_limit": "This vehicle is over five years old and falls outside the electronic passport rules for ordinary personal imports.",
+    "kz_vehicle_age_boundary": "Check the exact manufacture date to establish whether the vehicle is over five years old.",
+    "kz_emission_class_review": "Enter the documented emissions class under more settings to continue the personal import estimate.",
+    "kz_emission_class_limit": "The documented emissions class is below the requirement for this import route.",
+    "kz_steering_limit": "Ordinary imports exclude right-hand drive and vehicles converted from right-hand to left-hand steering.",
+    "kg_commodity_code_review": "Select the customs-confirmed commodity code under more settings to identify the duty rate.",
+    "kg_personal_fee_review": "The 2027 personal clearance fee depends on an effective date that requires confirmation. Check the fee for the filing date.",
+    "ge_classification_review": "Check the approved classic or professional racing classification and manufacture date.",
+    "am_ev_rules_pending": "Armenian EV duty and VAT relief need verification for this date. A total is unavailable.",
+    "al_emissions_ineligible": "The emissions and documentation entered do not meet ordinary import requirements.",
     "tj_age_limit": "Tajikistan prohibits imports of this class of vehicle when manufactured before 2013.",
     "tj_electric_age_review": "The known manufacture date cannot establish eligibility for the electric-car exemption. Customs uses the actual manufacture date on the vehicle documents.",
     "by_date_pending": "The Belarus estimate covers clearance from 29 April 2026 to 31 December 2027. Other dates need a separate quote.",
@@ -280,7 +307,7 @@
     "KZ": {
       "serviceEstimate": "The 400,000 KZT service allowance is a market estimate shown outside the import total. Certification, brokerage and storage depend on the actual quote.",
       "excluded": "Vehicle transport is separate. Service costs vary with the broker and storage duration.",
-      "luxury": "Under a declaration subject to luxury excise, the 2026 threshold is a purchase value of 77,850,000 KZT (18,000 MCI), inclusive; the rate is 10%.",
+      "luxury": "The 10% luxury excise on standard goods declarations starts at 18,000 MCI: 77,850,000 KZT in 2026 and 84,474,000 KZT in 2027.",
       "electric": "A standard battery EV under the EAEU goods declaration may incur 15% duty. Recycling and import VAT are assessed separately.",
       "erev": "An extended-range car with a combustion engine follows its customs classification. If classed as a hybrid, recycling follows its displacement band.",
       "registration": "Initial registration uses a higher age band when clearance year minus manufacture year exceeds two.",
@@ -290,12 +317,11 @@
       "excise": "The reference material reports that passenger-car import excise was removed in August 2020, with a recycling fee charged separately. Do not add both charges.",
       "freightBasis": "Transport to the border contributes to customs value and affects duty and VAT. Including freight in a tax base does not include the freight payment in the import-fee total.",
       "excluded": "Customs brokerage, bonded storage and unlisted services require separate budgets.",
-      "condition": "New-car rates require an unregistered vehicle in the corresponding tariff heading. Mileage alone cannot establish eligibility.",
+      "condition": "Duty is determined by the actual manufacture date, import date and applicable commodity code.",
       "electric": "Standard battery EVs have zero duty. Recycling is 120 base units through the third anniversary and 210 thereafter.",
-      "hybrid": "Qualifying new hybrids within one year incur 15% duty. Used hybrids under the general 8703 heading incur 30%. Series hybrids require classification from vehicle documents.",
-      "usedFuel": "For previously registered petrol/diesel cars, the reference duty is 40% of customs value plus 3 USD per cc. Confirm vehicle classification.",
+      "hybrid": "Hybrids in the listed codes are estimated at 15% through the first anniversary and 30% thereafter. Confirm the actual classification of range extenders.",
       "registration": "The base calculation unit is 440,000 UZS from 1 September 2026. Base registration is shown separately; plates and the certificate depend on the registration channel.",
-      "newFuel": "For unregistered combustion cars, the duty band depends on displacement and age from manufacture to border crossing. At the one- or three-year boundary the exact day may be required."
+      "newFuel": "Ordinary combustion cars use displacement and the dates of manufacture and import. The bands are up to one year, over one and under three years, and three years or older."
     },
     "GE": {
       "taxBasis": "Ordinary passenger cars are assessed using actual displacement, manufacture year and steering. The estimate includes the 150 GEL basic clearance service. Registration, inspections and other services are separate. Classic and competition cars require separate assessment.",
@@ -334,6 +360,10 @@
     }
   },
   "Assumptions": {
+    "ge_classification_unverified": "The standard rate is indicative. A classic-vehicle estimate needs evidence of approval, age and eligibility.",
+    "kg_registration_assessment_missing": "First registration is excluded until the official assessed value and any hybrid relief are confirmed.",
+    "al_admission_unverified": "Emissions and documents need verification. New cars require Euro 5 and a CoC. Previously registered used cars require Euro 4.",
+    "am_electric_quota_approved": "The approved EV duty quota applies only to this estimate. Duty and VAT eligibility are assessed separately.",
     "transport_not_in_tax_base": "Unfilled freight or insurance is not included in the tax base. This estimate uses the vehicle price and known charges; adding quotes recalculates it.",
     "am_electric_relief_assumed": "Electric-car figures assume the reference 2026 relief scenario. Quota, production year and eligibility require confirmation; zero tax does not guarantee exemption.",
     "kg_electric_standard_duty": "Electric/series-hybrid figures assume the standard 15% duty without quota relief. Confirm quota availability and eligibility for the clearance date.",
@@ -346,6 +376,6 @@
     "ru_certified_electric_power": "Use the certified maximum 30-minute motor power for the EV recycling fee.",
     "ru_hybrid_certified_power": "For a parallel hybrid, check the combined engine and certified 30-minute motor power for recycling.",
     "am_electric_standard_duty": "EV duty assumes no awarded quota. VAT relief is assessed separately.",
-    "am_environmental_value_assumed": "Environmental tax uses the entered price as an estimate of assessed value. Service fees depend on the procedure, weight and location."
+    "am_environmental_value_assumed": "Without a customs assessment, environmental tax is estimated on the entered price and eligible freight and insurance. Service fees are assessed separately."
   }
 }

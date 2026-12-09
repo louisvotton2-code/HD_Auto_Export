@@ -9,13 +9,13 @@ export const uzMethodMessages = {
     customsFeeTop:
       '车价及已填运保的计税价值折合 {customsUsd} USD，落入 {lower} USD 及以上档，对应系数 {coefficient}。以当年基本计算值 BRV {brv} UZS 乘该系数。',
     dutyHybridNewYoung:
-      '从未登记混动车龄 {ageMonths} 个月，未超过 12 个月，按新混动低税率档，不加每 cc 附加额。 计税价值 {customsUsd} USD × {percentage}%，再按 {usdRate} UZS/USD 换算并取整。',
+      '符合税号的混动车出厂不超过一年。计税价值 {customsUsd} USD × {percentage}% 后按 {usdRate} UZS/USD 换算。',
     dutyUsed:
-      '已登记的二手燃油车按二手车口径计税；车龄 {ageMonths} 个月，即使很新也不套用从未登记新车税率。 计税价值 {customsUsd} USD × {percentage}%，再加排量 {cc} cc × {perCc} USD/cc，合计按 {usdRate} UZS/USD 换算并取整。',
+      '普通燃油车出厂已满三年。计税价值 {customsUsd} USD × {percentage}%，加 {cc} cc × {perCc} USD/cc，再按 {usdRate} UZS/USD 换算。',
     dutyNewYoung:
-      '从未登记燃油车龄 {ageMonths} 个月，未超过 12 个月，按新车较低比例税率和汽油／柴油对应排量档计税。 计税价值 {customsUsd} USD × {percentage}%，再加排量 {cc} cc × {perCc} USD/cc，合计按 {usdRate} UZS/USD 换算并取整。',
+      '普通燃油车出厂不超过一年。计税价值 {customsUsd} USD × {percentage}%，加 {cc} cc × {perCc} USD/cc，再按 {usdRate} UZS/USD 换算。',
     dutyNewOld:
-      '从未登记燃油车龄 {ageMonths} 个月，超过 12 个月，按新车较高比例税率和汽油／柴油对应排量档计税。 计税价值 {customsUsd} USD × {percentage}%，再加排量 {cc} cc × {perCc} USD/cc，合计按 {usdRate} UZS/USD 换算并取整。',
+      '普通燃油车出厂超过一年且未满三年。计税价值 {customsUsd} USD × {percentage}%，加 {cc} cc × {perCc} USD/cc，再按 {usdRate} UZS/USD 换算。',
     recyclingStandardYoung:
       '排量 {cc} cc 决定回收表排量档；车龄 {ageMonths} 个月，使用不超过 36 个月档，对应系数 {coefficient}。以当年基本计算值 BRV {brv} UZS 乘该系数。',
     recyclingStandardOld:
@@ -24,6 +24,7 @@ export const uzMethodMessages = {
       '纯电车龄 {ageMonths} 个月，使用电动车不超过 36 个月档，对应回收系数 {coefficient}。以当年基本计算值 BRV {brv} UZS 乘该系数。',
     recyclingElectricOld:
       '纯电车龄 {ageMonths} 个月，使用电动车超过 36 个月档，对应回收系数 {coefficient}。以当年基本计算值 BRV {brv} UZS 乘该系数。',
+    recyclingClassic: '官方已确认经典车资格，出厂至少 30 年，免回收处理费。',
   },
   en: {
     registrationCore: 'The basic registration charge is {coefficient} times the clearance-date BRV of {brv} UZS. The actual fee uses the BRV on the registration date. Plates and certificates are separate.',
@@ -36,13 +37,13 @@ export const uzMethodMessages = {
     customsFeeTop:
       'The customs value of the vehicle plus supplied freight and insurance is {customsUsd} USD, at or above {lower} USD, selecting coefficient {coefficient}. Multiply it by the reference basic calculation value (BRV) of {brv} UZS.',
     dutyHybridNewYoung:
-      'The never-registered hybrid is {ageMonths} months old, no older than 12 months, so it uses the lower new-hybrid rate without a per-cc addition. Apply {percentage}% to customs value {customsUsd} USD, convert at {usdRate} UZS/USD and round.',
+      'The hybrid is in a listed commodity code and no more than one year old. Apply {percentage}% to the customs value of USD {customsUsd}, then convert at {usdRate} UZS/USD.',
     dutyUsed:
-      'This registered combustion vehicle uses the used-car tariff; at {ageMonths} months, it does not qualify for the never-registered new-car schedule even if recently manufactured. Apply {percentage}% to customs value {customsUsd} USD, add {cc} cc at {perCc} USD/cc, then convert the sum at {usdRate} UZS/USD and round.',
+      'The combustion vehicle is at least three years old. Add {cc} cc × {perCc} USD/cc to {percentage}% of the customs value of USD {customsUsd}, then convert at {usdRate} UZS/USD.',
     dutyNewYoung:
-      'The never-registered combustion vehicle is {ageMonths} months old, no older than 12 months, so it uses the lower new-car percentage and the applicable petrol/diesel displacement band. Apply {percentage}% to customs value {customsUsd} USD, add {cc} cc at {perCc} USD/cc, then convert the sum at {usdRate} UZS/USD and round.',
+      'The combustion vehicle is no more than one year old. Add {cc} cc × {perCc} USD/cc to {percentage}% of the customs value of USD {customsUsd}, then convert at {usdRate} UZS/USD.',
     dutyNewOld:
-      'The never-registered combustion vehicle is {ageMonths} months old, over 12 months, so it uses the higher new-car percentage and the applicable petrol/diesel displacement band. Apply {percentage}% to customs value {customsUsd} USD, add {cc} cc at {perCc} USD/cc, then convert the sum at {usdRate} UZS/USD and round.',
+      'The combustion vehicle is over one year and under three years old. Add {cc} cc × {perCc} USD/cc to {percentage}% of the customs value of USD {customsUsd}, then convert at {usdRate} UZS/USD.',
     recyclingStandardYoung:
       'The {cc} cc engine determines the displacement band; at {ageMonths} months, the up-to-36-month band selects recycling coefficient {coefficient}. Multiply by the reference basic calculation value (BRV) of {brv} UZS.',
     recyclingStandardOld:
@@ -51,6 +52,7 @@ export const uzMethodMessages = {
       'For a BEV aged {ageMonths} months, use the electric up-to-36-month band, with recycling coefficient {coefficient}. Multiply by the reference basic calculation value (BRV) of {brv} UZS.',
     recyclingElectricOld:
       'For a BEV aged {ageMonths} months, use the electric over-36-month band, with recycling coefficient {coefficient}. Multiply by the reference basic calculation value (BRV) of {brv} UZS.',
+    recyclingClassic: 'A confirmed classic car at least 30 years old is exempt from the recycling fee.',
   },
   ru: {
     registrationCore: 'Базовый сбор регистрации равен {coefficient} × БРВ {brv} UZS на дату оформления. При регистрации применяется БРВ на дату услуги. Номера и свидетельство оплачиваются отдельно.',
@@ -63,13 +65,13 @@ export const uzMethodMessages = {
     customsFeeTop:
       'Таможенная стоимость автомобиля с указанными перевозкой и страховкой равна {customsUsd} USD и попадает в диапазон от {lower} USD включительно, коэффициент {coefficient}. Он умножается на справочную базовую расчётную величину (БРВ) {brv} UZS.',
     dutyHybridNewYoung:
-      'Незарегистрированному гибриду {ageMonths} мес., не более 12: применяется пониженная ставка для нового гибрида без доплаты за см³. К таможенной стоимости {customsUsd} USD применяется {percentage}%, затем сумма переводится по курсу {usdRate} UZS/USD и округляется.',
+      'Гибрид соответствующего кода выпущен не более года назад. Применяется {percentage}% таможенной стоимости {customsUsd} USD с пересчётом по курсу {usdRate} UZS/USD.',
     dutyUsed:
-      'Для зарегистрированного автомобиля с ДВС применяется тариф подержанных авто; возраст {ageMonths} мес. не переводит его в категорию новых незарегистрированных автомобилей. К таможенной стоимости {customsUsd} USD применяется {percentage}%, прибавляется {cc} см³ × {perCc} USD/см³, затем сумма переводится по курсу {usdRate} UZS/USD и округляется.',
+      'С выпуска автомобиля с ДВС прошло как минимум три года. К {percentage}% таможенной стоимости {customsUsd} USD прибавляется {cc} см³ × {perCc} USD/см³. Сумма переводится по курсу {usdRate} UZS/USD.',
     dutyNewYoung:
-      'Незарегистрированному автомобилю с ДВС {ageMonths} мес., не более 12: применяется пониженная ставка для новых авто и соответствующий диапазон объёма бензинового/дизельного двигателя. К таможенной стоимости {customsUsd} USD применяется {percentage}%, прибавляется {cc} см³ × {perCc} USD/см³, затем сумма переводится по курсу {usdRate} UZS/USD и округляется.',
+      'С выпуска автомобиля с ДВС прошло не более года. К {percentage}% таможенной стоимости {customsUsd} USD прибавляется {cc} см³ × {perCc} USD/см³. Сумма переводится по курсу {usdRate} UZS/USD.',
     dutyNewOld:
-      'Незарегистрированному автомобилю с ДВС {ageMonths} мес., более 12: применяется повышенная ставка для новых авто и соответствующий диапазон объёма бензинового/дизельного двигателя. К таможенной стоимости {customsUsd} USD применяется {percentage}%, прибавляется {cc} см³ × {perCc} USD/см³, затем сумма переводится по курсу {usdRate} UZS/USD и округляется.',
+      'С выпуска автомобиля с ДВС прошло больше года, но меньше трёх лет. К {percentage}% таможенной стоимости {customsUsd} USD прибавляется {cc} см³ × {perCc} USD/см³. Сумма переводится по курсу {usdRate} UZS/USD.',
     recyclingStandardYoung:
       'Объём {cc} см³ определяет диапазон таблицы; при возрасте {ageMonths} мес. применяется диапазон до 36 месяцев включительно, коэффициент {coefficient}. Он умножается на справочную БРВ {brv} UZS.',
     recyclingStandardOld:
@@ -78,5 +80,6 @@ export const uzMethodMessages = {
       'Электромобилю {ageMonths} мес.: применяется электрический диапазон до 36 месяцев включительно с утилизационным коэффициентом {coefficient}. Он умножается на справочную БРВ {brv} UZS.',
     recyclingElectricOld:
       'Электромобилю {ageMonths} мес.: применяется электрический диапазон свыше 36 месяцев с утилизационным коэффициентом {coefficient}. Он умножается на справочную БРВ {brv} UZS.',
+    recyclingClassic: 'Классический автомобиль старше 30 лет или ровно 30 лет с подтверждённым правом на льготу освобождается от утильсбора.',
   },
 } as const;

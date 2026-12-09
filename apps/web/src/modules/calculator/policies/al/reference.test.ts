@@ -22,14 +22,23 @@ describe('Albania ordinary passenger cars', () => {
   });
 
   it.each([
-    ['new', '0', '0'],
-    ['used', '0', '200000'],
-    ['new', undefined, '200000'],
-    ['new', '12', '200000'],
-    ['used', '35000', '200000'],
-  ] as const)('considers both registration and verified mileage (%s, %s) for EV VAT', (condition, mileageKm, amount) => {
-    const result = quote({ price: '10000', powertrain: 'bev', condition, mileageKm });
+    ['yes', 'never_registered', '0', '0'],
+    [undefined, 'never_registered', '0', '200000'],
+    ['yes', 'registered', '0', '200000'],
+    ['yes', undefined, '0', '200000'],
+    ['yes', 'never_registered', undefined, '200000'],
+    ['yes', 'never_registered', '12', '200000'],
+  ] as const)('checks taxable importer, registration and verified mileage (%s, %s, %s) for EV VAT', (alVatImportTaxable, vehicleRegistration, mileageKm, amount) => {
+    const result = quote({ price: '10000', powertrain: 'bev', condition: 'new', alVatImportTaxable, vehicleRegistration, mileageKm });
     expect(result.lines.find(line => line.id === 'vat')?.amount).toBe(amount);
+  });
+
+  it('treats missing admission evidence as an assumption and rejects documented ineligibility', () => {
+    expect(quote().assumptions).toContain('al_admission_unverified');
+    expect(quote({ alEmissionEligible: 'yes', customsDate: '2027-01-01' }).assumptions).not.toContain('al_admission_unverified');
+    expect(quote({ alEmissionEligible: 'no' })).toMatchObject({
+      reason: 'al_emissions_ineligible', lines: [], additionalCosts: [],
+    });
   });
 
   it('keeps the registration value and seat count independent of the customs value', () => {

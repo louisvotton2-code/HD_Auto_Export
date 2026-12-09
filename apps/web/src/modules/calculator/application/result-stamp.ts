@@ -76,12 +76,14 @@ export function getResultStamp(
     }
     case 'UZ': {
       const duty = line('duty')?.method?.key;
-      const newTitle = duty === 'UZ.dutyHybridNewYoung' || duty === 'UZ.dutyNewYoung' ? 'newUnder12'
-        : electric ? 'new' : 'newOver12';
+      const tariff = electric ? 'electricSchedule' : duty === 'UZ.dutyUsed' ? 'uzAtLeast3'
+        : duty === 'UZ.dutyHybridNewYoung' || duty === 'UZ.dutyNewYoung' ? 'uzUpTo1'
+        : hybrid ? 'commonTariff' : 'uzBetween1And3';
+      const recycling = line('recycling')?.method?.key;
       return {
-        ...base, tone: electric ? 'blue' : input.condition === 'new' ? 'green' : 'gold',
-        title: text(input.condition === 'new' ? newTitle : 'used'),
-        subtitle: text(line('recycling')?.method?.key.endsWith('Old') ? 'recyclingOver36' : 'recyclingUpTo36'),
+        ...base, tone: electric ? 'blue' : tariff === 'uzUpTo1' ? 'green' : 'gold',
+        title: text(tariff),
+        subtitle: text(recycling === 'UZ.recyclingClassic' ? 'uzClassicRecycling' : recycling?.endsWith('Old') ? 'recyclingOver36' : 'recyclingUpTo36'),
         condition: propulsion,
       };
     }

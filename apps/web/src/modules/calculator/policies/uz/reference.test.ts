@@ -48,7 +48,7 @@ const SIMPLE = {
 describe('UZ 2026 research reference', () => {
   it('reproduces the independently recorded five-fee default sample', () => {
     const quote = result();
-    expect(UZ_REFERENCE_VERSION).toBe('uz-hs8703-2026.11.23-v2');
+    expect(UZ_REFERENCE_VERSION).toBe('uz-hs8703-2026.12.08-v3');
     expect(quote.lines.map(({ id, amount }) => [id, amount])).toEqual([
       ['customsFee', '1030000'],
       ['duty', '200218474'],
@@ -107,13 +107,9 @@ describe('UZ 2026 research reference', () => {
     },
   );
 
-  it('does not classify a young registered vehicle as new', () => {
-    expect(
-      amount('duty', { ...SIMPLE, condition: 'used', displacementCc: '1000' }, { ageMonths: 1 }),
-    ).toBe('7000000');
-    expect(
-      amount('duty', { ...SIMPLE, condition: undefined, displacementCc: '1000' }, { ageMonths: 1 }),
-    ).toBe('7000000');
+  it.each(['used', 'new', undefined] as const)('ignores the legacy condition %s in the one-year tariff', condition => {
+    expect(amount('duty', { ...SIMPLE, condition, displacementCc: '1000' }, { ageMonths: 1 })).toBe('1900000');
+    expect(amount('duty', { ...SIMPLE, condition, price: '33000', displacementCc: '2000' }, { ageMonths: 13 })).toBe('14900000');
   });
 
   it.each(['hev', 'phev'] as const)('uses the hybrid tariff for %s', (powertrain) => {
@@ -183,13 +179,19 @@ describe('UZ 2026 research reference', () => {
     expect(amount('duty', { ...timing, manufactureDay: '2025-11-23' }, { ageMonths: 12 })).toBe('1900000');
     expect(amount('duty', { ...timing, manufactureDay: '2025-11-22' }, { ageMonths: 12 })).toBe('4800000');
     expect(result({ ...timing, manufactureDay: undefined }, { ageMonths: 12 }).reason).toBe('uz_age_boundary');
-    expect(result({ ...timing, manufactureDate: '2023-11', manufactureDay: '2023-11-23' }, { ageMonths: 36 }).reason).toBe('uz_classification_review');
+    expect(amount('duty', { ...timing, manufactureDate: '2023-11', manufactureDay: '2023-11-23' }, { ageMonths: 36 })).toBe('7000000');
     expect(amount('duty', { ...timing, manufactureDate: '2023-11', manufactureDay: '2023-11-24' }, { ageMonths: 36 })).toBe('4800000');
     const bev = { ...timing, powertrain: 'bev' as const, manufactureDate: '2023-11' };
     expect(amount('recycling', { ...bev, manufactureDay: '2023-11-23' }, { ageMonths: 36 })).toBe('52800000');
     expect(amount('recycling', { ...bev, manufactureDay: '2023-11-22' }, { ageMonths: 36 })).toBe('92400000');
     expect(result({ ...bev, manufactureDay: undefined }, { ageMonths: 36 }).reason).toBe('uz_age_boundary');
     expect(result({ powertrain: 'erev' }).reason).toBe('uz_classification_review');
+  });
+
+  it('requires a confirmed classic exemption and thirty completed years for zero recycling', () => {
+    expect(amount('recycling', SIMPLE, { ageMonths: 360 })).toBe('86520000');
+    expect(amount('recycling', { ...SIMPLE, uzClassicRecyclingExemption: 'approved' }, { ageMonths: 360 })).toBe('0');
+    expect(result({ ...SIMPLE, uzClassicRecyclingExemption: 'approved' }, { ageMonths: 359 }).reason).toBe('uz_classic_age_review');
   });
 
   it('keeps omitted optional freight at the explicitly assumed no-added-cost basis', () => {

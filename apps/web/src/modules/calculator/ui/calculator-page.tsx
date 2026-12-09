@@ -13,6 +13,7 @@ import { formatDisplayAmount } from '@/shared/lib/display-amount';
 import { DecimalDisplayInput } from './decimal-display-input';
 import { fieldDisplayPrecision } from './field-display-precision';
 import { powerBasis } from '../application/power-basis';
+import { DocumentedCalculatorFields } from './documented-calculator-fields';
 import { NumericDateInput } from './numeric-date-input';
 import { useValueHighlight } from '@/shared/ui/interaction-motion';
 import { countries, type CountryRecord } from '../config/countries';
@@ -190,7 +191,7 @@ export function CalculatorPage({
   }, [input, country]);
   const documentedTjYear = tajikDocumentedManufactureYear(normalized);
   const dateIsBlank = country.needsManufactureDate && normalized.manufactureDate === '' && documentedTjYear === null;
-  const { rangeResult, result } = useMemo(
+  const { rangeResult, result, showManufactureDay } = useMemo(
     () => calculateEstimateForManufactureDate(normalized, dateIsBlank ? referenceYear : null),
     [dateIsBlank, normalized, referenceYear],
   );
@@ -198,7 +199,11 @@ export function CalculatorPage({
     result.status === 'reference' && result.total !== null);
   const rangeCopy = manufactureRangeCopy[locale as Locale];
   const tajikElectricRange = rangeResult?.kind === 'tajik-electric-age';
-  const manufactureNote = rangeResult && !tajikElectricRange ? januaryRangeNote(locale as Locale, rangeResult) : undefined;
+  const manufactureNote = rangeResult && !rangeResult.kind ? januaryRangeNote(locale as Locale, rangeResult) : undefined;
+  const ageRangeNote = rangeResult?.kind === 'uzbek-tariff-age' ? rangeCopy.uzbekTariffAge
+    : rangeResult?.kind === 'russian-recycling-age' ? rangeCopy.russianRecyclingAge
+    : tajikElectricRange ? rangeCopy.tajikElectricAge : null;
+  const showRangeMaximum = rangeResult?.maximum && (!ageRangeNote || rangeResult.maximum.result.total !== result.total);
   const totalRef = useValueHighlight(`${result.status}:${result.total}:${result.currency}`);
   const format = (amount: string) => formatDisplayAmount(amount, locale, 2);
   function usdText(amount: string) {
@@ -361,7 +366,7 @@ export function CalculatorPage({
         ? [t('byPersonalScope'), ...(input.powertrain === 'erev' ? [t('bySeriesEligibility')] : [])]
         : scopeLabel ? [scopeLabel] : []),
       ...quotes,
-      ...(tajikElectricRange ? [rangeCopy.tajikElectricAge] : manufactureNote ? [manufactureNote.lead + manufactureNote.period] : []),
+      ...(ageRangeNote ? [ageRangeNote] : manufactureNote ? [manufactureNote.lead + manufactureNote.period] : []),
       t('usdReferenceHint'),
       t('referenceNotice'),
     ].join('\n');
@@ -406,6 +411,10 @@ export function CalculatorPage({
         {options.type ? <NumericDateInput id={key} name={key} value={value ?? ''}
           limitToCurrentYear={key === 'manufactureDate'}
           precision={options.type} referenceYear={referenceYear} label={label} locale={locale as Locale} onChange={value => update(key, value)}
+          optionalDay={key === 'manufactureDate' && input.manufactureDate && showManufactureDay ? {
+            value: input.manufactureDay, invalid: Boolean(result.fieldErrors.manufactureDay),
+            onChange: value => update('manufactureDay', value),
+          } : undefined}
           onBlur={() => setTouched(old => new Set(old).add(key))} describedBy={describedBy || undefined} invalid={Boolean(error)} /> : <>
           <label htmlFor={key}>{label}</label>
           <div className="input-wrap">
@@ -552,25 +561,6 @@ export function CalculatorPage({
                 </div>
               </fieldset>
               {country.code === 'BY' && input.powertrain === 'erev' && <p className="condition-help">{t('bySeriesEligibility')}</p>}
-              {country.code === 'UZ' && (
-                <div className="form-field condition-field">
-                  <label htmlFor="condition">{t('condition')}</label>
-                  <div className="input-wrap">
-                    <select
-                      id="condition"
-                      value={input.condition ?? 'used'}
-                      onChange={(event) =>
-                        update('condition', event.target.value as 'new' | 'used')
-                      }
-                    >
-                      {!input.condition && <option value="">{vehicleEstimateMissingLabel(locale)}</option>}
-                      <option value="used">{t('usedVehicle')}</option>
-                      <option value="new">{t('newVehicle')}</option>
-                    </select>
-                  </div>
-                  <small className="condition-help">{t('conditionHelp')}</small>
-                </div>
-              )}
               <details
                 className="advanced-settings"
                 open={advanced}
@@ -659,6 +649,8 @@ export function CalculatorPage({
                       field('freight', t('freight'), { unit: input.currency })}
                     {country.needsFreight &&
                       field('insurance', t('insurance'), { unit: input.currency })}
+                    <DocumentedCalculatorFields input={input} errors={result.fieldErrors} fieldClass="form-field"
+                      onChange={(key, value) => update(key, value as never)} />
                   </div>
                   <p className="currency-auto-hint">{t('currencyAutoHint')}</p>
                   {needsTajikTariff && <p className="currency-auto-hint">{t('tjTariffHelp')}</p>}
@@ -842,7 +834,7 @@ export function CalculatorPage({
               </button>
               <span className="sr-only" role="status" aria-live="polite">
                 {result.total !== null
-                  ? `${t('importTotal')}: ${format(result.total)}${rangeResult?.maximum ? ` – ${format(rangeResult.maximum.result.total!)}` : ''} ${result.currency}`
+                  ? `${t('importTotal')}: ${format(result.total)}${showRangeMaximum ? ` – ${format(rangeResult.maximum!.result.total!)}` : ''} ${result.currency}`
                   : t('unavailable')}
               </span>
             </section>
@@ -869,13 +861,13 @@ export function CalculatorPage({
         <div>
           <span>{t('importTotal')}</span>
           <strong>
-            {result.total === null ? '—' : rangeResult?.maximum
-              ? `${format(result.total)} – ${format(rangeResult.maximum.result.total!)}` : format(result.total)}{' '}
+            {result.total === null ? '—' : showRangeMaximum
+              ? `${format(result.total)} – ${format(rangeResult.maximum!.result.total!)}` : format(result.total)}{' '}
             <small>{result.total !== null ? result.currency : ''}</small>
           </strong>
           {result.total !== null && (
             <small className="mobile-total-usd" data-testid="mobile-total-usd">
-              {usdText(result.total)}{rangeResult?.maximum && ` – ${usdText(rangeResult.maximum.result.total!)}`}
+              {usdText(result.total)}{showRangeMaximum && ` – ${usdText(rangeResult.maximum!.result.total!)}`}
             </small>
           )}
         </div>

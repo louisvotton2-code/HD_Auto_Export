@@ -19,12 +19,16 @@ const base: CalculationInput = {
   insurance: '',
   steering: 'left',
 };
-const quote = (changes: Partial<CalculationInput> = {}, ageMonths = 60) =>
-  calculateRuReference({
-    input: { ...base, ...changes },
+const quote = (changes: Partial<CalculationInput> = {}, ageMonths = 60) => {
+  const customs = new Date(changes.customsDate ?? base.customsDate);
+  const manufactureDay = new Date(Date.UTC(customs.getUTCFullYear(), customs.getUTCMonth() - ageMonths, 1))
+    .toISOString().slice(0, 10);
+  return calculateRuReference({
+    input: { ...base, manufactureDay, manufactureDate: manufactureDay.slice(0, 7), ...changes },
     ageMonths,
     ageYears: Math.floor(ageMonths / 12),
   });
+};
 const method = (id: string, changes: Partial<CalculationInput> = {}, ageMonths = 60) =>
   quote(changes, ageMonths).lines.find((line) => line.id === id)!.method!;
 const placeholders = (message: string) =>
@@ -57,7 +61,7 @@ describe('RU fee explanations', () => {
 
   it('explains the selected personal concession and standard recycling coefficients', () => {
     expect(method('recycling', {}, 35)).toEqual({ key: 'RU.recyclingConcession',
-      params: { hp: '150', coefficient: '0.17', base: '20000' } });
+      params: { hp: '150', kw: '110.32', coefficient: '0.17', base: '20000' } });
     expect(method('recycling', {}, 36).params.coefficient).toBe('0.26');
     expect(method('recycling', { powertrain: 'bev', displacementCc: '' }, 36)).toMatchObject({
       key: 'RU.recyclingTable', params: { hp: '150', coefficient: '111.36', base: '20000' },

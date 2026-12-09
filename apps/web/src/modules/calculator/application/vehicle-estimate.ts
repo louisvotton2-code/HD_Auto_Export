@@ -5,6 +5,7 @@ import { deriveRates, type ExchangeRateSnapshot } from '../infrastructure/exchan
 import { convertTransactionPrice, getTajikTariffDefaults } from './defaults';
 import { powerBasis } from './power-basis';
 import { vehicleManufactureFacts } from './manufacture-estimate';
+import { keepCountrySpecificFacts } from '../core/documented-facts';
 
 /** The UI can leave unknown enums empty; the core's required-field checks accept empty text. */
 export type VehicleEstimateDraft = Omit<CalculationInput, 'powertrain' | 'condition' | 'steering'> & {
@@ -90,15 +91,15 @@ export function retargetVehicleEstimateDraft(
       ? published.price
       : convertTransactionPrice(published.price, published.currency, input.currency, rates);
   }
-  return {
+  return keepCountrySpecificFacts({
     ...getTajikTariffDefaults(country),
     ...input,
     ...(country === 'AL' ? { condition: vehicle.facts.registrationStatus === 'never_registered' ? 'new' as const : 'used' as const } : {}),
     price,
     country,
-    importerType: 'individual',
+    importerType: 'individual' as const,
     ...deriveRates(rates, country, input.currency),
-  };
+  });
 }
 
 /** No fallback facts are introduced here. Empty enum text remains missing to the existing core. */

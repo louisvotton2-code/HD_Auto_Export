@@ -50,7 +50,6 @@ describe('UZ fee explanations', () => {
     expect(method('duty')).toEqual({
       key: 'UZ.dutyUsed',
       params: {
-        ageMonths: 60,
         customsUsd: '12100',
         percentage: '40',
         cc: '1998',
@@ -69,12 +68,11 @@ describe('UZ fee explanations', () => {
     });
   });
 
-  it('selects the actual new/used hybrid branch at each age threshold', () => {
+  it('selects the hybrid branch from production age', () => {
     const changes = { powertrain: 'phev' as const, condition: 'new' as const };
     expect(method('duty', changes, 12)).toEqual({
       key: 'UZ.dutyHybridNewYoung',
       params: {
-        ageMonths: 12,
         customsUsd: '12100',
         percentage: '15',
         usdRate: '1000',
@@ -124,6 +122,7 @@ describe('UZ fee explanations', () => {
       quote({ powertrain: 'hev' }, 37),
       quote({ powertrain: 'bev', displacementCc: '' }, 36),
       quote({ powertrain: 'bev', displacementCc: '' }, 37),
+      quote({ uzClassicRecyclingExemption: 'approved' }, 360),
       quote({ price: '1000001', freight: '', insurance: '' }),
     ];
     const keys = new Set<string>();

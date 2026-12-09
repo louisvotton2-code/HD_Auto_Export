@@ -42,7 +42,7 @@ const defaultCapabilities: CountryCapabilities = {
 const countryCapabilities = {
   KG: { hasImporterChoice: true, needsEuroRate: true, needsFreight: true },
   UZ: { needsUsdRate: true, needsFreight: true },
-  KZ: { needsEuroRate: true },
+  KZ: { needsEuroRate: true, needsSteering: true },
   TJ: { personalReference: true, needsEuroRate: true, needsUsdRate: true },
   TM: { personalReference: true, needsUsdRate: true, needsSteering: true },
   BY: { personalReference: true, needsEuroRate: true },

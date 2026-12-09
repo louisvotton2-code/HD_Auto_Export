@@ -6,7 +6,11 @@ import { getResultStamp } from './result-stamp';
 import { stampMessages } from './stamp-messages';
 
 function stamp(country: CountryCode, overrides: Partial<CalculationInput> = {}) {
-  const input = { ...createDefaultInput(country, '2026-10-23'), ...overrides };
+  const input = {
+    ...createDefaultInput(country, '2026-10-23'),
+    ...(country === 'KZ' ? { manufactureDate: '2023-01' } : {}),
+    ...overrides,
+  };
   const result = calculateImportEstimate(input);
   expect(result.status).toBe('reference');
   return getResultStamp(input, result);
@@ -19,7 +23,7 @@ describe('reference result stamp', () => {
     ['2021-11', 'kgPersonalMiddle'],
     ['2021-10', 'over5'],
   ])('RU follows manufacture month %s', (manufactureDate, expected) => {
-    const result = stamp('RU', { manufactureDate });
+    const result = stamp('RU', { manufactureDate, manufactureDay: manufactureDate + '-15' });
     expect(result.title.key).toBe('personalTariff');
     expect(result.subtitle.key).toBe(expected);
   });
@@ -53,14 +57,15 @@ describe('reference result stamp', () => {
   });
 
   it.each([
-    ['new', '2025-11', 'newUnder12', 'green'],
-    ['new', '2025-09', 'newOver12', 'green'],
-    ['used', '2025-10', 'used', 'gold'],
-    ['used', '2025-09', 'used', 'gold'],
+    ['2025-11-12', 'uzUpTo1', 'green'],
+    ['2025-10-23', 'uzUpTo1', 'green'],
+    ['2025-10-22', 'uzBetween1And3', 'gold'],
+    ['2023-10-24', 'uzBetween1And3', 'gold'],
+    ['2023-10-23', 'uzAtLeast3', 'gold'],
   ] as const)(
-    'UZ %s / %s uses the correct duty scenario',
-    (condition, manufactureDate, expected, tone) => {
-      const result = stamp('UZ', { condition, manufactureDate });
+    'UZ production day %s selects the correct duty scenario',
+    (manufactureDay, expected, tone) => {
+      const result = stamp('UZ', { manufactureDay, manufactureDate: manufactureDay.slice(0, 7) });
       expect(result.title.key).toBe(expected);
       expect(result.tone).toBe(tone);
     },
@@ -70,17 +75,18 @@ describe('reference result stamp', () => {
     ['2023-10', 'recyclingUpTo36'],
     ['2023-09', 'recyclingOver36'],
   ])(
-    'UZ recycling boundary at %s remains separate from new/used status',
+    'UZ recycling boundary at %s remains separate from the duty schedule',
     (manufactureDate, expected) => {
-      const result = stamp('UZ', { manufactureDate, manufactureDay: manufactureDate + '-23', condition: 'new', powertrain: 'hev' });
-      expect(result.title.key).toBe('newOver12');
+      const result = stamp('UZ', { manufactureDate, manufactureDay: manufactureDate + '-23', powertrain: 'hev' });
+      expect(result.title.key).toBe('commonTariff');
       expect(result.subtitle.key).toBe(expected);
     },
   );
 
-  it('UZ electric retains new/used facts and highlights the electric route', () => {
-    const result = stamp('UZ', { powertrain: 'bev', condition: 'used' });
-    expect(result.title.key).toBe('used');
+  it('UZ electric highlights the electric tariff independently of the legacy condition', () => {
+    const result = stamp('UZ', { powertrain: 'bev' });
+    expect(result.title.key).toBe('electricSchedule');
+    expect(stamp('UZ', { powertrain: 'bev', condition: 'used' })).toEqual(result);
     expect(result.condition?.key).toBe('electric');
     expect(result.tone).toBe('blue');
   });
@@ -111,8 +117,8 @@ describe('reference result stamp', () => {
   it.each([
     ['2024-01', 'upTo3', 2],
     ['2022-01', 'kgPersonalMiddle', 4],
-    ['2016-01', 'over5', 6],
-    ['2011-01', 'over5', 12],
+    ['2016-01', 'over5', 12],
+    ['2011-01', 'over5', 24],
     ['2010-01', 'over5', 24],
   ] as const)('AM follows the tax result for %s', (manufactureDate, band, rate) => {
     const receipt = stamp('AM', { manufactureDate });
@@ -184,22 +190,29 @@ describe('reference result stamp', () => {
     expect(result.subtitle.key).toBe('acceptedValue');
   });
 
-  it('AL shows zero VAT only for a qualifying new, zero-km EV', () => {
-    expect(stamp('AL', { powertrain: 'bev', condition: 'new', mileageKm: '0' }).title.key).toBe('vatExempt');
-    expect(stamp('AL', { powertrain: 'bev', condition: 'new' }).title.key).toBe('vat20');
+  it('AL shows zero VAT only for a qualifying taxable importer with a new, zero-km EV', () => {
+    const electric = { powertrain: 'bev', vehicleRegistration: 'never_registered', mileageKm: '0' } as const;
+    expect(stamp('AL', { ...electric, alVatImportTaxable: 'yes' }).title.key).toBe('vatExempt');
+    expect(stamp('AL', electric).title.key).toBe('vat20');
+    expect(stamp('AL', { ...electric, alVatImportTaxable: 'yes', vehicleRegistration: 'registered' }).title.key).toBe('vat20');
+    expect(stamp('AL', { ...electric, alVatImportTaxable: 'yes', mileageKm: undefined }).title.key).toBe('vat20');
   });
 
   it.each(['RU', 'KZ', 'UZ', 'GE', 'AM', 'KG', 'AL'] as const)(
-    '%s always labels completed snapshots as reference 2026',
+    '%s labels the completed 2026 quote with the clearance year',
     (country) => {
       expect(stamp(country).year).toBe('2026');
     },
   );
 
+  it('labels a completed 2027 quote with the clearance year', () => {
+    expect(stamp('RU', { customsDate: '2027-01-01' }).year).toBe('2027');
+  });
+
   it.each([
     [{ powerHp: '' }, 'pending'],
     [{ powerHp: '-1' }, 'invalidInput'],
-    [{ customsDate: '2027-10-23' }, 'pending'],
+    [{ customsDate: '2028-10-23' }, 'pending'],
     [{ manufactureDate: '2027-01' }, 'invalidInput'],
     [{ importerType: 'company' }, 'pending'],
   ] as Array<[Partial<CalculationInput>, string]>)(

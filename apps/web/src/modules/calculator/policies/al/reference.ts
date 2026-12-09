@@ -1,17 +1,23 @@
 import { Amount, roundedAmount } from '../../core/decimal';
 import type { CalculationLine, ReferencePolicyFacts, ReferencePolicyResult } from '../../core/types';
 
-export const AL_REFERENCE_VERSION = 'al-hs8703-2026.11.23-v3';
+export const AL_REFERENCE_VERSION = 'al-hs8703-2026.12.08';
 export const AL_REFERENCE_SOURCE = 'https://www.dogana.gov.al/english/c/179/customs-clearance-of-vehicles';
 
 export function calculateAlReference({ input }: ReferencePolicyFacts): ReferencePolicyResult {
+  if (input.alEmissionEligible === 'no') {
+    return { reason: 'al_emissions_ineligible', lines: [], additionalCosts: [] };
+  }
   // Ordinary transaction-value method. A rejected sale price requires Customs'
   // alternative valuation, which cannot be recovered from displacement alone.
   const customsValue = new Amount(input.price).add(input.freight || 0).add(input.insurance || 0).mul(input.transactionRate);
   const electric = input.powertrain === 'bev';
   const cc = new Amount(electric ? 0 : input.displacementCc);
   const zeroKm = input.mileageKm !== undefined && /^0+$/.test(input.mileageKm);
-  const evExempt = electric && (input.vehicleRegistration ? input.vehicleRegistration === 'never_registered' : input.condition === 'new') && zeroKm;
+  // VAT Act, Articles 51(p) and 56(1): the supply exemption carries through on
+  // final import by a taxable person, with evidence that the EV is new.
+  const evExempt = electric && input.alVatImportTaxable === 'yes'
+    && input.vehicleRegistration === 'never_registered' && zeroKm;
   const vatKey = evExempt ? 'AL.vatNewElectric' : electric ? 'AL.vatElectric' : 'AL.vatDeclared';
   const vat = evExempt ? '0' : roundedAmount(customsValue.mul('0.20'));
 
@@ -45,5 +51,9 @@ export function calculateAlReference({ input }: ReferencePolicyFacts): Reference
       method: { key: proven ? 'AL.annualLuxury' : 'AL.annualConditional', params: {} },
     });
   }
-  return { lines, additionalCosts };
+  return {
+    lines,
+    additionalCosts,
+    assumptions: input.alEmissionEligible === 'yes' ? [] : ['al_admission_unverified'],
+  };
 }

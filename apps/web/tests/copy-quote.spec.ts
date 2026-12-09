@@ -56,7 +56,7 @@ test('copied quotes preserve effective inputs and exclude inactive fields carrie
   expect(albaniaInputs).toContain('运费: 1200.50 USD');
   expect(albaniaInputs).toContain('保险费: 未填写，尚未加入计税基础');
   expect(albaniaInputs).toContain('交易币种兑目的国货币: 80.12567 ALL/USD');
-  expect(albaniaInputs).toContain('参考规则版本: al-hs8703-2026.11.23-v3');
+  expect(albaniaInputs).toContain('参考规则版本: al-hs8703-2026.12.08');
   expect(albaniaInputs).not.toMatch(/制造日期|发动机功率|欧元兑|车辆登记状态|方向盘位置/);
   expect(albania).toContain('代入公式:');
 
@@ -72,7 +72,7 @@ test('copied quotes preserve effective inputs and exclude inactive fields carrie
   expect(georgiaInputs).toContain('Clearance date: 2026-11-06');
   expect(georgiaInputs).toContain('Steering position: Right-hand drive');
   expect(georgiaInputs).toContain('Destination currency per US dollar:');
-  expect(georgiaInputs).toContain('Reference rule version: ge-hs8703-2026.11.23-v3');
+  expect(georgiaInputs).toContain('Reference rule version: ge-hs8703-2026.12.08');
   expect(georgiaInputs).not.toMatch(
     /Vehicle price:|Freight cost:|Insurance cost:|Engine power|Transaction to destination currency:|Euro to destination currency:|Vehicle registration status:/,
   );

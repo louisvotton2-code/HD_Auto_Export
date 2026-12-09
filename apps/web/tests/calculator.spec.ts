@@ -5,7 +5,7 @@ import { fillNumericDate } from './helpers/numeric-date';
 // policy implementation. Build-snapshot defaults deliberately do not fix totals.
 // Every browser test gets a fresh sessionStorage.
 test.beforeEach(async ({ page }) => {
-  // The rules intentionally cover 2026 only; UI defaults must follow the browser clock.
+  // Keep the scenario on a fixed 2026 policy date while exercising browser-clock defaults.
   await page.clock.setFixedTime(new Date('2026-10-24T04:00:00Z'));
 });
 
@@ -47,7 +47,7 @@ const countryFixtures = [
     transactionRate: '468.321957',
     euroRate: '541.1',
     freight: '',
-    totals: ['8152206', '8152206', '5039356'],
+    totals: ['5881859', '5881859', '5039356'],
   },
   {
     country: 'UZ',
@@ -77,7 +77,7 @@ const countryFixtures = [
     transactionRate: '366.081469',
     euroRate: '422.7',
     freight: '1100',
-    totals: ['4185651', '4185651', '1383788'],
+    totals: ['4275707', '4275707', '1473844'],
   },
   {
     country: 'KG',
@@ -171,7 +171,7 @@ async function fillCountryReference(page: Page, fixture: CountryFixture, powertr
   if (await page.locator('#euroRate').count())
     await page.locator('#euroRate').fill(fixture.euroRate);
   if (await page.locator('#manufactureDate').count())
-    await fillNumericDate(page, 'manufactureDate', '2021-01');
+    await fillNumericDate(page, 'manufactureDate', fixture.country === 'KZ' ? '2022-01' : '2021-01');
   await page.locator('#displacementCc').fill('1998');
   if (await page.locator('#freight').count()) {
     await page.locator('#freight').fill(fixture.freight);
@@ -560,7 +560,7 @@ test('restore defaults resets vehicle facts, current date and automatic FX and e
   await expect(page.locator('#euroRate')).toHaveValue(defaultEuroRate);
 });
 
-test('all seven destinations navigate correctly and provide default reference amounts', async ({
+test('seven destinations navigate correctly and provide reference amounts for eligible vehicles', async ({
   page,
 }) => {
   await openCalculator(page);
@@ -599,6 +599,7 @@ test('all seven destinations navigate correctly and provide default reference am
       'href',
       sources[slug],
     );
+    if (slug === 'kazakhstan') await fillNumericDate(page, 'manufactureDate', '2022-01');
     await expectReferenceAmount(page);
     const quote = page.getByTestId('total-usd').or(page.getByTestId('manufacture-range-usd'));
     await expect(quote).toContainText('USD');
@@ -648,31 +649,41 @@ for (const fixture of countryFixtures) {
   }
 }
 
-test('KG personal registration stays outside total, is copied in both currencies and disappears for company', async ({
+test('KG omits unassessed first registration and copies the documented BEV exemption outside the total', async ({
   page,
   context,
 }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.addInitScript(() => {
+    localStorage.setItem('hd-auto.calculator.draft.v2', JSON.stringify({
+      input: { country: 'KG', kgRegistrationMarketValueKgs: '800000', kgHybridRegistrationRelief: 'eligible' },
+    }));
+  });
   const fixture = countryFixtures.find((item) => item.country === 'KG')!;
   await fillCountryReference(page, fixture);
   await expectAmount(page, '969565.61');
+  await expect(page.getByTestId('additional-costs')).toHaveCount(0);
+  await expect(page.locator('[name="kgRegistrationMarketValueKgs"], [name="kgHybridRegistrationRelief"]')).toHaveCount(0);
+  await expect(page.getByTestId('calculation-assumptions')).toContainText('暂未计入首登费');
+  await page.getByRole('button', { name: '纯电 BEV', exact: true }).click();
   const extra = page
     .getByTestId('additional-costs')
     .locator('[data-extra-cost="registrationEstimate"]');
   await expect(extra).toContainText('KGS');
-  await expect.poll(async () => digits(await extra.locator('strong').innerText())).toBe('3926705');
-  await expectUsdAmount(extra.locator('.fee-usd'), 450);
+  await expect(extra.locator('strong')).toHaveText('0.00 KGS');
+  await expectUsdAmount(extra.locator('.fee-usd'), 0);
   await page.getByRole('button', { name: '复制测算结果', exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toContain('39,267.05 KGS (≈ 450.00 USD)');
+    .toContain('首次登记 · 估算: 0.00 KGS (≈ 0.00 USD)');
 
+  await page.getByRole('button', { name: '汽油 / 柴油', exact: true }).click();
   await page.locator('#importerType').selectOption('company');
   await expectAmount(page, '306703.96');
   await expect(page.getByTestId('additional-costs')).toHaveCount(0);
 });
 
-test('UZ registration condition and separate CNY/USD rates change tax for the same young vehicle', async ({
+test('UZ uses manufacture age and separate CNY/USD rates without a registration selector', async ({
   page,
 }) => {
   await openCalculator(page, 'uzbekistan');
@@ -685,12 +696,40 @@ test('UZ registration condition and separate CNY/USD rates change tax for the sa
   await fillNumericDate(page, 'manufactureDate', '2026-01');
   await page.locator('#freight').fill('0');
   await page.locator('#insurance').fill('0');
-  await expect(page.locator('#condition')).toHaveValue('used');
-  await expectAmount(page, '22680000');
-  await page.locator('#condition').selectOption('new');
+  await expect(page.locator('#condition, [name="uzClassicRecyclingExemption"]')).toHaveCount(0);
   await expectAmount(page, '16968000');
-  await page.locator('#condition').selectOption('used');
-  await expectAmount(page, '22680000');
+  await fillNumericDate(page, 'manufactureDate', '2025-09');
+  await expectAmount(page, '20216000');
+  await fillNumericDate(page, 'manufactureDate', '2023-01');
+  await expectAmount(page, '49080000');
+});
+
+test('KZ flags unresolved age and steering eligibility without leaving a stale total', async ({ page }) => {
+  await openCalculator(page, 'kazakhstan', 'en');
+  await fillNumericDate(page, 'customsDate', '2026-11-23');
+  const status = page.getByTestId('result-status');
+  const total = page.getByTestId('total');
+  await fillNumericDate(page, 'manufactureDate', '2021-11');
+  await expect(status).toContainText('exact manufacture date');
+  await expect(total).toHaveCount(0);
+  const day = page.locator('[name="manufactureDateDay"]');
+  await day.selectOption('22');
+  await expect(status).toContainText('over five years old');
+  await expect(total).toHaveCount(0);
+  await day.selectOption('23');
+  await expect(total).toBeVisible();
+  await fillNumericDate(page, 'manufactureDate', '2021-10');
+  await expect(day).toHaveCount(0);
+  await expect(status).toContainText('over five years old');
+  await expect(total).toHaveCount(0);
+  await fillNumericDate(page, 'manufactureDate', '2022-01');
+  await expect(total).toBeVisible();
+  await page.locator('#steering').selectOption('right');
+  await expect(status).toContainText('right-hand');
+  await expect(total).toHaveCount(0);
+  await page.locator('#steering').selectOption('left');
+  await expect(total).toBeVisible();
+  await expect(page.locator('[name="steeringConverted"]')).toHaveCount(0);
 });
 
 test('AL annual luxury cost is shown and copied in both currencies without entering the import total', async ({
@@ -754,7 +793,9 @@ test('unknown transport stays an explicit tax-base assumption and clears when bo
   );
   await page.locator('#freight').fill('1100');
   await page.locator('#insurance').fill('0');
-  await expect(page.getByTestId('calculation-assumptions')).toHaveCount(0);
+  await expect(page.getByTestId('calculation-assumptions')).not.toContainText('未填写的运费或保险尚未加入计税基础');
+  await expect(page.getByTestId('calculation-assumptions')).toContainText('排放及单证准入待核');
+  await expect(page.locator('[name="alEmissionEligible"]')).toHaveCount(0);
 });
 
 for (const width of [390, 360]) {

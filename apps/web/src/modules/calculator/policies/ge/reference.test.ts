@@ -6,9 +6,11 @@ import { calculateGeReference } from './reference';
 
 function quote(overrides: Partial<CalculationInput> = {}) {
   const input = { ...createDefaultInput('GE', '2026-11-23'), customsDate: '2026-11-23', manufactureDate: '2021-01', displacementCc: '1998', ...overrides };
+  const [clearedYear, clearedMonth] = input.customsDate.split('-').map(Number);
+  const [producedYear, producedMonth] = input.manufactureDate.split('-').map(Number);
+  const ageYears = clearedYear - producedYear;
   return calculateGeReference({
-    input, ageYears: Number(input.customsDate.slice(0, 4)) - Number(input.manufactureDate.slice(0, 4)),
-    ageMonths: 0,
+    input, ageYears, ageMonths: ageYears * 12 + clearedMonth - producedMonth,
   });
 }
 
@@ -50,5 +52,22 @@ describe('Georgia ordinary HS 8703 passenger car', () => {
     expect(quote({ powertrain: 'phev' }).lines[0]?.amount).toBe('1198.80');
     expect(quote({ powertrain: 'phev', steeringConverted: 'yes' }).lines[0]?.amount).toBe('8991.00');
     expect(quote({ manufactureDate: '2019-01', powertrain: 'hev' }).lines[0]?.amount).toBe('8991.00');
+  });
+
+  it('uses the approved classic and competition rates independently of ordinary steering rates', () => {
+    const classic = quote({ geVehicleClass: 'classic', manufactureDate: '1996-01', steering: 'right' });
+    const sport = quote({ geVehicleClass: 'sport', customsDate: '2027-01-01' });
+    expect(classic.lines[0]).toMatchObject({ amount: '1998.00', method: { key: 'GE.exciseClassic' } });
+    expect(sport.lines[0]).toMatchObject({ amount: '100.00', method: { key: 'GE.exciseSport' } });
+    expect(quote({ manufactureDate: '1996-01' }).assumptions).toContain('ge_classification_unverified');
+  });
+
+  it('checks the classic threshold and flags ambiguous combinations for review', () => {
+    const classic = { geVehicleClass: 'classic', manufactureDate: '1996-01' } as const;
+    expect(quote({ ...classic, customsDate: '2026-04-27' }).reason).toBe('ge_classification_review');
+    expect(quote({ ...classic, customsDate: '2026-04-28' }).lines[0]?.amount).toBe('1998.00');
+    expect(quote({ ...classic, manufactureDate: '1996-11', manufactureDay: '1996-11-23' }).reason).toBe('ge_classification_review');
+    expect(quote({ ...classic, manufactureDate: '1996-11', manufactureDay: '1996-11-22' }).lines[0]?.amount).toBe('1998.00');
+    expect(quote({ geVehicleClass: 'sport', powertrain: 'bev' }).reason).toBe('ge_classification_review');
   });
 });

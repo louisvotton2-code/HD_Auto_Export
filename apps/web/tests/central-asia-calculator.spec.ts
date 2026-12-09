@@ -78,14 +78,14 @@ test('Tajikistan month-only electric anniversary scenarios agree in vehicle deta
   await detail.locator('select[name="powertrain"]').selectOption('bev');
   await fillNumericDate(detail, 'customsDate', '2027-01-23');
   await fillNumericDate(detail, 'manufactureDate', '2026-01');
-  await expect(detail.locator('[name="manufactureDateDay"]')).toHaveCount(0);
+  await expect(detail.locator('[data-numeric-date="manufactureDate"] [name="manufactureDateDay"]')).toBeVisible();
   await expect(detail.getByTestId('manufacture-range-total')).toContainText(/12,364(?:\.00)? – 94,211\.32 TJS/);
   await expect(detail.getByTestId('inline-estimate-total')).toHaveCount(0);
   await detail.getByTestId('vehicle-full-calculator').click();
 
   await expect(page).toHaveURL(/\/zh\/calculator\/tajikistan\//);
   await expect(page.locator('[data-numeric-date="manufactureDate"] [name="manufactureDate"]')).toHaveValue('2026-01');
-  await expect(page.locator('[name="manufactureDateDay"]')).toHaveCount(0);
+  await expect(page.locator('[data-numeric-date="manufactureDate"] [name="manufactureDateDay"]')).toBeVisible();
   await expect(page.getByTestId('manufacture-range-total')).toContainText(/12,364(?:\.00)? – 94,211\.32 TJS/);
   const taxed = page.locator('[data-range-scenario="maximum"]');
   await taxed.locator('summary').click();
@@ -94,6 +94,7 @@ test('Tajikistan month-only electric anniversary scenarios agree in vehicle deta
   await expect(taxed).toContainText('2027 年的 13%');
   await expect(taxed).toContainText('每单位为 81 TJS');
   await fillNumericDate(page, 'manufactureDate', '2026-02');
+  await expect(page.locator('[name="manufactureDateDay"]')).toHaveCount(0);
   await expect(page.getByTestId('total')).toContainText(/12,364(?:\.00)?\s*TJS/);
   await fillNumericDate(page, 'manufactureDate', '2012-12');
   await expect(page.getByTestId('result-status')).toContainText('2013');

@@ -1,4 +1,4 @@
-import { personalCombustionDuty, throughEaeuAnniversary } from '../eaeu-personal';
+import { personalCombustionDuty } from '../eaeu-personal';
 import { Amount, roundedAmount } from '../../core/decimal';
 import { compareManufactureAnniversary } from '../../core/dates';
 import type {
@@ -6,23 +6,19 @@ import type {
   ReferencePolicyFacts,
   ReferencePolicyResult,
 } from '../../core/types';
-import {
-  RECYCLING_2_TO_3_L_HIGH_POWER,
-  RECYCLING_ELECTRIC,
-  RECYCLING_OVER_3500,
-  RECYCLING_UP_TO_1000,
-  RECYCLING_UP_TO_2000,
-  RECYCLING_UP_TO_3000,
-  RECYCLING_UP_TO_3500,
-} from './recycling-rates';
+import { russianRecyclingBand } from './recycling-rates';
 
-export const RU_REFERENCE_VERSION = 'ru-personal-2026.11.23-v2';
+export const RU_REFERENCE_VERSION = 'ru-personal-2026.12.08-v3';
 
-// Article 193, Tax Code of the Russian Federation, passenger-car rates for 2026 (RUB/hp).
+// Article 193(1)(27–33), Tax Code (RUB/hp). The last two columns are 2026 and 2027.
+// https://publication.pravo.gov.ru/document/0001202511280017
 const EXCISE_PER_HP = [
-  [90, 0], [150, 64], [200, 613], [300, 1004], [400, 1711], [500, 1771], [Infinity, 1829],
+  [90, 0, 0], [150, 64, 67], [200, 613, 638], [300, 1004, 1044],
+  [400, 1711, 1779], [500, 1771, 1842], [Infinity, 1829, 1902],
 ] as const;
 
+// Resolution 1637, paragraphs 1 and 6, as amended by Resolution 1638 from 2026-01-01.
+// This schedule is in force without an annual coefficient.
 const CLEARANCE_BANDS = [
   { limit: '200000', fee: '1231' },
   { limit: '450000', fee: '2462' },
@@ -35,6 +31,9 @@ const CLEARANCE_BANDS = [
 
 export function calculateRuReference(facts: ReferencePolicyFacts): ReferencePolicyResult {
   const { input } = facts;
+  const year = input.customsDate.slice(0, 4);
+  if (year !== '2026' && year !== '2027')
+    return { reason: 'rule_date_outside_reference', lines: [], additionalCosts: [] };
   if (input.powertrain === 'erev') {
     return { reason: 'powertrain_rules_pending', lines: [], additionalCosts: [] };
   }
@@ -52,43 +51,26 @@ export function calculateRuReference(facts: ReferencePolicyFacts): ReferencePoli
     : CLEARANCE_BANDS.length;
   const hp = new Amount(input.powerHp);
   const cc = electric ? new Amount(0) : new Amount(input.displacementCc);
-  const concession = input.ruPersonalRelief !== 'ineligible' &&
-    (electric ? hp.lte(80) : cc.lte(3000) && hp.lte(160));
-  const recyclingTable = electric
-    ? RECYCLING_ELECTRIC
-    : cc.lte('1000')
-      ? RECYCLING_UP_TO_1000
-      : cc.lte('2000')
-        ? RECYCLING_UP_TO_2000
-        : cc.lte('3000')
-          ? RECYCLING_UP_TO_3000
-          : cc.lte('3500')
-            ? RECYCLING_UP_TO_3500
-            : RECYCLING_OVER_3500;
   // The public form uses metric hp. Compare the converted power at the table's kW precision.
   const powerKw = hp.div('1.35962').toDecimalPlaces(2);
-  const officialHighPower = recyclingTable === RECYCLING_UP_TO_3000 &&
-    powerKw.gte(RECYCLING_2_TO_3_L_HIGH_POWER.minimumKw);
-  const anniversary = officialHighPower
-    ? compareManufactureAnniversary(input, facts.ageMonths, 3)
-    : undefined;
+  const { rates2026, rates2027, concession } = russianRecyclingBand(
+    powerKw, cc, electric, input.ruPersonalRelief !== 'ineligible',
+  );
+  const anniversary = compareManufactureAnniversary(input, facts.ageMonths, 3);
   // On the first day of the anniversary month, no manufacture day can be over three years old.
   if (anniversary === null && !input.customsDate.endsWith('-01')) {
     return { reason: 'ru_recycling_age_review', lines: [], additionalCosts: [] };
   }
-  const row = officialHighPower
-    ? RECYCLING_2_TO_3_L_HIGH_POWER.bands.find((item) => item.maxKw === null || powerKw.lte(item.maxKw))!
-    : recyclingTable.find((item) => item.maxHp === null || hp.lte(item.maxHp))!;
-  const young = anniversary === undefined ? throughEaeuAnniversary(facts, 3) : anniversary !== 1;
-  const recyclingCoefficient = concession ? (young ? '0.17' : '0.26') : (young ? row.fresh : row.aged);
-  const assumptions: string[] = [];
-  if (officialHighPower) assumptions.push('ru_recycling_payment_date_assumed');
+  const [fresh, aged] = year === '2026' ? rates2026 : rates2027;
+  const recyclingCoefficient = anniversary === 1 ? aged : fresh;
+  const assumptions = ['ru_recycling_payment_date_assumed'];
   if (concession && !input.ruPersonalRelief) assumptions.push('ru_personal_relief_assumed');
   if (input.powertrain === 'hev' || input.powertrain === 'phev') assumptions.push('ru_hybrid_certified_power');
   const taxes = [duty];
   if (electric) {
     assumptions.push('ru_certified_electric_power');
-    const [, rate] = EXCISE_PER_HP.find(([limit]) => hp.lte(limit))!;
+    const [, rate2026, rate2027] = EXCISE_PER_HP.find(([limit]) => hp.lte(limit))!;
+    const rate = year === '2026' ? rate2026 : rate2027;
     const excise = roundedAmount(hp.mul(rate));
     const vatBase = value.add(duty.amount).add(excise);
     taxes.push(
@@ -121,11 +103,9 @@ export function calculateRuReference(facts: ReferencePolicyFacts): ReferencePoli
         amount: roundedAmount(new Amount('20000').mul(recyclingCoefficient)),
         formula: `20000 × ${recyclingCoefficient}`,
         method: {
-          key: officialHighPower ? 'RU.recyclingOfficialHighPower'
-            : concession ? 'RU.recyclingConcession' : 'RU.recyclingTable',
+          key: concession ? 'RU.recyclingConcession' : 'RU.recyclingTable',
           params: {
-            hp: hp.toFixed(), coefficient: recyclingCoefficient, base: '20000',
-            ...(officialHighPower ? { kw: powerKw.toFixed(2) } : {}),
+            hp: hp.toFixed(), kw: powerKw.toFixed(2), coefficient: recyclingCoefficient, base: '20000',
           },
         },
       },

@@ -8,7 +8,8 @@ async function openCalculator(page: Page, country: string, locale = 'zh') {
   await page.goto(`/${locale}/calculator/${country}`);
   await expect(page.locator('.reset-button')).toBeEnabled();
   await fillNumericDate(page, 'customsDate', '2026-10-22');
-  if (await page.locator('#manufactureDate').count()) await fillNumericDate(page, 'manufactureDate', '2021-01');
+  if (await page.locator('#manufactureDate').count())
+    await fillNumericDate(page, 'manufactureDate', country === 'kazakhstan' ? '2022-01' : '2021-01');
   await expect(page.getByTestId('total')).toBeVisible();
   // Explanations are intentionally collapsed in the initial quote. These checks
   // exercise their contents; the default and independent controls live in fee-details.spec.ts.
@@ -100,8 +101,9 @@ test('Armenia explains both winners of the minimum comparison and copies the exp
 
 test('Armenia reports the current environmental bands up and back down in both the receipt and explanation', async ({ page }) => {
   await openCalculator(page, 'armenia');
+  await fixedValueInputs(page, '4000000');
   for (const [manufacture, rate] of [
-    ['2025-01', 2], ['2021-01', 4], ['2020-01', 6], ['2015-01', 12], ['2010-01', 24], ['2025-01', 2],
+    ['2025-01', 2], ['2023-01', 4], ['2021-01', 6], ['2016-01', 12], ['2011-01', 24], ['2025-01', 2],
   ] as const) {
     await fillNumericDate(page, 'manufactureDate', manufacture);
     const stamp = page.getByTestId('result-stamp');
@@ -109,17 +111,27 @@ test('Armenia reports the current environmental bands up and back down in both t
     await expect(stamp).toHaveAttribute('aria-label', new RegExp(`环保税 · ${rate}%`));
     await expect(method(page, 'AM.importEnvironment').locator('.fee-method-description')).toContainText(`${rate}%`);
   }
+  await fillNumericDate(page, 'manufactureDate', '2023-01');
+  await expect(method(page, 'AM.importEnvironment').getByTestId('fee-formula')).toContainText('160,000 AMD');
+  await expect(page.locator('[name="amCustomsValueAmd"]')).toHaveCount(0);
+  await page.locator('#freight').fill('1000000');
+  await expect(method(page, 'AM.importEnvironment').getByTestId('fee-formula')).toContainText('200,000 AMD');
 });
 
-test('Russia receipt follows the exact 36 and 60 month boundaries and clears the old band when inputs are missing', async ({
+test('Russia shows the ambiguous three-year month as a range and restores the receipt for exact tariff bands', async ({
   page,
 }) => {
   await openCalculator(page, 'russia', 'en');
   await fixedValueInputs(page, '10000');
   const stamp = page.getByTestId('result-stamp');
+  await fillNumericDate(page, 'manufactureDate', '2023-10');
+  const range = page.getByTestId('manufacture-range-result');
+  await expect(range.getByTestId('manufacture-range-total')).toContainText('–');
+  await expect(range.locator('details[data-range-scenario]')).toHaveCount(2);
+  await expect(stamp).toHaveCount(0);
   for (const [manufacture, band, dutyMethod] of [
     ['2023-11', 'upTo3', 'RU.unifiedYoung'],
-    ['2023-10', 'kgPersonalMiddle', 'RU.unifiedUsed'],
+    ['2023-09', 'kgPersonalMiddle', 'RU.unifiedUsed'],
     ['2021-10', 'over5', 'RU.unifiedUsed'],
   ]) {
     await fillNumericDate(page, 'manufactureDate', manufacture);
@@ -140,32 +152,32 @@ test('Russia receipt follows the exact 36 and 60 month boundaries and clears the
   await expectStamp(stamp, { title: 'personalTariff', band: 'over5', tone: 'gold' });
 });
 
-test('Uzbekistan switches never-registered 12-month bands and used-car methods with the matching receipt', async ({
+test('Uzbekistan switches tariff bands by manufacture date and keeps receipt and fee explanations in sync', async ({
   page,
 }) => {
   await openCalculator(page, 'uzbekistan', 'en');
-  await page.locator('#condition').selectOption('new');
+  await expect(page.locator('#condition')).toHaveCount(0);
   await fillNumericDate(page, 'manufactureDate', '2025-11');
   const stamp = page.getByTestId('result-stamp');
-  await expectStamp(stamp, { title: 'newUnder12', band: 'recyclingUpTo36', tone: 'green' });
+  await expectStamp(stamp, { title: 'uzUpTo1', band: 'recyclingUpTo36', tone: 'green' });
   await expect(method(page, 'UZ.dutyNewYoung').locator('.fee-method-description')).toContainText(
-    '11 months',
+    'no more than one year old',
   );
   await fillNumericDate(page, 'manufactureDate', '2025-09');
-  await expectStamp(stamp, { title: 'newOver12', tone: 'green' });
+  await expectStamp(stamp, { title: 'uzBetween1And3', tone: 'gold' });
   await expect(method(page, 'UZ.dutyNewYoung')).toHaveCount(0);
   await expect(method(page, 'UZ.dutyNewOld').locator('.fee-method-description')).toContainText(
-    '13 months',
+    'over one year and under three years old',
   );
-  await page.locator('#condition').selectOption('used');
-  await expectStamp(stamp, { title: 'used', tone: 'gold' });
+  await fillNumericDate(page, 'manufactureDate', '2023-09');
+  await expectStamp(stamp, { title: 'uzAtLeast3', band: 'recyclingOver36', tone: 'gold' });
   await expect(method(page, 'UZ.dutyNewOld')).toHaveCount(0);
   await expect(method(page, 'UZ.dutyUsed').locator('.fee-method-description')).toContainText(
-    'registered combustion vehicle',
+    'at least three years old',
   );
 });
 
-test('Kyrgyzstan identity changes the receipt, VAT explanation and excluded first-registration explanation', async ({
+test('Kyrgyzstan identity changes the receipt and VAT explanation while the private first-registration value remains unassessed', async ({
   page,
 }) => {
   await openCalculator(page, 'kyrgyzstan', 'ru');
@@ -174,18 +186,8 @@ test('Kyrgyzstan identity changes the receipt, VAT explanation and excluded firs
   await expect(method(page, 'KG.vatPersonal').locator('.fee-method-description')).toContainText(
     'повторно',
   );
-  const extra = page
-    .getByTestId('additional-costs')
-    .locator('[data-extra-cost="registrationEstimate"]');
-  await expect(extra.getByTestId('fee-method')).toHaveAttribute(
-    'data-method-key',
-    'KG.registrationEstimate',
-  );
-  await expect(extra.locator('.fee-method-description')).toContainText(
-    'не официально начисленная сумма',
-  );
-  await expect(extra.locator('.fee-method-description')).toContainText('не входит в итог');
-  await expect(extra.getByTestId('fee-formula').locator('code')).toContainText('KGS');
+  await expect(page.getByTestId('additional-costs')).toHaveCount(0);
+  await expect(page.getByTestId('calculation-assumptions')).toContainText('Первичная регистрация не включена');
   await page.locator('#importerType').selectOption('company');
   await expectStamp(stamp, { title: 'companySchedule', band: 'kgCompanyMiddle' });
   await expect(method(page, 'KG.dutyCompanyMiddle')).toBeVisible();
@@ -193,13 +195,14 @@ test('Kyrgyzstan identity changes the receipt, VAT explanation and excluded firs
     'НДС 12%',
   );
   await expect(method(page, 'KG.vatPersonal')).toHaveCount(0);
-  await expect(extra).toHaveCount(0);
+  await expect(page.getByTestId('additional-costs')).toHaveCount(0);
 });
 
 test('Georgia left-hand hybrid relief and right-hand tripling never leave conflicting methods or receipt labels', async ({
   page,
 }) => {
   await openCalculator(page, 'georgia');
+  await expect(page.locator('[name="geVehicleClass"], [name="steeringConverted"]')).toHaveCount(0);
   await fillNumericDate(page, 'manufactureDate', '2020-01');
   await page.getByRole('button', { name: '混合动力', exact: true }).click();
   const stamp = page.getByTestId('result-stamp');

@@ -40,7 +40,9 @@ describe('ready-to-edit calculator defaults', () => {
     (country) => {
       const input = createDefaultInput(country, '2026-10-23');
       expect(input.freight).toBe('');
-      const result = calculateImportEstimate(input);
+      const result = calculateImportEstimate(country === 'KZ'
+        ? { ...input, manufactureDate: '2023-01' }
+        : input);
       expect(result.status).toBe('reference');
       expect(result.total).not.toBeNull();
       if (['UZ', 'AL'].includes(country))
@@ -57,9 +59,7 @@ describe('ready-to-edit calculator defaults', () => {
       price: '25000',
       transactionRate: '84',
     });
-    expect(calculateImportEstimate(createDefaultInput('RU', '2027-01-01', rates)).status).toBe(
-      'needs_review',
-    );
+    expect(calculateImportEstimate(createDefaultInput('RU', '2027-01-01', rates)).status).toBe('reference');
   });
 });
 

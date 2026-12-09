@@ -8,7 +8,9 @@ export const kgMethodMessages = {
     vatPersonal:
       '采用个人综合关税口径，增值税已在该口径处理，不在关税以外再次征计，因此本项为 0。',
     registrationEstimate:
-      '个人首登暂按计税价值 {value} EUR 的 {rate}% 估算；先保留两位为 {eurAmount} EUR，再按 {euroRate} KGS/EUR 换算并保留两位。这不是官方核定金额，实际可能按市场估值计收，且未加入上方进口费用合计。',
+      '按官方年度费率表核定的市场价值 {value} KGS 乘以 {rate}%，结果单列于进口费用之外。',
+    registrationExempt:
+      '合资格纯电车辆免收首次登记费。牌照、证件等服务仍需另核。',
     dutyElectric:
       "按未获配额的 8703 80 纯电驱动车计税价值 {value} EUR × {rate}%，得 {eurAmount} EUR，按 {euroRate} KGS/EUR 换算。",
     dutyCompanyYoung:
@@ -33,7 +35,9 @@ export const kgMethodMessages = {
     vatPersonal:
       'The personal consolidated-duty approach already handles VAT within that tariff; no additional VAT is charged on top, so this line is zero.',
     registrationEstimate:
-      'Personal first registration is estimated at {rate}% of customs value EUR {value}; round to EUR {eurAmount}, convert at {euroRate} KGS/EUR, then round to two decimals again. This is not an officially assessed fee, may use a market valuation in practice, and is excluded from the import-fee total above.',
+      'Apply {rate}% to the market value of {value} KGS assessed under the official annual schedule. This fee is listed separately from import charges.',
+    registrationExempt:
+      'Qualifying battery-electric vehicles are exempt from the first registration fee. Plates, documents and other services are assessed separately.',
     dutyElectric:
       "For code 8703 80 without a quota, {rate}% of EUR {value} gives EUR {eurAmount}, converted at {euroRate} KGS/EUR.",
     dutyCompanyYoung:
@@ -58,7 +62,9 @@ export const kgMethodMessages = {
     vatPersonal:
       'При ввозе физлицом НДС учитывается в рамках совокупной ставки пошлины и повторно сверх неё не начисляется, поэтому строка равна 0.',
     registrationEstimate:
-      'Первая регистрация физлица ориентировочно оценивается в {rate}% от таможенной стоимости {value} EUR: округление до {eurAmount} EUR, перевод по {euroRate} KGS/EUR и повторное округление до двух знаков. Это не официально начисленная сумма: на практике может применяться рыночная оценка; расход не входит в итог импортных платежей выше.',
+      'Ставка {rate}% применяется к рыночной стоимости {value} KGS, определённой по официальной годовой тарифной сетке. Сбор указан отдельно от импортных платежей.',
+    registrationExempt:
+      'Электромобили, соответствующие требованиям, освобождаются от сбора за первичную регистрацию. Номера, документы и другие услуги оплачиваются отдельно.',
     dutyElectric:
       "Без квоты по коду 8703 80 от стоимости {value} EUR взимается {rate}%, т. е. {eurAmount} EUR по курсу {euroRate} KGS/EUR.",
     dutyCompanyYoung:

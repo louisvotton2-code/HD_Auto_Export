@@ -10,6 +10,10 @@ import { readManufactureEstimate } from './manufacture-estimate';
 
 export const CALCULATOR_DRAFT_STORAGE_KEY = 'hd-auto.calculator.draft.v2';
 export const LEGACY_CALCULATOR_DRAFT_STORAGE_KEY = 'aurex.calculator.draft.v1';
+export const retiredDocumentaryFields = new Set<keyof CalculationInput>([
+  'uzClassicRecyclingExemption', 'kgRegistrationMarketValueKgs', 'kgHybridRegistrationRelief',
+  'steeringConverted', 'geVehicleClass', 'amCustomsValueAmd', 'alEmissionEligible',
+]);
 export const CALCULATOR_POWERTRAINS: readonly Powertrain[] = [
   'petrol',
   'diesel',
@@ -29,6 +33,7 @@ export function createCalculatorFormInput(country: CountryRecord, date: string, 
   const defaults = createDefaultInput(country.code, date, rates);
   // Standalone examples have admissible sample dates. Vehicle-detail seeds keep unknown dates blank.
   if (country.code === 'TM') return defaults;
+  if (country.code === 'KZ') return { ...defaults, manufactureDate: `${Number(date.slice(0, 4)) - 3}-01` };
   if (country.code === 'TJ') return { ...defaults, manufactureDate: `${date.slice(0, 4)}-01` };
   return { ...defaults, manufactureDate: '' };
 }
@@ -122,7 +127,8 @@ export function restoreCalculatorDraft(
     if (current && readManufactureEstimate(record.manufactureEstimate, draft.manufactureDate)) next.manufactureDate = '';
     const invalid = invalidDocumentedFields(draft);
     for (const field of documentedFields) {
-      const transfer = ['manufactureDay', 'manufactureYear', 'vehicleRegistration', 'mileageKm', 'seatCount', 'steeringConverted'].includes(field);
+      if (retiredDocumentaryFields.has(field)) continue;
+      const transfer = ['manufactureDay', 'manufactureYear', 'vehicleRegistration', 'mileageKm', 'seatCount'].includes(field);
       if (draft[field] !== undefined && !invalid.includes(field) && (transfer || draft.country === country.code)
         && (field !== 'manufactureDay' || next.manufactureDate === draft.manufactureDate))
         Object.assign(next, { [field]: draft[field] });

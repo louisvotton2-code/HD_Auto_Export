@@ -2,7 +2,6 @@ import { eaeuMethodMessages } from '../eaeu-method-messages';
 
 export const ruMethodMessages = {
   zh: {
-    recyclingOfficialHighPower: '输入的 {hp} hp 折算为 {kw} kW，按功率和车龄选取系数 {coefficient}，乘以基数 {base} RUB。',
     ...eaeuMethodMessages.zh,
     dutyElectric:
       '纯电车型按折合车价 {value} RUB 的 {percentage}% 计征关税，结果四舍五入至整 RUB。',
@@ -15,12 +14,11 @@ export const ruMethodMessages = {
     electricVat:
       "车价 {value} RUB、关税 {duty} RUB 和消费税 {excise} RUB 相加，再按 22% 计进口增值税。",
     recyclingConcession:
-      "按 {hp} hp、车龄及个人自用优惠条件，基数 {base} RUB 乘优惠系数 {coefficient}。",
+      "功率 {hp} hp 折合 {kw} kW，按车龄和个人自用优惠条件选取系数 {coefficient}，乘以基数 {base} RUB。",
     recyclingTable:
-      "按车型、车龄及 {hp} hp 选取适用系数 {coefficient}，乘基数 {base} RUB。",
+      "功率 {hp} hp 折合 {kw} kW，按功率、车型和车龄选取系数 {coefficient}，乘以基数 {base} RUB。",
   },
   en: {
-    recyclingOfficialHighPower: 'The entered {hp} hp converts to {kw} kW. Use the coefficient {coefficient} for this power and age, and multiply it by the base of {base} RUB.',
     ...eaeuMethodMessages.en,
     dutyElectric:
       'For a battery electric vehicle, duty is {percentage}% of the converted vehicle price of {value} RUB, rounded to whole RUB.',
@@ -33,12 +31,11 @@ export const ruMethodMessages = {
     electricVat:
       "Add the vehicle value of {value} RUB, duty of {duty} RUB and excise of {excise} RUB. Import VAT is 22% of that sum.",
     recyclingConcession:
-      "At {hp} hp, the vehicle age and personal-use concession give coefficient {coefficient}, applied to the base of {base} RUB.",
+      "The entered {hp} hp converts to {kw} kW. The vehicle age and personal-use concession give a coefficient of {coefficient}, applied to the base of {base} RUB.",
     recyclingTable:
-      "For this type, age and power of {hp} hp, multiply the applicable coefficient {coefficient} by the base of {base} RUB.",
+      "The entered {hp} hp converts to {kw} kW. Multiply the coefficient of {coefficient} for this power, vehicle type, and age by the base of {base} RUB.",
   },
   ru: {
-    recyclingOfficialHighPower: 'Введённые {hp} л. с. соответствуют {kw} кВт. Коэффициент {coefficient} для этой мощности и возраста умножается на базу {base} RUB.',
     ...eaeuMethodMessages.ru,
     dutyElectric:
       'Для электромобиля пошлина составляет {percentage}% от стоимости автомобиля {value} RUB с округлением до целых RUB.',
@@ -51,8 +48,8 @@ export const ruMethodMessages = {
     electricVat:
       "Стоимость {value} RUB, пошлина {duty} RUB и акциз {excise} RUB образуют базу ввозного НДС по ставке 22%.",
     recyclingConcession:
-      "При {hp} л. с. с учётом возраста и льготы для личного ввоза база {base} RUB умножается на коэффициент {coefficient}.",
+      "Введённые {hp} л. с. соответствуют {kw} кВт. С учётом возраста и льготы для личного ввоза база {base} RUB умножается на коэффициент {coefficient}.",
     recyclingTable:
-      "Для типа машины, возраста и мощности {hp} л. с. коэффициент {coefficient} умножается на базу {base} RUB.",
+      "Введённые {hp} л. с. соответствуют {kw} кВт. Коэффициент {coefficient} для этой мощности, типа машины и возраста умножается на базу {base} RUB.",
   },
 } as const;

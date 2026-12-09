@@ -11,7 +11,7 @@ export type ManufactureQuoteScenario = {
   result: CalculationResult;
 };
 export type ManufactureRangeCalculation = {
-  kind?: 'tajik-electric-age';
+  kind?: 'tajik-electric-age' | 'uzbek-tariff-age' | 'russian-recycling-age';
   range: ManufactureMonthRange;
   evaluatedMonths: number;
   incompleteMonths: number;
@@ -93,6 +93,30 @@ export function calculateTajikElectricAgeRange(input: CalculationInput, result: 
   };
 }
 
+/** Recalculate age-sensitive fees using the earliest and latest possible production days. */
+export function calculateConditionalManufactureRange(input: CalculationInput, result: CalculationResult): ManufactureRangeCalculation | null {
+  const kind = result.reason === 'uz_age_boundary' ? 'uzbek-tariff-age'
+    : result.reason === 'ru_recycling_age_review' ? 'russian-recycling-age' : null;
+  if (kind === null) return calculateTajikElectricAgeRange(input, result);
+  const month = parseManufactureMonth(input.manufactureDate);
+  if (!month) return null;
+  const manufactureDate = input.manufactureDate;
+  const quote = (day: string) => ({
+    manufactureDate, input,
+    result: calculateImportEstimate({ ...input, manufactureDay: `${manufactureDate}-${day}` }),
+  });
+  const earliest = quote('01');
+  const latest = quote(String(daysInMonth(month.year, month.month)));
+  if (earliest.result.total === null || latest.result.total === null) return null;
+  const firstIsLower = new Amount(earliest.result.total).lte(latest.result.total);
+  const minimum = firstIsLower ? earliest : latest;
+  const maximum = firstIsLower ? latest : earliest;
+  return {
+    kind, range: { from: manufactureDate, to: manufactureDate },
+    evaluatedMonths: 1, incompleteMonths: 0, minimum, maximum, result: minimum.result,
+  };
+}
+
 function evaluateManufactureDates(input: CalculationInput, range: ManufactureMonthRange, dates: string[]): ManufactureRangeCalculation {
   let minimum: ManufactureQuoteScenario | null = null;
   let maximum: ManufactureQuoteScenario | null = null;
@@ -102,7 +126,7 @@ function evaluateManufactureDates(input: CalculationInput, range: ManufactureMon
   for (const manufactureDate of dates) {
     const scenarioInput = { ...input, manufactureDate };
     const result = calculateImportEstimate(scenarioInput);
-    const conditional = calculateTajikElectricAgeRange(scenarioInput, result);
+    const conditional = calculateConditionalManufactureRange(scenarioInput, result);
     if (conditional?.minimum && conditional.maximum) {
       const { minimum: low, maximum: high } = conditional;
       if (!minimum || new Amount(low.result.total!).lt(minimum.result.total!)) minimum = low;

@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { calculateImportEstimate } from './calculate';
 import { Amount } from './decimal';
 import type { CalculationInput, CountryCode, Powertrain } from './types';
+import { AL_REFERENCE_VERSION } from '../policies/al/reference';
+import { AM_REFERENCE_VERSION } from '../policies/am/reference';
+import { GE_REFERENCE_VERSION } from '../policies/ge/reference';
+import { KG_REFERENCE_VERSION } from '../policies/kg/reference';
+import { KZ_REFERENCE_VERSION } from '../policies/kz/reference';
+import { RU_REFERENCE_VERSION } from '../policies/ru/reference';
+import { UZ_REFERENCE_VERSION } from '../policies/uz/reference';
 
 const BASE: CalculationInput = {
   country: 'RU',
@@ -65,16 +72,16 @@ const POWERTRAINS: Powertrain[] = ['petrol', 'diesel', 'hev', 'phev', 'erev', 'b
 
 describe('seven-country public core reference integration', () => {
   it.each([
-    ['RU', 'RUB', '529610'],
-    ['KZ', 'KZT', '5881859'],
-    ['UZ', 'UZS', '350548947'],
-    ['GE', 'GEL', '2272.88'],
-    ['AM', 'AMD', '2412086'],
-    ['KG', 'KGS', '546754.84'],
-    ['AL', 'ALL', '171688'],
+    ['RU', 'RUB', '529610', RU_REFERENCE_VERSION],
+    ['KZ', 'KZT', '5881859', KZ_REFERENCE_VERSION],
+    ['UZ', 'UZS', '350548947', UZ_REFERENCE_VERSION],
+    ['GE', 'GEL', '2272.88', GE_REFERENCE_VERSION],
+    ['AM', 'AMD', '2502142', AM_REFERENCE_VERSION],
+    ['KG', 'KGS', '546754.84', KG_REFERENCE_VERSION],
+    ['AL', 'ALL', '171688', AL_REFERENCE_VERSION],
   ] as const)(
     'returns the frozen %s example through the same public core used by the API',
-    (country, currency, total) => {
+    (country, currency, total, ruleVersion) => {
       const input = { ...FIXTURES[country] };
       const unchanged = { ...input };
       const result = calculateImportEstimate(input);
@@ -87,7 +94,7 @@ describe('seven-country public core reference integration', () => {
         missingFields: [],
         fieldErrors: {},
       });
-      expect(result.ruleVersion).toContain('2026.11.23');
+      expect(result.ruleVersion).toBe(ruleVersion);
       expect(
         result.lines
           .reduce((sum, line) => sum.add(line.amount), new Amount(0))
@@ -121,7 +128,7 @@ describe('seven-country public core reference integration', () => {
       expect(result.lines.length).toBeGreaterThan(0);
       expect(result.lines.every((line) => /^\d+(?:\.\d+)?$/.test(line.amount))).toBe(true);
       if (country === 'AM' && powertrain === 'bev') {
-        expect(result.total).toBe('625999');
+        expect(result.total).toBe('716055');
         expect(result.assumptions).toContain('am_electric_standard_duty');
       }
       if (country === 'KG' && ['bev', 'erev'].includes(powertrain)) {
@@ -145,11 +152,13 @@ describe('seven-country public core reference integration', () => {
   );
 
   it('keeps KG company totals and personal first-registration estimates separate', () => {
-    const personal = calculateImportEstimate(FIXTURES.KG);
+    const withoutAssessedValue = calculateImportEstimate(FIXTURES.KG);
+    const personal = calculateImportEstimate({ ...FIXTURES.KG, kgRegistrationMarketValueKgs: '800000' });
     const company = calculateImportEstimate({ ...FIXTURES.KG, importerType: 'company' });
     expect(personal.total).toBe('546754.84');
+    expect(withoutAssessedValue.additionalCosts).toEqual([]);
     expect(personal.additionalCosts).toMatchObject([
-      { id: 'registrationEstimate', amount: '39267.05', kind: 'one_time_estimate' },
+      { id: 'registrationEstimate', amount: '40000.00', kind: 'one_time_estimate' },
     ]);
     expect(company).toMatchObject({ status: 'reference', total: '306703.96', additionalCosts: [] });
     expect(personal.lines.some(({ id }) => id === 'registrationEstimate')).toBe(false);
@@ -204,11 +213,16 @@ describe('seven-country public core reference integration', () => {
     },
   );
 
-  it.each(['AM', 'KG'] as const)('excludes freight and insurance on the personal declaration for %s', (country) => {
+  it.each(['AM', 'KG'] as const)('excludes freight and insurance from the personal unified duty for %s', (country) => {
     const zero = calculateImportEstimate({ ...FIXTURES[country], freight: '0', insurance: '0' });
     const shipping = calculateImportEstimate({ ...FIXTURES[country], freight: '1000', insurance: '500' });
     expect(zero.status).toBe('reference');
-    expect(shipping.lines).toEqual(zero.lines);
+    const importLines = (result: typeof zero) => result.lines.filter(({ id }) => id !== 'environmental');
+    expect(importLines(shipping)).toEqual(importLines(zero));
+    if (country === 'AM') {
+      expect(zero.lines.find(({ id }) => id === 'environmental')?.amount).toBe('197684');
+      expect(shipping.lines.find(({ id }) => id === 'environmental')?.amount).toBe('230631');
+    }
   });
 
   it.each(['UZ', 'AM', 'KG', 'AL'] as const)(
