@@ -49,8 +49,6 @@ export function getCopyQuoteFacts(
   if (country.needsPower) literal(powerBasis(input.powertrain), input.powerHp);
   if (country.needsManufactureDate) literal('manufactureDate', input.manufactureYear ?? input.manufactureDay ?? input.manufactureDate);
   literal('customsDate', input.customsDate);
-  if (country.code === 'UZ')
-    translated('condition', input.condition === 'new' ? 'newVehicle' : 'usedVehicle');
   if (country.needsSteering) translated('steering', input.steering);
   if (country.needsFreight) {
     for (const field of ['freight', 'insurance'] as const) {

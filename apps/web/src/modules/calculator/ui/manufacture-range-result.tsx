@@ -34,6 +34,9 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
   const minimum = calculation.minimum;
   const maximum = calculation.maximum;
   const tajikElectric = calculation.kind === 'tajik-electric-age';
+  const ageNote = calculation.kind === 'uzbek-tariff-age' ? copy.uzbekTariffAge
+    : calculation.kind === 'russian-recycling-age' ? copy.russianRecyclingAge : null;
+  const showUpperBound = !ageNote || minimum.result.total !== maximum.result.total;
   const note = januaryRangeNote(locale, calculation);
   function scenarioDetails(scenario: ManufactureQuoteScenario, bound: 'minimum' | 'maximum') {
     const { result } = scenario;
@@ -75,16 +78,18 @@ export function ManufactureRangeResult({ calculation, locale, rates }: {
     </details>;
   }
   return <section className={styles.range} data-testid="manufacture-range-result">
-    <p className={styles.note}>{tajikElectric ? copy.tajikElectricAge : <><strong className={styles.assumption}>{note.lead}</strong>{note.period}</>}</p>
+    <p className={styles.note}>{tajikElectric ? copy.tajikElectricAge : ageNote
+      ? ageNote
+      : <><strong className={styles.assumption}>{note.lead}</strong>{note.period}</>}</p>
     <div className={styles.total}>
       <span>{t('importTotal')}</span>
-      <strong data-testid="manufacture-range-total">{format(minimum.result.total!)} – {format(maximum.result.total!)} {minimum.result.currency}</strong>
-      <span data-testid="manufacture-range-usd">{usd(minimum, minimum.result.total!)} – {usd(maximum, maximum.result.total!)}</span>
+      <strong data-testid="manufacture-range-total">{format(minimum.result.total!)}{showUpperBound && ` – ${format(maximum.result.total!)}`} {minimum.result.currency}</strong>
+      <span data-testid="manufacture-range-usd">{usd(minimum, minimum.result.total!)}{showUpperBound && ` – ${usd(maximum, maximum.result.total!)}`}</span>
       <small>{t('notLanded')}</small>
     </div>
-    {!tajikElectric && <p className={styles.note}>{minimum.result.total === maximum.result.total ? copy.sameTotal : copy.sameInputs}</p>}
+    {!tajikElectric && !ageNote && <p className={styles.note}>{minimum.result.total === maximum.result.total ? copy.sameTotal : copy.sameInputs}</p>}
     {scenarioDetails(minimum, 'minimum')}
-    {scenarioDetails(maximum, 'maximum')}
+    {showUpperBound && scenarioDetails(maximum, 'maximum')}
     <p className={styles.note}>{t('simpleReferenceNotice')}</p>
   </section>;
 }

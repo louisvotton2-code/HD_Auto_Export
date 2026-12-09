@@ -3,6 +3,8 @@ import { getCountryByCode } from '../config/countries';
 import { calculateImportEstimate } from '../core/calculate';
 import type { CalculationInput } from '../core/types';
 import { createReferenceSnapshot } from '../infrastructure/exchange-rates';
+import { GE_REFERENCE_VERSION } from '../policies/ge/reference';
+import { RU_REFERENCE_VERSION } from '../policies/ru/reference';
 import { createDefaultInput } from './defaults';
 import { getCopyQuoteFacts } from './copy-quote';
 
@@ -39,7 +41,7 @@ describe('copied quote input facts', () => {
       euroRate: '94.7 RUB/EUR',
       fxStatus: 'manualFx',
       fxSnapshotDate: rates.asOf,
-      ruleVersion: 'ru-personal-2026.11.23-v2',
+      ruleVersion: RU_REFERENCE_VERSION,
     });
   });
 
@@ -54,7 +56,7 @@ describe('copied quote input facts', () => {
       usdRate: `${rates.rates.GEL} GEL/USD`,
       fxStatus: 'fallbackFx',
       fxSnapshotDate: rates.asOf,
-      ruleVersion: 'ge-hs8703-2026.11.23-v3',
+      ruleVersion: GE_REFERENCE_VERSION,
     });
   });
 
@@ -79,7 +81,7 @@ describe('copied quote input facts', () => {
     expect(result).toHaveProperty('insurance', '0 CNY');
   });
 
-  it('records UZ registration condition and the separate USD tariff rate for a CNY transaction', () => {
+  it('records the separate UZ USD tariff rate without a legacy registration choice', () => {
     const result = facts({
       ...createDefaultInput('UZ', '2026-10-23', rates),
       currency: 'CNY',
@@ -87,7 +89,7 @@ describe('copied quote input facts', () => {
       usdRate: '12001.125',
       freight: '15000.50',
     });
-    expect(result).toHaveProperty('condition', 'newVehicle');
+    expect(result).not.toHaveProperty('condition');
     expect(result).toHaveProperty('usdRate', '12001.125 UZS/USD');
     expect(result).toHaveProperty('freight', '15000.50 CNY');
     expect(result).not.toHaveProperty('marketCrossRate');

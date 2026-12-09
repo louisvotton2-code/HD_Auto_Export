@@ -27,7 +27,7 @@ async function complete(scope: Locator, code: string) {
     price: '25000',
     displacementCc: '1998',
     powerHp: '150',
-    manufactureDate: '2021-01',
+    manufactureDate: code === 'KZ' ? '2022-01' : '2021-01',
     freight: '1000',
     insurance: '100',
   }))
@@ -199,7 +199,17 @@ test('a quote link opened after Shanghai midnight keeps vehicle facts and uses t
   await page.goto('/en/cars/fixture_car_1/');
   const budget = page.getByTestId('vehicle-import-estimate');
   await complete(budget, 'RU');
+  await budget.locator('select[name="currency"]').selectOption('USD');
+  for (const [name, value] of Object.entries({
+    price: '25000', displacementCc: '2500', powerHp: '510', transactionRate: '80', euroRate: '100',
+  })) {
+    const field = budget.locator(`input[name="${name}"]`);
+    await field.fill(value);
+    await field.blur();
+  }
   await expect(budget.locator('[name="customsDate"]')).toHaveValue('2026-12-31');
+  await expect(budget.locator('button[aria-controls$="-recycling"] .fee-values strong')).toContainText('4,572,000');
+  await expect(budget.getByTestId('inline-estimate-total')).toContainText('5,835,541');
   const href = await budget.getByTestId('vehicle-full-calculator').getAttribute('href');
   expect(href).toContain('#hd-estimate=');
   await page.clock.setFixedTime(new Date('2026-12-17T16:00:00Z'));
@@ -207,8 +217,8 @@ test('a quote link opened after Shanghai midnight keeps vehicle facts and uses t
   await expect(page.locator('#manufactureDate')).toHaveValue('2021-01');
   await expect(page.locator('[name="customsDateDay"]')).toBeVisible();
   await expect(page.locator('[name="customsDate"]')).toHaveValue('2027-01-01');
-  await expect(page.getByTestId('result-status')).toContainText('2026');
-  await expect(page.getByTestId('total')).toHaveCount(0);
+  await expect(page.locator('button[aria-controls$="-recycling"] .fee-values strong')).toContainText('5,029,200');
+  await expect(page.getByTestId('total')).toContainText('6,292,741');
 });
 
 test('a supplier range uses six January dates in both calculators, on reload and in the copied quote', async ({ page, context, request }) => {

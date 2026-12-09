@@ -15,7 +15,7 @@ const FIRST_COMMON_YEAR = 1886;
 const MAX_COMMON_YEARS = 300;
 
 /** Numeric selections keep partial dates local; only a complete valid ISO value reaches the tax core. */
-export function NumericDateInput({ id, name, value, precision, label, locale, referenceYear, onChange, onBlur, describedBy, invalid = false, limitToCurrentYear = false }: {
+export function NumericDateInput({ id, name, value, precision, label, locale, referenceYear, onChange, onBlur, describedBy, optionalDay, invalid = false, limitToCurrentYear = false }: {
   id: string;
   name: string;
   value: string;
@@ -26,6 +26,7 @@ export function NumericDateInput({ id, name, value, precision, label, locale, re
   onChange: (value: string) => void;
   onBlur?: () => void;
   describedBy?: string;
+  optionalDay?: { value?: string; onChange: (value: string | undefined) => void; invalid?: boolean };
   invalid?: boolean;
   limitToCurrentYear?: boolean;
 }) {
@@ -36,7 +37,8 @@ export function NumericDateInput({ id, name, value, precision, label, locale, re
   const invalidPart = invalidNumericDatePart(current.parts, precision);
   const feedback = current.dayCleared ? words.cleared : invalidPart ? words.invalid : '';
   const descriptions = [describedBy, feedback && `${id}-date-feedback`].filter(Boolean).join(' ');
-  const parts: NumericDatePart[] = precision === 'month' ? ['year', 'month'] : ['year', 'month', 'day'];
+  const controlsPrecision = optionalDay ? 'date' : precision;
+  const parts: NumericDatePart[] = controlsPrecision === 'month' ? ['year', 'month'] : ['year', 'month', 'day'];
   // Keep common vehicle-year choices bounded. A legitimate
   // saved year outside this window remains selectable instead of being replaced.
   const reference = Number.isFinite(referenceYear) ? Math.floor(referenceYear) : FIRST_COMMON_YEAR;
@@ -49,6 +51,10 @@ export function NumericDateInput({ id, name, value, precision, label, locale, re
   const options = (part: NumericDatePart) => part === 'year' ? years
     : Array.from({ length: part === 'month' ? 12 : days ?? 31 }, (_, index) => String(index + 1));
   function edit(part: NumericDatePart, text: string) {
+    if (part === 'day' && optionalDay) {
+      optionalDay.onChange(text ? `${value}-${text.padStart(2, '0')}` : undefined);
+      return;
+    }
     const next = editNumericDate(current.parts, part, text, precision);
     setState({ source: next.value, parts: next.parts, dayCleared: next.dayCleared || part !== 'day' && current.dayCleared });
     onChange(next.value);
@@ -56,11 +62,12 @@ export function NumericDateInput({ id, name, value, precision, label, locale, re
   return <fieldset className={styles.group} data-bounded={limitToCurrentYear || undefined} aria-describedby={descriptions || undefined} data-numeric-date={name}>
     <legend>{label}</legend>
     <input id={id} type="hidden" name={name} value={value} />
-    <div className={styles.controls} data-precision={precision}>
+    <div className={styles.controls} data-precision={controlsPrecision}>
       {parts.map(part => <div key={part} className={styles.part} data-date-part={part}>
         <select id={`${id}-${part}`} name={`${name}${part[0].toUpperCase()}${part.slice(1)}`}
-          value={current.parts[part]} disabled={part === 'day' && days === null}
-          aria-label={`${label}: ${words[part]}`} aria-invalid={invalid || invalidPart === part}
+          value={part === 'day' && optionalDay ? numericDateParts(optionalDay.value ?? '').day : current.parts[part]}
+          disabled={part === 'day' && days === null}
+          aria-label={`${label}: ${words[part]}`} aria-invalid={invalid || invalidPart === part || Boolean(part === 'day' && optionalDay?.invalid)}
           aria-describedby={descriptions || undefined} onChange={event => edit(part, event.target.value)} onBlur={onBlur}>
           <option value="">—</option>
           {options(part).map(option => <option key={option} value={option}

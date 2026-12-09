@@ -100,6 +100,8 @@ test('expand all includes excluded additional fees and returns to expand all aft
   page,
 }) => {
   await openCalculator(page, 'kyrgyzstan', 'en');
+  await expect(page.getByTestId('additional-costs')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Electric BEV', exact: true }).click();
   const extra = page.getByTestId('additional-costs').locator('.fee-line');
   await expect(extra).toHaveCount(1);
   await expectAllClosed(page);
@@ -107,7 +109,7 @@ test('expand all includes excluded additional fees and returns to expand all aft
   await all.click();
   await expect(extra.getByTestId('fee-method')).toBeVisible();
   await expect(extra.getByTestId('fee-formula')).toBeVisible();
-  await expect(extra.getByTestId('fee-method')).toContainText('excluded');
+  await expect(extra.getByTestId('fee-method')).toContainText('exempt from the first registration fee');
   await expect(all).toHaveText('Collapse all');
   await extra.getByTestId('fee-detail-toggle').click();
   await expect(extra.getByTestId('fee-method')).toBeHidden();

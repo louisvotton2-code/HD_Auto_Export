@@ -1,7 +1,7 @@
 import { documentedFields, invalidDocumentedFields } from '../core/documented-facts';
 import { powerBasis } from './power-basis';
 import { getCountryByCode } from '../config/countries';
-import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill } from './draft';
+import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill, retiredDocumentaryFields } from './draft';
 import type { VehicleEstimateDraft } from './vehicle-estimate';
 import { CENTRAL_ASIA_EXCHANGE_CURRENCIES, EXCHANGE_CURRENCIES, LEGACY_EXCHANGE_CURRENCIES, REFERENCE_FX_SNAPSHOT, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
 import { parseCustomsDate, parseManufactureMonth } from '../core/dates';
@@ -85,11 +85,13 @@ export function parseVehicleEstimateSeed(value: unknown): VehicleEstimateSeed | 
     || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(value.sourceId)
     || !record(value.input)
     || !record(value.rates)) return null;
-  const input = value.input;
+  const input = { ...value.input };
   if (hasEnginePowerPrefill && !isEnginePowerPrefill(value.enginePowerPrefill, input.powertrain, input.powerHp)) return null;
   const tariffFields = input.country === 'TJ' ? TAJIK_TARIFF_FIELDS.filter(key => Object.hasOwn(input, key)) : [];
   const evidence = documentedFields.filter(key => Object.hasOwn(input, key));
-  if (invalidDocumentedFields(input).length || !exactKeys(input, [...inputKeys, ...tariffFields, ...evidence])) return null;
+  if (!exactKeys(input, [...inputKeys, ...tariffFields, ...evidence])) return null;
+  for (const field of evidence) if (retiredDocumentaryFields.has(field)) delete input[field];
+  if (invalidDocumentedFields(input).length) return null;
   for (const field of tariffFields) if (input[field] !== '' && !decimal(input[field])) return null;
   for (const field of inputKeys) if (typeof input[field] !== 'string' || input[field].length > 64) return null;
   if (!getCountryByCode(String(input.country))

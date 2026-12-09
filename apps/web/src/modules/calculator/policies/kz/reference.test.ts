@@ -106,4 +106,49 @@ describe('KZ 2026 research reference', () => {
     ).toEqual(result().lines);
     expect(input.freight).toBe('1000');
   });
+
+  it('checks ordinary personal electronic passport eligibility from September 26', () => {
+    const aged = { manufactureDate: '2020-01' };
+    const ages = { ageMonths: 80, ageYears: 6 };
+    expect(result({ ...aged, customsDate: '2026-09-25' }, ages).reason).toBeUndefined();
+    expect(result({ ...aged, customsDate: '2026-09-26' }, ages)).toMatchObject({
+      reason: 'kz_vehicle_age_limit', lines: [],
+    });
+    expect(result({ ...aged, customsDate: '2026-09-26', importerType: 'company' }, ages).reason)
+      .toBe('kz_declaration_review');
+    const boundary = { manufactureDate: '2021-09', customsDate: '2026-09-26' };
+    expect(result(boundary).reason).toBe('kz_vehicle_age_boundary');
+    expect(result({ ...boundary, manufactureDay: '2021-09-25' }).reason).toBe('kz_vehicle_age_limit');
+    expect(result({ ...boundary, manufactureDay: '2021-09-26' }).reason).toBeUndefined();
+    expect(result({ ...boundary, customsDate: '2026-10-01', manufactureYear: '2021',
+      manufactureDate: '2021-07', manufactureDay: '2021-07-01' }, { ageMonths: 63 }).reason)
+      .toBe('kz_vehicle_age_boundary');
+  });
+
+  it('applies the documented steering and environmental conditions on their effective dates', () => {
+    const recent = { manufactureDate: '2024-01' };
+    const younger = { ageMonths: 35, ageYears: 2 };
+    expect(result({ ...recent, customsDate: '2026-12-24', steering: 'right' }, younger).reason).toBe('kz_steering_limit');
+    expect(result({ ...recent, customsDate: '2026-12-24', steeringConverted: 'yes' }, younger).reason).toBeUndefined();
+    expect(result({ ...recent, customsDate: '2026-12-25', steeringConverted: 'yes' }, younger).reason).toBe('kz_steering_limit');
+    expect(result({ ...recent, customsDate: '2026-12-29' }, younger).reason).toBeUndefined();
+    expect(result({ ...recent, customsDate: '2026-12-30' }, younger).reason).toBe('kz_emission_class_review');
+    expect(result({ ...recent, customsDate: '2026-12-30', kzEmissionClass: 'below_class_5' }, younger).reason)
+      .toBe('kz_emission_class_limit');
+    expect(result({ ...recent, customsDate: '2026-12-30', kzEmissionClass: 'meets_class_5' }, younger).reason)
+      .toBeUndefined();
+  });
+
+  it('selects the 2027 MCI for all derived fees and the inclusive luxury threshold', () => {
+    const changes = { powertrain: 'bev', price: '84474000', transactionRate: '1', manufactureDate: '2025-01',
+      customsDate: '2027-01-01', kzEmissionClass: 'meets_class_5' } as const;
+    const ages = { ageMonths: 24, ageYears: 2 };
+    const quote = result(changes, ages);
+    expect(quote.lines.map(({ id, amount }) => [id, amount])).toEqual([
+      ['customsFee', '28158'], ['duty', '12671100'], ['luxuryExcise', '8447400'], ['vat', '16899305'],
+      ['registration', '117325'], ['plates', '19007'], ['recycling', '0'],
+    ]);
+    expect(amount('luxuryExcise', { ...changes, price: '84473999' }, ages)).toBe('0');
+    expect(result({ ...changes, customsDate: '2028-01-01' }, ages).reason).toBe('rule_date_outside_reference');
+  });
 });

@@ -32,6 +32,7 @@ import { ManufactureRangeResult } from './manufacture-range-result';
 import { fieldDisplayPrecision } from './field-display-precision';
 import { DecimalDisplayInput } from './decimal-display-input';
 import { powerBasis } from '../application/power-basis';
+import { DocumentedCalculatorFields } from './documented-calculator-fields';
 import { NumericDateInput } from './numeric-date-input';
 import { useCalculatorCompletion } from './use-calculator-completion';
 import styles from './vehicle-import-estimate.module.css';
@@ -92,7 +93,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
   const referenceYear = visitYearForDefault(calculationDate);
   const documentedTjYear = tajikDocumentedManufactureYear(normalized);
   const dateIsBlank = country.needsManufactureDate && current && normalized.manufactureDate === '' && documentedTjYear === null;
-  const { rangeResult, result } = useMemo(
+  const { rangeResult, result, showManufactureDay } = useMemo(
     () => calculateEstimateForManufactureDate(normalized, dateIsBlank ? referenceYear : null),
     [dateIsBlank, normalized, referenceYear],
   );
@@ -161,6 +162,10 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
     const describedBy = [error && `${id}-error`, note && `${id}-note`].filter(Boolean).join(' ');
     return <div className={styles.field}>
       {type ? <NumericDateInput id={id} name={key} value={value ?? ''} precision={type} referenceYear={referenceYear} limitToCurrentYear={key === 'manufactureDate'} label={label} locale={locale}
+        optionalDay={key === 'manufactureDate' && input.manufactureDate && showManufactureDay ? {
+          value: input.manufactureDay, invalid: Boolean(result.fieldErrors.manufactureDay),
+          onChange: value => update('manufactureDay', value),
+        } : undefined}
         onChange={value => update(key, value)} describedBy={describedBy || undefined} invalid={Boolean(error)} /> : <>
         <label htmlFor={id}>{label}{unit && <span>{unit}</span>}</label>
         <DecimalDisplayInput precision={fieldDisplayPrecision[key]} id={id} name={key} value={input[key] ?? ''} type="text"
@@ -172,7 +177,7 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
       {note && <small id={`${id}-note`} className={styles.dateNote}>{note}</small>}
     </div>;
   }
-  function select(key: 'powertrain' | 'condition' | 'steering' | 'importerType', label: string, children: ReactNode) {
+  function select(key: 'powertrain' | 'steering' | 'importerType', label: string, children: ReactNode) {
     const id = `${prefix}-${key}`;
     return <div className={styles.field}>
       <label htmlFor={id}>{label}</label>
@@ -200,7 +205,6 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
     powerHp: t(powerBasis(input.powertrain)),
     manufactureDate: t('manufactureDate'),
     customsDate: t('customsDate'),
-    condition: t('condition'),
     steering: t('steering'),
     transactionRate: t('transactionRate'),
     euroRate: t('euroRate'),
@@ -285,9 +289,6 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
         note: documentedTjYear ? t('tjDocumentedYear', { year: String(documentedTjYear) }) : undefined,
       })}
       {field('customsDate', t('customsDate'), { type: 'date' })}
-      {country.code === 'UZ' && select('condition', t('condition'), <>{emptyOption}
-        <option value="used">{t('usedVehicle')}</option><option value="new">{t('newVehicle')}</option></>)}
-      {country.code === 'UZ' && <p className={styles.note}>{t('conditionHelp')}</p>}
       {country.hasImporterChoice && select('importerType', t('importer'), <>
         <option value="individual">{t('personal')}</option><option value="company">{t('company')}</option></>)}
       {country.needsSteering && select('steering', t('steering'), <>{emptyOption}
@@ -309,6 +310,8 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
             {field('insurance', t('insurance'), { unit: input.currency })}
             <p className={styles.note}>{t('transportEstimateHelp')}</p>
           </>}
+          <DocumentedCalculatorFields input={input} errors={result.fieldErrors} fieldClass={styles.field}
+            onChange={(key, value) => update(key, value as never)} />
           <p className={styles.note} data-testid="inline-fx-status">
             {manualRates && <>{t('ratesManual')}<br /></>}
             {t(initialRates.status === 'live' ? 'ratesAuto' : 'ratesReference', { date: initialRates.asOf })}

@@ -28,6 +28,19 @@ describe('documented facts and edits between the two calculators', () => {
     expect(readVehicleEstimateFragment(fragment!, 'RU')?.seed.input).toEqual(input);
     expect(createVehicleEstimateFragment({ version: 1, sourceId: car.id, input, rates })).toBeNull();
   });
+  it('keeps the documented date but discards a retired override from old drafts and links', () => {
+    const car = makePublicVehicleFixture();
+    const activeInput = {
+      ...createVehicleEstimateDraft(car, 'UZ', date, rates),
+      manufactureDate: '1990-11', manufactureDay: '1990-11-23',
+    };
+    const input = { ...activeInput, uzClassicRecyclingExemption: 'approved' };
+    const draft = restoreCalculatorDraft({ current: JSON.stringify({ input }) }, getCountryByCode('UZ')!, date, rates);
+    const fragment = `#hd-estimate=${encodeURIComponent(JSON.stringify({ version: 1, sourceId: car.id, input, rates }))}`;
+    expect(draft.input.manufactureDay).toBe('1990-11-23');
+    expect(draft.input).not.toHaveProperty('uzClassicRecyclingExemption');
+    expect(readVehicleEstimateFragment(fragment, 'UZ')?.seed.input).toEqual(activeInput);
+  });
   it('does not convert a used zero-kilometre listing into a new exempt EV on return from UZ', () => {
     const car = makePublicVehicleFixture();
     Object.assign(car.facts, { registrationStatus: 'registered', mileageKm: 0, powertrain: 'bev' });
@@ -40,7 +53,7 @@ describe('documented facts and edits between the two calculators', () => {
   });
   it('uses the KZ customs value entered on the form without importing invisible freight from UZ', () => {
     const input = { ...createDefaultInput('KZ', date, rates), powertrain: 'bev' as const,
-      price: '20000', transactionRate: '500', freight: '5000', insurance: '100' };
+      manufactureDate: '2023-01', price: '20000', transactionRate: '500', freight: '5000', insurance: '100' };
     const result = calculateImportEstimate(normalizePageInput(input, getCountryByCode('KZ')!));
     expect(result.lines.find(l => l.id === 'duty')?.amount).toBe('1500000');
     expect(calculateImportEstimate(input).lines.find(l => l.id === 'duty')?.amount).toBe('1882500');

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { calculateImportEstimate } from './calculate';
+import { GE_REFERENCE_VERSION } from '../policies/ge/reference';
+import { RU_REFERENCE_VERSION } from '../policies/ru/reference';
 import type { CalculationInput, CountryCode } from './types';
 
 const RU_SAMPLE: CalculationInput = {
@@ -64,7 +66,7 @@ describe('reference snapshots and result contract', () => {
       reason: 'reference_preview_only',
       currency: 'RUB',
       total: '529610',
-      ruleVersion: 'ru-personal-2026.11.23-v2',
+      ruleVersion: RU_REFERENCE_VERSION,
     });
     expect(result.lines.map(({ id, amount }) => [id, amount])).toEqual([
       ['duty', '510869'],
@@ -82,7 +84,7 @@ describe('reference snapshots and result contract', () => {
       status: 'reference',
       currency: 'GEL',
       total: '3271.88',
-      ruleVersion: 'ge-hs8703-2026.11.23-v3',
+      ruleVersion: GE_REFERENCE_VERSION,
       missingFields: [],
       fieldErrors: {},
     });
@@ -107,11 +109,13 @@ describe('RU reference boundaries', () => {
     for (const [manufactureDate, inclusive, next] of [
       ['2023-11', '1040658', '510869'], ['2021-11', '510869', '908211'],
     ]) {
-      expect(calculate({ manufactureDate, customsDate: '2026-11-15' }).lines[0].amount).toBe(inclusive);
-      expect(calculate({ manufactureDate, customsDate: '2026-11-16' }).lines[0].amount).toBe(next);
+      const manufactureDay = manufactureDate + '-15';
+      expect(calculate({ manufactureDate, manufactureDay, customsDate: '2026-11-15' }).lines[0].amount).toBe(inclusive);
+      expect(calculate({ manufactureDate, manufactureDay, customsDate: '2026-11-16' }).lines[0].amount).toBe(next);
     }
-    expect(calculate({ manufactureDate: '2023-11', customsDate: '2026-11-15' }).lines[2].amount).toBe('3400');
-    expect(calculate({ manufactureDate: '2023-11', customsDate: '2026-11-16' }).lines[2].amount).toBe('5200');
+    const input = { manufactureDate: '2023-11', manufactureDay: '2023-11-15' };
+    expect(calculate({ ...input, customsDate: '2026-11-15' }).lines[2].amount).toBe('3400');
+    expect(calculate({ ...input, customsDate: '2026-11-16' }).lines[2].amount).toBe('5200');
   });
 
   it('uses the percentage when it exceeds the per-cc minimum for a new car', () => {
@@ -316,7 +320,7 @@ describe('reference coverage and unsupported combinations', () => {
     expect(calculate({ powertrain: 'erev' })).toMatchObject({ status: 'needs_review', total: null });
   });
 
-  it.each(['2025-12-31', '2027-01-01'])(
+  it.each(['2025-12-31', '2028-01-01'])(
     'does not silently extend the rule snapshot to %s',
     (customsDate) => {
       expect(calculate({ customsDate })).toMatchObject({

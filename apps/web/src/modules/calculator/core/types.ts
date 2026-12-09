@@ -33,13 +33,23 @@ export interface CalculationInput extends Partial<Record<TajikTariffField, strin
   vehicleRegistration?: 'never_registered' | 'registered';
   seatCount?: string;
   alRegistrationValueAll?: string;
+  alVatImportTaxable?: 'yes';
+  alEmissionEligible?: 'yes' | 'no';
+  amCustomsValueAmd?: string;
+  amEvQuotaApproved?: 'yes';
+  kgCommodityCode?: '8703231983' | '8703231988' | '8703241091' | '8703241092' | '8703241098';
+  kgRegistrationMarketValueKgs?: string;
+  kgHybridRegistrationRelief?: 'eligible';
+  kzEmissionClass?: 'meets_class_5' | 'below_class_5';
+  uzClassicRecyclingExemption?: 'approved';
   geChinaOriginPreference?: 'approved';
   gePriorScheduleEligible?: 'approved';
+  geVehicleClass?: 'classic' | 'sport';
   steeringConverted?: 'yes';
   kzDeclaration?: 'personal' | 'goods' | 'wto';
   ruPowerBasis?: 'declared';
   ruPersonalRelief?: 'eligible' | 'ineligible';
-  /** UZ distinguishes never-registered new cars from used cars. */
+  /** Preserved for older calculator drafts that contain this field. */
   condition?: 'new' | 'used';
 }
 

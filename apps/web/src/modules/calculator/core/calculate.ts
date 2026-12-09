@@ -107,7 +107,7 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
     && !throughEaeuAnniversary({ input, ageMonths: ageInMonths(manufacture, customs), ageYears: customs.year - manufacture.year }, 3);
   const numericFields = new Set<NumericField>();
   if (active) {
-    if (input.country === 'GE' || input.country === 'TM') required.add('steering');
+    if (['GE', 'KZ', 'TM'].includes(input.country)) required.add('steering');
     if (input.country !== 'GE') {
       required.add('currency');
       numericFields.add('price');
@@ -125,7 +125,6 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
       TAJIK_TARIFF_FIELDS.forEach(field => numericFields.add(field));
     }
     if (['UZ', 'TJ', 'TM'].includes(input.country)) numericFields.add('usdRate');
-    if (input.country === 'UZ') required.add('condition');
     for (const field of numericFields) required.add(field);
     if (byUnifiedUsed) required.delete('price');
     if (usesFreight || FREIGHT_COUNTRIES.has(input.country)) {
@@ -198,7 +197,8 @@ export function calculateImportEstimate(raw: CalculationInput): CalculationResul
   });
   if (input.importerType === 'company' && !['KG', 'KZ'].includes(input.country))
     return pending('company_rules_pending');
-  if (customs!.year !== 2026 && input.country !== 'TJ' && input.country !== 'BY') return pending('rule_date_outside_reference');
+  if ((customs!.year < 2026 || customs!.year > 2027) && input.country !== 'TJ' && input.country !== 'BY')
+    return pending('rule_date_outside_reference');
 
   const policyFacts = {
     input: facts,

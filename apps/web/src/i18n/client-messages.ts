@@ -15,6 +15,7 @@ export function getCalculatorCommonMessages(messages: AbstractIntlMessages): Abs
   return {
     Nav: messages.Nav,
     Calculator: messages.Calculator,
+    CalculatorDocs: messages.CalculatorDocs,
     Countries: messages.Countries,
     Fees: messages.Fees,
     Errors: messages.Errors,

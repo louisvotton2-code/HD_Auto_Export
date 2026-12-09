@@ -6,7 +6,7 @@ import type {
   ReferencePolicyResult,
 } from '../../core/types';
 
-export const UZ_REFERENCE_VERSION = 'uz-hs8703-2026.11.23-v2';
+export const UZ_REFERENCE_VERSION = 'uz-hs8703-2026.12.08-v3';
 
 const CLEARANCE_BANDS = [
   { limit: '10000', coefficient: '1' },
@@ -43,17 +43,21 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
   const { input, ageMonths } = facts;
   const electric = input.powertrain === 'bev';
   const hybrid = input.powertrain === 'hev' || input.powertrain === 'phev';
-  const used = input.condition !== 'new';
   const manual = (reason: string) => ({ reason, lines: [], additionalCosts: [] });
   if (input.powertrain === 'erev') return manual('uz_classification_review');
   const firstAnniversary = compareManufactureAnniversary(input, ageMonths, 1);
   const thirdAnniversary = compareManufactureAnniversary(input, ageMonths, 3);
-  if (thirdAnniversary === null || (!electric && !used && firstAnniversary === null))
+  // PP-181, chapter 87, note 1: the ordinary used-car tariff starts at manufacture + 3 years.
+  // Decrees 347 and 52 use a different boundary: the higher recycling fee starts AFTER 3 years.
+  if (thirdAnniversary === null || (!electric && firstAnniversary === null))
     return manual('uz_age_boundary');
-  // PP-3818 distinguishes new combustion vehicles <3 years from used tariff codes.
-  if (!electric && !hybrid && !used && thirdAnniversary >= 0) return manual('uz_classification_review');
+  const usedTariff = thirdAnniversary >= 0;
+  const classic = input.uzClassicRecyclingExemption === 'approved';
+  const thirtiethAnniversary = classic ? compareManufactureAnniversary(input, ageMonths, 30) : 0;
+  if (thirtiethAnniversary === null) return manual('uz_age_boundary');
+  if (classic && thirtiethAnniversary < 0) return manual('uz_classic_age_review');
   const brv = new Amount(input.customsDate >= '2026-09-01' ? 440000 : 412000);
-  const freshNew = !used && firstAnniversary !== null && firstAnniversary <= 0;
+  const freshNew = firstAnniversary !== null && firstAnniversary <= 0;
   const olderThanThree = thirdAnniversary > 0;
   const cc = new Amount(electric ? '0' : input.displacementCc);
   const transactionRate = new Amount(input.transactionRate);
@@ -70,7 +74,7 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
   if (!electric) {
     if (hybrid) {
       dutyRate = freshNew ? '0.15' : '0.30';
-    } else if (used) {
+    } else if (usedTariff) {
       dutyRate = '0.4';
       perCc = '3';
     } else {
@@ -89,7 +93,7 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
   const clearanceCoefficient = clearanceBand.coefficient;
   const clearanceIndex = CLEARANCE_BANDS.indexOf(clearanceBand);
   const recyclingBand = RECYCLING_BANDS.find((band) => band.limit === null || cc.lte(band.limit))!;
-  const recyclingCoefficient = electric
+  const recyclingCoefficient = classic ? '0' : electric
     ? olderThanThree
       ? '210'
       : '120'
@@ -102,7 +106,7 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
     ? 'dutyElectric'
     : hybrid
       ? freshNew ? 'dutyHybridNewYoung' : 'dutyHybridOther'
-      : used
+      : usedTariff
         ? 'dutyUsed'
         : freshNew
           ? 'dutyNewYoung'
@@ -112,7 +116,7 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
     params: electric
       ? {}
       : {
-          ageMonths,
+          ...(dutyKey === 'dutyHybridOther' ? { ageMonths } : {}),
           customsUsd: customsUsd.toString(),
           percentage: new Amount(dutyRate).mul(100).toString(),
           ...(!hybrid ? { cc: cc.toString(), perCc } : {}),
@@ -165,8 +169,8 @@ export function calculateUzReference(facts: ReferencePolicyFacts): ReferencePoli
       amount: roundedAmount(brv.mul(recyclingCoefficient)),
       formula: `${brv} × ${recyclingCoefficient}`,
       method: {
-        key: `UZ.recycling${electric ? 'Electric' : 'Standard'}${olderThanThree ? 'Old' : 'Young'}`,
-        params: {
+        key: classic ? 'UZ.recyclingClassic' : `UZ.recycling${electric ? 'Electric' : 'Standard'}${olderThanThree ? 'Old' : 'Young'}`,
+        params: classic ? {} : {
           ageMonths,
           ...(electric ? {} : { cc: cc.toString() }),
           brv: brv.toString(),

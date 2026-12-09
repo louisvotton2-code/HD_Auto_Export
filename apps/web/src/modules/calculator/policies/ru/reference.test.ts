@@ -23,8 +23,15 @@ const SAMPLE: CalculationInput = {
 };
 
 function calculate(changes: Partial<CalculationInput> = {}, ageMonths = 60) {
+  const customs = new Date(changes.customsDate ?? SAMPLE.customsDate);
+  const productionDay = new Date(Date.UTC(customs.getUTCFullYear(), customs.getUTCMonth() - ageMonths, 1))
+    .toISOString().slice(0, 10);
   return calculateRuReference({
-    input: { ...SAMPLE, ...changes },
+    input: {
+      ...SAMPLE,
+      ...(changes.manufactureDate ? {} : { manufactureDate: productionDay.slice(0, 7), manufactureDay: productionDay }),
+      ...changes,
+    },
     ageMonths,
     ageYears: Math.floor(ageMonths / 12),
   });
@@ -37,9 +44,10 @@ function recycling(changes: Partial<CalculationInput>, ageMonths = 60) {
 describe('RU public reference compatibility fixtures', () => {
   // Frozen, literal expected values were obtained from the public reference
   // calculator in an isolated research VM, never from calculateRuReference.
-  // The official high-power schedule supersedes the public-reference catch-all.
+  // Official rows supersede the out-of-date source calculator's corresponding amounts.
   const compatibleCases = fixtures.cases.filter(({ fuel, cc, hp }) =>
-    !(fuel === 'ice' && cc > 2000 && cc <= 3000 && hp > 430));
+    !(fuel === 'ice' && ((cc > 2000 && cc <= 3000 && (hp > 430 || hp === 190))
+      || (cc > 3000 && hp > 430))));
   it.each(compatibleCases)(
     '$fuel / $cc cc / $hp hp: preserves both age columns of the published matrix',
     ({ fuel, cc, hp, fresh, aged }) => {
@@ -66,7 +74,7 @@ describe('RU public reference compatibility fixtures', () => {
       '926952',
     );
     expect(result.additionalCosts).toEqual([]);
-    expect(RU_REFERENCE_VERSION).toBe('ru-personal-2026.11.23-v2');
+    expect(RU_REFERENCE_VERSION).toBe('ru-personal-2026.12.08-v3');
   });
 
   it('includes aggregate EV taxes and distinguishes the substantiated personal concession', () => {
@@ -131,7 +139,8 @@ describe('RU public reference compatibility fixtures', () => {
 
   it('uses inclusive power boundaries with the next band immediately above', () => {
     expect(recycling({ powerHp: '190' })).toBe('1492800');
-    expect(recycling({ powerHp: '190.01' })).toBe('1584000');
+    expect(recycling({ powerHp: '190.01' })).toBe('1492800');
+    expect(recycling({ powerHp: '190.02' })).toBe('1584000');
     expect(recycling({ powertrain: 'bev', powerHp: '100', displacementCc: '' })).toBe('1641600');
     expect(recycling({ powertrain: 'bev', powerHp: '100.01', displacementCc: '' })).toBe('1912800');
   });
@@ -199,7 +208,7 @@ describe('official 2026 recycling coefficients for >2,000–3,000 cc', () => {
     expect(result.total).toBe('4837341');
     expect(result.lines.find(line => line.id === 'recycling')).toMatchObject({
       amount: '3448800',
-      method: { key: 'RU.recyclingOfficialHighPower', params: { kw: '375.10', coefficient: '172.44' } },
+      method: { key: 'RU.recyclingTable', params: { kw: '375.10', coefficient: '172.44' } },
     });
     expect(result.assumptions).toContain('ru_recycling_payment_date_assumed');
   });
@@ -217,15 +226,70 @@ describe('official 2026 recycling coefficients for >2,000–3,000 cc', () => {
       .toContainEqual(expect.objectContaining({ id: 'recycling', amount: '4572000' }));
   });
 
-  it('keeps the scope at 2026 individual imports', () => {
+  it('keeps the scope at 2026 and 2027 individual imports', () => {
     expect(calculateImportEstimate({ ...input, importerType: 'company' })).toMatchObject({
       status: 'needs_review', reason: 'company_rules_pending', total: null,
     });
     expect(calculateImportEstimate({ ...input, customsDate: '2025-12-01' })).toMatchObject({
       status: 'needs_review', reason: 'rule_date_outside_reference', total: null,
     });
-    expect(calculateImportEstimate({ ...input, customsDate: '2027-01-01' })).toMatchObject({
+    expect(calculateImportEstimate({ ...input, customsDate: '2028-01-01' })).toMatchObject({
       status: 'needs_review', reason: 'rule_date_outside_reference', total: null,
     });
+  });
+});
+
+describe('official recycling coefficients across passenger car categories', () => {
+  it.each([
+    ['950', '230', '2025-01', '324000', '356400'],
+    ['1998', '495', '2022-01', '3468000', '3814800'],
+    ['2500', '180', '2025-01', '2306800', '2537400'],
+    ['2500', '510', '2022-01', '4572000', '5029200'],
+    ['3200', '510', '2022-01', '5200800', '5720800'],
+    ['3998', '510', '2022-01', '6885600', '7574200'],
+  ])('selects each year\'s correct rate for %s cc / %s hp', (displacementCc, powerHp, manufactureDate, amount2026, amount2027) => {
+    const input = { ...SAMPLE, displacementCc, powerHp, manufactureDate };
+    for (const [year, amount] of [['2026', amount2026], ['2027', amount2027]]) {
+      const result = calculateImportEstimate({ ...input, customsDate: year + '-11-23' });
+      expect(result.status).toBe('reference');
+      expect(result.lines.find(({ id }) => id === 'recycling')?.amount).toBe(amount);
+    }
+  });
+
+  it('keeps the separate statutory rate for a repeat or non-eligible low-displacement import', () => {
+    const input = { displacementCc: '950', powerHp: '190' };
+    expect(recycling(input)).toBe('568800');
+    expect(recycling({ ...input, ruPersonalRelief: 'ineligible' })).toBe('568600');
+  });
+
+  it('distinguishes certified kW cutoffs from nominal whole-hp equivalents', () => {
+    const hp = (kw: string) => new Amount(kw).mul('1.35962').toFixed();
+    expect(recycling({ powerHp: hp('117.68') })).toBe('5200');
+    expect(recycling({ powerHp: hp('117.69') })).toBe('1492800');
+    expect(recycling({ powerHp: hp('367.75') })).toBe('3468000');
+    expect(recycling({ powerHp: hp('367.76') })).toBe('3796800');
+  });
+
+  it('does not guess a missing production day at the recycling age boundary', () => {
+    const input = { ...SAMPLE, manufactureDate: '2023-07', customsDate: '2026-07-20' };
+    expect(calculateImportEstimate(input)).toMatchObject({ status: 'needs_review', reason: 'ru_recycling_age_review' });
+    expect(calculateImportEstimate({ ...input, manufactureDay: '2023-07-20' }).lines)
+      .toContainEqual(expect.objectContaining({ id: 'recycling', amount: '3400' }));
+    expect(calculateImportEstimate({ ...input, manufactureDay: '2023-07-19' }).lines)
+      .toContainEqual(expect.objectContaining({ id: 'recycling', amount: '5200' }));
+  });
+
+  it('uses enacted year-specific excise and recycling with the continuing customs fee and VAT', () => {
+    const input = {
+      ...SAMPLE, powertrain: 'bev' as const, transactionRate: '100', price: '20000',
+      powerHp: '150', displacementCc: '', euroRate: '', manufactureDate: '2025-01',
+    };
+    const result = calculateImportEstimate({ ...input, customsDate: '2027-01-01' });
+    expect(result.status).toBe('reference');
+    expect(result.lines.map(({ id, amount }) => [id, amount])).toEqual([
+      ['duty', '300000'], ['excise', '10050'], ['vat', '508211'], ['customsFee', '13541'],
+      ['recycling', '1716000'],
+    ]);
+    expect(result.total).toBe('2547802');
   });
 });

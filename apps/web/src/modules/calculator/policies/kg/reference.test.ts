@@ -52,6 +52,50 @@ describe('KG independently implemented reference snapshot', () => {
     expect(amount(quote({ ...changes, freight: '' }, 2), 'duty')).toBe('480000.00');
     expect(amount(quote({ ...changes, freight: '1000' }, 2), 'duty')).toBe('480000.00');
   });
+
+  it('uses the documented tariff code of a new 2,998 cc company car', () => {
+    const changes = { importerType: 'company', price: '10000', transactionRate: '87', euroRate: '100',
+      displacementCc: '2998', manufactureDate: '2026-03', customsDate: '2026-12-08', freight: '' } as const;
+    expect(quote(changes, 0)).toMatchObject({ reason: 'kg_commodity_code_review', lines: [] });
+    expect(quote({ ...changes, kgCommodityCode: '8703241098' }, 0).reason).toBe('kg_commodity_code_review');
+    const regular = quote({ ...changes, kgCommodityCode: '8703231988' }, 0);
+    expect(amount(regular, 'duty')).toBe('108750.00');
+    expect(total(regular)).toBe('229680.00');
+    expect(total(quote({ ...changes, kgCommodityCode: '8703231983' }, 0))).toBe('254040.00');
+  });
+
+  it.each([
+    ['4300', '8703241091', '205320.00'],
+    ['3200', '8703241092', '254040.00'],
+    ['3500', '8703241098', '229680.00'],
+  ] as const)('uses the documented company tariff at %s cc for %s', (displacementCc, kgCommodityCode, expected) => {
+    expect(total(quote({ importerType: 'company', price: '10000', transactionRate: '87', euroRate: '100',
+      displacementCc, kgCommodityCode, manufactureDate: '2026-03', customsDate: '2026-12-08', freight: '' }, 0)))
+      .toBe(expected);
+  });
+
+  it('uses the official registration base, confirmed hybrid relief and pure BEV exemption', () => {
+    expect(quote().additionalCosts).toEqual([]);
+    expect(quote().assumptions).toContain('kg_registration_assessment_missing');
+    const kgRegistrationMarketValueKgs = '700000';
+    expect(quote({ kgRegistrationMarketValueKgs }).additionalCosts).toMatchObject([{ amount: '35000.00' }]);
+    expect(quote({ powertrain: 'phev', kgRegistrationMarketValueKgs }).additionalCosts).toEqual([]);
+    expect(quote({ powertrain: 'phev', kgRegistrationMarketValueKgs, kgHybridRegistrationRelief: 'eligible' })
+      .additionalCosts).toMatchObject([{ amount: '17500.00' }]);
+    expect(quote({ powertrain: 'bev' }).additionalCosts).toMatchObject([
+      { amount: '0.00', method: { key: 'KG.registrationExempt' } },
+    ]);
+    expect(quote({ powertrain: 'erev', kgRegistrationMarketValueKgs }).additionalCosts).toEqual([]);
+  });
+
+  it('omits the uncertain individual clearance fee from January 2027', () => {
+    expect(amount(quote({ customsDate: '2026-12-31' }), 'customsFee')).toBeDefined();
+    const january = quote({ customsDate: '2027-01-01' });
+    expect(january.reason).toBe('kg_personal_fee_review');
+    expect(amount(january, 'duty')).toBeDefined();
+    expect(amount(january, 'customsFee')).toBeUndefined();
+    expect(amount(quote({ customsDate: '2027-01-01', importerType: 'company' }), 'customsFee')).toBeDefined();
+  });
   it.each([['100000', '500.00'], ['62500001', '250000.00']])('bounds the commercial fee for KGS %s', (price, fee) => {
     expect(amount(quote({ price, transactionRate: '1', freight: '', importerType: 'company' }), 'customsFee')).toBe(fee);
   });
@@ -156,7 +200,7 @@ describe('KG independently implemented reference snapshot', () => {
         transactionRate: '1',
         euroRate: '1',
       };
-      expect(amount(quote(changes, 7), 'duty')).toBe(middle);
+      expect(amount(quote({ ...changes, manufactureDate: '2019-01', manufactureDay: '2019-01-15' }, 7), 'duty')).toBe(middle);
       expect(amount(quote(changes, 8), 'duty')).toBe(old);
     },
   );
@@ -169,7 +213,7 @@ describe('KG independently implemented reference snapshot', () => {
       transactionRate: '1',
       euroRate: '1',
     };
-    expect(amount(quote(changes, 3), 'duty')).toBe('1500.00');
+    expect(amount(quote({ ...changes, manufactureDate: '2023-01', manufactureDay: '2023-01-15' }, 3), 'duty')).toBe('1500.00');
     expect(amount(quote(changes, 4), 'duty')).toBe('2000.00');
     expect(amount(quote(changes, 4), 'vat')).toBe('1440.00');
   });
@@ -209,7 +253,8 @@ describe('KG independently implemented reference snapshot', () => {
 
   it('changes commercial age band on the third anniversary; private unified duty changes the next day', () => {
     const changes = { price: '10000', transactionRate: '1', euroRate: '1', freight: '', displacementCc: '1000', manufactureDate: '2023-01', customsDate: '2026-01-15' };
-    expect(amount(quote({ ...changes, importerType: 'company' }, 3), 'duty')).toBe('2000.00');
+    expect(quote({ ...changes, importerType: 'company' }, 3).reason).toBe('kg_company_age_review');
+    expect(amount(quote({ ...changes, importerType: 'company', manufactureDay: '2023-01-15' }, 3), 'duty')).toBe('2000.00');
     expect(amount(quote(changes, 3), 'duty')).toBe('4800.00');
     expect(amount(quote({ ...changes, customsDate: '2026-01-16' }, 3), 'duty')).toBe('1500.00');
   });
@@ -220,7 +265,8 @@ describe('KG independently implemented reference snapshot', () => {
       quote({}, 5),
       quote({}, 6),
       quote({ powertrain: 'bev' }),
-      ...[3, 4, 8].map((age) => quote({ importerType: 'company' }, age)),
+      quote({ importerType: 'company', manufactureDate: '2023-01', manufactureDay: '2023-01-15' }, 3),
+      ...[4, 8].map((age) => quote({ importerType: 'company' }, age)),
       ...[5, 6].map((age) => quote({ importerType: 'company', powertrain: 'bev' }, age)),
     ];
     for (const result of results)

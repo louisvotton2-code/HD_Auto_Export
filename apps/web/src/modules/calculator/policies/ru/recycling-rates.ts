@@ -1,102 +1,132 @@
+import type { Amount } from '../../core/decimal';
+
+type AgeCoefficients = readonly [upToThreeYears: string, overThreeYears: string];
+type RecyclingBand = readonly [maximumPowerKw: number, rates2026: AgeCoefficients, rates2027: AgeCoefficients];
+
 /**
- * Facts transcribed from the public RU reference calculator, captured 2026-10-23:
- * https://www.kmotors.shop/en/calculator
- * Public resource: /_next/static/chunks/294c5dc095472cc4.js
- *
- * The standard low-power (<=160 hp ICE, <=80 hp BEV) rows for ineligible
- * importers use Resolution 1713, section I, points 1–2, 2026 columns:
+ * Resolution 1291, Schedule I, paragraphs 1–4, as amended by Resolution 1713.
  * https://publication.pravo.gov.ru/document/0001202511010019
- * The 2–3 L high-power rows are verified separately under section I, point 4.
- * Other coefficients retain the earlier reference snapshot. Base: 20,000 RUB.
- * Each upper power boundary is inclusive; null denotes the unbounded final row.
+ *
+ * The standard columns are ordered by maximum certified kW. Adjacent
+ * bands with identical coefficients in both years share an upper bound.
+ * Each year's pair is for up to three years and over three years.
  */
-export interface RecyclingBand {
-  maxHp: number | null;
-  fresh: string;
-  aged: string;
+const ELECTRIC_RATES: readonly RecyclingBand[] = [
+  [58.84, ['40.04', '70.44'], ['44.05', '77.48']],
+  [73.55, ['49.56', '82.08'], ['54.52', '90.29']],
+  [95.61, ['65.88', '95.64'], ['72.47', '105.2']],
+  [117.68, ['78', '111.36'], ['85.8', '122.5']],
+  [139.75, ['92.4', '129.72'], ['101.64', '142.69']],
+  [161.81, ['109.68', '151.2'], ['120.65', '166.32']],
+  [183.88, ['129.96', '176.16'], ['142.96', '193.78']],
+  [205.94, ['153.96', '205.2'], ['169.36', '225.72']],
+  [Infinity, ['182.4', '239.04'], ['200.64', '262.94']],
+];
+
+const UP_TO_1000_CC: readonly RecyclingBand[] = [
+  [117.68, ['14.88', '27.6'], ['16.37', '30.36']],
+  [139.75, ['15.36', '28.43'], ['16.9', '31.27']],
+  [161.81, ['15.84', '29.28'], ['17.42', '32.21']],
+  [183.88, ['16.2', '30.12'], ['17.82', '33.13']],
+  [Infinity, ['17.28', '30.12'], ['19.01', '33.13']],
+];
+
+const UP_TO_2000_CC: readonly RecyclingBand[] = [
+  [117.68, ['40.04', '70.44'], ['44.04', '77.48']],
+  [139.75, ['45', '74.64'], ['49.5', '82.1']],
+  [161.81, ['47.64', '79.2'], ['52.4', '87.12']],
+  [183.88, ['50.52', '83.88'], ['55.57', '92.27']],
+  [205.94, ['57.12', '91.92'], ['62.83', '101.11']],
+  [228, ['64.56', '100.56'], ['71.02', '110.62']],
+  [250.07, ['72.96', '110.16'], ['80.26', '121.18']],
+  [272.13, ['83.16', '120.6'], ['91.48', '132.66']],
+  [294.2, ['94.8', '132'], ['104.28', '145.2']],
+  [316.26, ['108', '144.6'], ['118.8', '159.06']],
+  [338.33, ['123.24', '158.4'], ['135.56', '174.24']],
+  [367.75, ['140.4', '173.4'], ['154.44', '190.74']],
+  [Infinity, ['160.08', '189.84'], ['176.09', '208.82']],
+];
+
+const UP_TO_3000_CC: readonly RecyclingBand[] = [
+  [117.68, ['112.52', '170.36'], ['123.78', '187.4']],
+  [139.75, ['115.34', '172.8'], ['126.87', '190.08']],
+  [161.81, ['118.2', '175.08'], ['130.02', '192.59']],
+  [183.88, ['120.12', '177.6'], ['132.13', '195.36']],
+  [205.94, ['126', '183'], ['138.6', '201.3']],
+  [228, ['131.04', '188.52'], ['144.14', '207.37']],
+  [250.07, ['136.32', '193.68'], ['149.95', '213.05']],
+  [272.13, ['141.72', '199.08'], ['155.89', '218.99']],
+  [294.2, ['147.48', '204.72'], ['162.23', '225.19']],
+  [316.26, ['153.36', '210.48'], ['168.7', '231.53']],
+  [338.33, ['159.48', '216.36'], ['175.43', '238']],
+  [367.75, ['165.84', '222.36'], ['182.42', '244.6']],
+  [Infinity, ['172.44', '228.6'], ['189.68', '251.46']],
+];
+
+const UP_TO_3500_CC: readonly RecyclingBand[] = [
+  [117.68, ['129.2', '197.81'], ['142.12', '217.59']],
+  [139.75, ['131.76', '200.04'], ['144.94', '220.04']],
+  [161.81, ['134.4', '202.2'], ['147.84', '222.42']],
+  [183.88, ['137.16', '204.36'], ['150.88', '224.8']],
+  [205.94, ['140.52', '207.24'], ['154.57', '227.96']],
+  [228, ['144', '212.4'], ['158.4', '233.64']],
+  [250.07, ['151.92', '217.8'], ['167.11', '239.58']],
+  [272.13, ['160.32', '224.28'], ['176.35', '246.71']],
+  [294.2, ['169.2', '231'], ['186.12', '254.1']],
+  [316.26, ['178.44', '237.96'], ['196.28', '261.76']],
+  [338.33, ['188.28', '245.04'], ['207.11', '269.54']],
+  [367.75, ['198.6', '252.48'], ['218.46', '277.73']],
+  [Infinity, ['209.52', '260.04'], ['230.47', '286.04']],
+];
+
+const OVER_3500_CC: readonly RecyclingBand[] = [
+  [117.68, ['164.53', '216.29'], ['180.99', '237.92']],
+  [139.75, ['167.28', '219.48'], ['184.01', '241.43']],
+  [161.81, ['170.16', '222.84'], ['187.18', '245.12']],
+  [183.88, ['173.04', '226.2'], ['190.34', '248.82']],
+  [205.94, ['176.52', '231.36'], ['194.17', '254.5']],
+  [228, ['180', '236.64'], ['198', '260.3']],
+  [250.07, ['186.36', '249.6'], ['205', '274.56']],
+  [272.13, ['192.88', '263.4'], ['212.16', '289.74']],
+  [294.2, ['199.68', '277.92'], ['219.65', '305.71']],
+  [316.26, ['206.64', '293.16'], ['227.3', '322.48']],
+  [338.33, ['213.84', '309.36'], ['235.22', '340.3']],
+  [367.75, ['221.28', '326.4'], ['243.41', '359.04']],
+  [Infinity, ['229.08', '344.28'], ['251.99', '378.71']],
+];
+
+const COMBUSTION_RATES = [
+  [1000, UP_TO_1000_CC],
+  [2000, UP_TO_2000_CC],
+  [3000, UP_TO_3000_CC],
+  [3500, UP_TO_3500_CC],
+  [Infinity, OVER_3500_CC],
+] as const;
+
+const PERSONAL_CONCESSION: AgeCoefficients = ['0.17', '0.26'];
+// Section I(4) has separate aged coefficients in this narrow ordinary personal-use band.
+const PERSONAL_UP_TO_1000_CC_139_75_KW: RecyclingBand = [
+  139.75, ['15.36', '28.44'], ['16.9', '31.28'],
+];
+
+export function russianRecyclingBand(
+  powerKw: InstanceType<typeof Amount>,
+  displacementCc: InstanceType<typeof Amount>,
+  electric: boolean,
+  personal: boolean,
+) {
+  const concession = personal && (electric
+    ? powerKw.lte('58.84')
+    : displacementCc.lte(3000) && powerKw.lte('117.68'));
+  if (concession) return { rates2026: PERSONAL_CONCESSION, rates2027: PERSONAL_CONCESSION, concession };
+
+  const bands = electric
+    ? ELECTRIC_RATES
+    : COMBUSTION_RATES.find(([maximum]) => displacementCc.lte(maximum))![1];
+  const ordinary = bands.find(([maximum]) => powerKw.lte(maximum))!;
+  const [, rates2026, rates2027] = personal && !electric && displacementCc.lte(1000)
+    && powerKw.gt('117.68') && powerKw.lte('139.75')
+    ? PERSONAL_UP_TO_1000_CC_139_75_KW
+    : ordinary;
+  return { rates2026, rates2027, concession };
 }
-
-export const RECYCLING_UP_TO_1000: readonly RecyclingBand[] = [
-  { maxHp: 160, fresh: '14.88', aged: '27.6' },
-  { maxHp: 190, fresh: '15.36', aged: '28.44' },
-  { maxHp: 220, fresh: '15.84', aged: '29.28' },
-  { maxHp: null, fresh: '17.28', aged: '30.12' },
-];
-
-export const RECYCLING_UP_TO_2000: readonly RecyclingBand[] = [
-  { maxHp: 160, fresh: '40.04', aged: '70.44' },
-  { maxHp: 190, fresh: '45', aged: '74.64' },
-  { maxHp: 220, fresh: '47.64', aged: '79.2' },
-  { maxHp: 250, fresh: '50.52', aged: '83.88' },
-  { maxHp: 280, fresh: '57.12', aged: '91.92' },
-  { maxHp: 310, fresh: '64.56', aged: '100.56' },
-  { maxHp: 340, fresh: '72.96', aged: '110.16' },
-  { maxHp: 370, fresh: '83.16', aged: '120.6' },
-  { maxHp: 400, fresh: '94.8', aged: '132' },
-  { maxHp: 430, fresh: '108', aged: '144.6' },
-  { maxHp: 460, fresh: '123.24', aged: '158.4' },
-  { maxHp: 490, fresh: '140.4', aged: '173.4' },
-  { maxHp: null, fresh: '160.08', aged: '189.84' },
-];
-
-export const RECYCLING_UP_TO_3000: readonly RecyclingBand[] = [
-  { maxHp: 160, fresh: '112.52', aged: '170.36' },
-  { maxHp: 190, fresh: '115.33', aged: '172.8' },
-  { maxHp: 220, fresh: '118.2', aged: '175.08' },
-  { maxHp: 250, fresh: '120.12', aged: '177.6' },
-  { maxHp: 280, fresh: '126', aged: '183' },
-  { maxHp: 310, fresh: '131.04', aged: '188.52' },
-  { maxHp: 340, fresh: '136.32', aged: '193.68' },
-  { maxHp: 370, fresh: '141.72', aged: '199.08' },
-  { maxHp: 400, fresh: '147.48', aged: '204.72' },
-  { maxHp: null, fresh: '153.36', aged: '210.48' },
-];
-
-/** Resolution 1713, § I(4), >2,000–3,000 cc, 2026 columns. */
-export const RECYCLING_2_TO_3_L_HIGH_POWER = {
-  minimumKw: '316.27',
-  bands: [
-    { maxKw: '338.33', fresh: '159.48', aged: '216.36' },
-    { maxKw: '367.75', fresh: '165.84', aged: '222.36' },
-    { maxKw: null, fresh: '172.44', aged: '228.60' },
-  ],
-} as const;
-
-export const RECYCLING_UP_TO_3500: readonly RecyclingBand[] = [
-  { maxHp: 160, fresh: '129.2', aged: '197.81' },
-  { maxHp: 190, fresh: '131.76', aged: '200.04' },
-  { maxHp: 220, fresh: '134.4', aged: '202.2' },
-  { maxHp: 250, fresh: '137.16', aged: '204.36' },
-  { maxHp: 280, fresh: '140.52', aged: '207.24' },
-  { maxHp: 310, fresh: '144', aged: '212.4' },
-  { maxHp: 340, fresh: '151.92', aged: '217.8' },
-  { maxHp: 370, fresh: '160.32', aged: '224.28' },
-  { maxHp: 400, fresh: '169.2', aged: '231' },
-  { maxHp: null, fresh: '178.44', aged: '237.96' },
-];
-
-export const RECYCLING_OVER_3500: readonly RecyclingBand[] = [
-  { maxHp: 160, fresh: '164.53', aged: '216.29' },
-  { maxHp: 190, fresh: '167.28', aged: '219.48' },
-  { maxHp: 220, fresh: '170.16', aged: '222.84' },
-  { maxHp: 250, fresh: '173.04', aged: '226.2' },
-  { maxHp: 280, fresh: '176.52', aged: '231.36' },
-  { maxHp: 310, fresh: '180', aged: '236.64' },
-  { maxHp: 340, fresh: '186.36', aged: '249.6' },
-  { maxHp: 370, fresh: '192.88', aged: '263.4' },
-  { maxHp: 400, fresh: '199.68', aged: '277.92' },
-  { maxHp: 430, fresh: '206.64', aged: '293.16' },
-  { maxHp: null, fresh: '206.64', aged: '309.36' },
-];
-
-export const RECYCLING_ELECTRIC: readonly RecyclingBand[] = [
-  { maxHp: 80, fresh: '40.04', aged: '70.44' },
-  { maxHp: 100, fresh: '49.56', aged: '82.08' },
-  { maxHp: 130, fresh: '65.88', aged: '95.64' },
-  { maxHp: 160, fresh: '78', aged: '111.36' },
-  { maxHp: 190, fresh: '92.4', aged: '129.72' },
-  { maxHp: 220, fresh: '109.68', aged: '151.2' },
-  { maxHp: 250, fresh: '129.96', aged: '176.16' },
-  { maxHp: 280, fresh: '153.96', aged: '205.2' },
-  { maxHp: null, fresh: '182.4', aged: '239.04' },
-];

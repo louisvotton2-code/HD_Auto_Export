@@ -101,7 +101,7 @@ export function getCountryReferenceNotes(rawInput: CalculationInput): string[] {
   if (input.country === 'UZ') {
     if (electric) notes.push('UZ.electric');
     else if (hybrid) notes.push('UZ.hybrid');
-    else notes.push(input.condition === 'new' ? 'UZ.newFuel' : 'UZ.usedFuel');
+    else notes.push('UZ.newFuel');
   }
   if (input.country === 'GE') {
     const convertedOrRight = input.steeringConverted === 'yes' || input.steering === 'right';
