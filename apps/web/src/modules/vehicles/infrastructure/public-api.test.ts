@@ -8,6 +8,34 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 describe('public HTTP adapter and same-origin proxy', () => {
+  it.each([
+    ['projection', 200, ['home-overview', 'overview']],
+    ['locale', 400, ['home-overview']],
+  ] as const)('only falls back from homepage projection validation, not %s generally', async (field, status, reads) => {
+    const response = { data: { catalog: 'curated', total: 0, makes: [], models: [], powertrains: [] },
+      meta: { requestId: 'fixture' } };
+    const fetcher = vi.fn(async (url: string, _init: RequestInit) => (
+      new URL(url).searchParams.get('projection') === 'home-overview'
+        ? Response.json({
+          error: { code: 'INVALID_REQUEST', message: 'Request validation failed.', retryable: false,
+            fields: [{ path: field, code: 'INVALID_FIELD', message: 'Invalid field value.' }] },
+          meta: { requestId: 'old-projection' },
+        }, { status: 400 })
+        : Response.json(response)
+    ));
+    vi.stubGlobal('fetch', fetcher);
+    const result = await proxyPublicRequest(
+      new Request('http://website.test/api/v1/vehicle-filters/?locale=en&catalog=curated&view=localized&projection=home-overview'),
+      ['vehicle-filters'],
+    );
+    expect(result.status).toBe(status);
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).searchParams.get('projection'))).toEqual(reads);
+    if (status === 200) {
+      expect(await result.json()).toEqual(response);
+      expect(fetcher.mock.calls[0][1].signal).toBe(fetcher.mock.calls[1][1].signal);
+    }
+  });
+
   it('normalizes supported URL filters and refuses invalid/repeated pagination', () => {
     expect(parseCatalogQuery({ make: 'byd', page: '2' }, 'ru')).toMatchObject({
       make: 'byd',

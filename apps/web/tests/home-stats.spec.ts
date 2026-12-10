@@ -19,7 +19,7 @@ const catalogLabels = {
 };
 const partsCatalogTotal = 48_689;
 
-for (const failedProjection of ['overview', 'home-models'] as const) {
+for (const failedProjection of ['home-overview', 'home-models'] as const) {
   test(`home keeps the other facet data and retries only ${failedProjection}`, async ({ page, request }) => {
     await setPublicFixtureState(request, { filtersUnavailable: failedProjection });
     const browserProjections: (string | null)[] = [];
@@ -34,7 +34,7 @@ for (const failedProjection of ['overview', 'home-models'] as const) {
     const count = page.getByTestId('hero-stat-catalog');
     await expect(count.locator('strong')).toHaveText('26', { useInnerText: true });
     await expect(count.locator('dt')).toHaveText(catalogLabels.en);
-    await expect(modelLinks).toHaveCount(failedProjection === 'overview' ? 2 : 0);
+    await expect(modelLinks).toHaveCount(failedProjection === 'home-overview' ? 2 : 0);
     const status = page.getByTestId('public-resource-status');
     await expect(status.getByRole('button')).toBeEnabled();
     expect(browserProjections).toEqual([]);
@@ -45,9 +45,9 @@ for (const failedProjection of ['overview', 'home-models'] as const) {
       requests: Array<{ path: string; query: Record<string, string> }>;
     };
     const filterReads = requests.filter((read) => read.path === '/internal/public-catalog/vehicle-filters');
-    expect(filterReads.map((read) => read.query.projection).sort()).toEqual(['home-models', 'overview']);
+    expect(filterReads.map((read) => read.query.projection).sort()).toEqual(['home-models', 'home-overview']);
     const fallbackReads = requests.filter((read) => read.path === '/internal/public-catalog/vehicles');
-    expect(fallbackReads).toHaveLength(failedProjection === 'overview' ? 1 : 0);
+    expect(fallbackReads).toHaveLength(failedProjection === 'home-overview' ? 1 : 0);
 
     await setPublicFixtureState(request, { filtersUnavailable: false });
     await status.getByRole('button').click();
@@ -57,6 +57,30 @@ for (const failedProjection of ['overview', 'home-models'] as const) {
     expect(browserProjections).toEqual([failedProjection]);
   });
 }
+
+test('browser recovery falls back once when an old API rejects only the homepage projection', async ({ page, request }) => {
+  await setPublicFixtureState(request, { filtersUnavailable: 'home-overview' });
+  const reads: string[] = [];
+  await page.route(url => /^\/api\/v1\/vehicle-filters\/?$/.test(url.pathname), route => {
+    const projection = new URL(route.request().url()).searchParams.get('projection')!;
+    reads.push(projection);
+    if (projection !== 'home-overview') return route.continue();
+    return route.fulfill({ status: 400, json: {
+      error: { code: 'INVALID_REQUEST', message: 'Request validation failed.', retryable: false,
+        fields: [{ path: 'projection', code: 'INVALID_FIELD', message: 'Invalid field value.' }] },
+      meta: { requestId: 'legacy-projection' },
+    } });
+  });
+  await page.goto('/en/');
+  const status = page.getByTestId('public-resource-status');
+  await expect(status.getByRole('button')).toBeEnabled();
+  expect(reads).toEqual([]);
+  await status.getByRole('button').click();
+  await expect(status).not.toBeVisible();
+  await expect(page.getByTestId('hero-stat-catalog').locator('strong')).toHaveAttribute('data-counter-target', '26');
+  await expect(page.locator('[data-brand-marquee]')).toBeVisible();
+  expect(reads).toEqual(['home-overview', 'overview']);
+});
 
 test('recovering the featured rail refreshes models after the featured selection changes', async ({ page, request }) => {
   await setPublicFixtureState(request, { homeUnavailable: true, homeStampSamples: true });

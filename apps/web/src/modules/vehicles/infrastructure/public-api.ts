@@ -9,6 +9,7 @@ import { publicRequestHeaders } from './public-request-context';
 import { retryAfterSeconds } from '@/shared/lib/retry-after';
 import { publicUsdCatalogQuery, publicUsdFilterQuery, publicUsdView, publicQueryString as queryString, type UsdFilterScope } from '../public-query';
 import { PublicApiError, publicApiOrigin, readPublicJsonBody, isPublicApiError } from './public-http';
+import { readWithHomeOverviewFallback } from './home-overview-compatibility';
 import {
   legacyListSchema,
   publicFiltersSchema,
@@ -51,20 +52,22 @@ export async function requestPublicApi(
     throw new PublicApiError(503);
   try {
     const timeout = AbortSignal.timeout(5000);
-    const response = await fetcher(target.href, {
+    const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const forwarded = await publicRequestHeaders(incoming);
+    const response = await readWithHomeOverviewFallback(target, url => fetcher(url.href, {
       cache: 'no-store',
       ...(postJson !== undefined ? { method: 'POST', body: postJson } : {}),
       redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: deadline,
       headers: {
         Accept: 'application/json, image/*;q=0.9',
         ...(postJson !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        ...(await publicRequestHeaders(incoming)),
+        ...forwarded,
       },
-    });
+    }));
     if (!response.ok) {
       const requestId = response.headers.get('x-request-id');
-      await response.body?.cancel().catch(() => undefined);
+      if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
       throw new PublicApiError(
         [400, 404, 409, 429].includes(response.status) ? response.status : 503,
         response.status === 429

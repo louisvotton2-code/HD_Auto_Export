@@ -776,7 +776,7 @@ export async function startPublicFixtureApi({ port = 3327 } = {}) {
           futurePublished: (v) => typeof v === 'boolean',
           futureAvailability: (v) => ['available', 'reserved', 'sold', 'unknown'].includes(v),
           futureArchived: (v) => typeof v === 'boolean',
-          filtersUnavailable: (v) => typeof v === 'boolean' || ['overview', 'home-models'].includes(v),
+          filtersUnavailable: (v) => typeof v === 'boolean' || ['overview', 'home-overview', 'home-models'].includes(v),
           homeUnavailable: (v) => typeof v === 'boolean',
           externalPublished: (v) => typeof v === 'boolean',
           externalRemotePhoto: (v) => typeof v === 'boolean',
@@ -1218,6 +1218,7 @@ export async function startPublicFixtureApi({ port = 3327 } = {}) {
         const searched = all.filter((v) => queryMatches(v, filterQuery));
         const { projection } = filterQuery;
         const overview = projection === 'overview' || projection === 'overview-models';
+        const homeOverview = projection === 'home-overview';
         const localizedFull = !projection && filterQuery.view === 'localized';
         const modelPairs = projection === 'home-models' ? new Set(homeSections().flatMap(section =>
           section.vehicles.flatMap(({ facts: { make, model }, images }) =>
@@ -1242,8 +1243,8 @@ export async function startPublicFixtureApi({ port = 3327 } = {}) {
           PublicVehicleFiltersSchema.parse({
             data: {
               catalog: 'curated',
-              ...(overview || (state.importedPublished && localizedFull) ? { total: searched.length } : {}),
-              makes: !projection || overview ? [...makes.values()].sort((a,b)=>a.id.localeCompare(b.id)) : [],
+              ...(overview || homeOverview || (state.importedPublished && localizedFull) ? { total: searched.length } : {}),
+              makes: !projection || overview || homeOverview ? [...makes.values()].sort((a,b)=>a.id.localeCompare(b.id)) : [],
               models: !projection || projection === 'overview-models' || projection === 'models' || projection === 'home-models'
                 ? [...models.values()].sort((a,b)=>a.makeId.localeCompare(b.makeId)||a.id.localeCompare(b.id)) : [],
               powertrains: !projection || overview

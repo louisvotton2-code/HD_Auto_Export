@@ -17,6 +17,7 @@ export type { VehicleGalleryImageStatus } from './ui/vehicle-gallery-image';
 export { PublicDetailResource } from './ui/public-detail-resource';
 export { PublicFreshnessBoundary, usePublicFreshness, usePublicResource } from './application/use-public-resource';
 export { PublicResourceStatus } from './ui/public-resource-status';
+export { isUnsupportedHomeOverview } from './infrastructure/home-overview-compatibility';
 export { liveVehicleCopy } from './live-copy';
 export { useVehicleFavorites } from './application/use-vehicle-favorites';
 export { normalizeVehicleFavoriteIds, VEHICLE_FAVORITES_STORAGE_KEY, MAX_VEHICLE_FAVORITES } from './application/favorite-vehicle-ids';

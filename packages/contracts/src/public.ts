@@ -229,7 +229,7 @@ export const PublicVehicleDetailQuerySchema=PublicLocaleQuerySchema.safeExtend({
 export type PublicVehicleDetailQuery=z.infer<typeof PublicVehicleDetailQuerySchema>;
 
 export const PublicFilterQuerySchema = z.strictObject({
-  ...catalogQueryFields, projection: z.enum(['overview', 'overview-models', 'home-models', 'models', 'variants']).optional(),
+  ...catalogQueryFields, projection: z.enum(['overview', 'overview-models', 'home-overview', 'home-models', 'models', 'variants']).optional(),
 }).superRefine((value, ctx) => {
   validateCatalogQuery(value, ctx);
   if (value.projection && value.view !== 'localized')
@@ -238,6 +238,13 @@ export const PublicFilterQuerySchema = z.strictObject({
     const { locale, catalog, view, priceView, projection, ...filters } = value;
     if (Object.values(filters).some(filter => filter !== undefined))
       ctx.addIssue({code:'custom',path:['projection'],message:'Homepage model facets use the configured homepage scope'});
+  }
+  if (value.projection === 'home-overview') {
+    const {locale, catalog, view, priceView, projection, ...filters} = value;
+    for (const [field, filter] of Object.entries(filters)) {
+      if (filter !== undefined)
+        ctx.addIssue({code:'custom',path:[field],message:'Homepage overview does not accept catalog filters'});
+    }
   }
   if ((value.projection === 'models' || value.projection === 'variants') && !value.make)
     ctx.addIssue({code:'custom',path:['make'],message:'Model and variant facets require a make ID'});

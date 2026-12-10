@@ -70,21 +70,23 @@ const publicFrom=`FROM vehicles v JOIN vehicle_publications p ON p.id=v.publishe
 // immutable publication and locale projections. An empty-object concatenation materializes each
 // JSON object once per current revision. OFFSET 0 keeps PostgreSQL from inlining it and
 // fetching/decompressing the full TOAST value again for every field.
-const staffKeywordFrom=`FROM vehicles v JOIN LATERAL (
+const staffPublicationFrom=`FROM vehicles v JOIN LATERAL (
   SELECT current_publication.id,current_publication.data || '{}'::jsonb AS data
   FROM vehicle_publications current_publication WHERE current_publication.id=v.published_revision_id OFFSET 0
-) p ON true LEFT JOIN LATERAL (
+) p ON true`;
+const staffKeywordFrom=`${staffPublicationFrom} LEFT JOIN LATERAL (
   SELECT current_localization.publication_id,current_localization.data,
     current_localization.projections || '{}'::jsonb AS projections
   FROM publication_localizations current_localization WHERE current_localization.publication_id=p.id OFFSET 0
 ) pl ON true`;
 // A missing input reads that exact immutable revision. The live vehicle row still
 // owns publication state, inventory, stock number and microsecond ordering.
-const compactStaffFrom=`FROM vehicles v
+const compactStaffPublicationFrom=`FROM vehicles v
   LEFT JOIN public.staff_catalog_publications compact ON compact.publication_id=v.published_revision_id
   JOIN LATERAL (SELECT coalesce(compact.data,(SELECT original.data || '{}'::jsonb
     FROM vehicle_publications original WHERE original.id=v.published_revision_id)) AS data OFFSET 0
-  ) p ON v.published_revision_id IS NOT NULL
+  ) p ON v.published_revision_id IS NOT NULL`;
+const compactStaffFrom=`${compactStaffPublicationFrom}
   LEFT JOIN public.staff_catalog_localizations localized ON localized.publication_id=v.published_revision_id
   LEFT JOIN LATERAL (SELECT original.data,original.projections || '{}'::jsonb AS projections
     FROM publication_localizations original WHERE localized.publication_id IS NULL
@@ -95,7 +97,9 @@ async function staffCatalogFrom(tx:PoolClient) {
   const {rows:[status]}=await tx.query<{ready:boolean}>(`SELECT
     has_table_privilege(to_regclass('public.staff_catalog_publications'),'SELECT')
     AND has_table_privilege(to_regclass('public.staff_catalog_localizations'),'SELECT') AS ready`);
-  return status?.ready?compactStaffFrom:staffKeywordFrom;
+  return status?.ready
+    ? {publications:compactStaffPublicationFrom,localized:compactStaffFrom}
+    : {publications:staffPublicationFrom,localized:staffKeywordFrom};
 }
 const publicColumns = `v.*,p.data AS publication_data,${localizationDataSql('pl')} AS published_localization,pl.bindings AS published_bindings,pl.projections`;
 const publicSelect = `SELECT ${publicColumns} ${publicFrom}`;
@@ -323,6 +327,29 @@ function staffDisplayTextSql(ref:string,locale:string) {
   return `(CASE WHEN ${currentStaffProjectionSql} THEN pl.projections->${locale}->'display'->'${ref}'->>'text'
     ELSE (SELECT ${text} FROM jsonb_array_elements(pl.data->'fields') AS field WHERE field->>'ref'='${ref}' AND ${textPresent(text)} LIMIT 1) END)`;
 }
+const staffLabelPlaceholder = {zh:'待翻译',en:'Awaiting translation',ru:'Ожидает перевода'};
+
+async function staffHomepageFacets(tx:PoolClient,query:PublicFilterQuery,from:Awaited<ReturnType<typeof staffCatalogFrom>>) {
+  const params:unknown[]=[];
+  const visible=publicConditions(query,params);
+  const brand=staffBrandSql(query.locale,params);
+  const placeholder=`$${params.push(staffLabelPlaceholder[query.locale])}::text`;
+  const result=await tx.query<CatalogFacetRow>(`WITH counts AS (
+    SELECT p.data->'facts'->'make'->>'id' AS make_id,GROUPING(p.data->'facts'->'make'->>'id') AS whole_catalog,
+      count(*)::int AS count,min(${facetLabelOrder('v.published_at','v.id')} COLLATE "C") AS label_order
+    ${from.publications} WHERE ${visible}
+    GROUP BY GROUPING SETS ((p.data->'facts'->'make'->>'id'),())
+  )
+  SELECT 'total' AS kind,NULL::text AS id,NULL::text AS make_id,NULL::text AS model_id,count,NULL::text AS name
+  FROM counts WHERE whole_catalog=1
+  UNION ALL
+  SELECT 'make',counts.make_id,NULL,NULL,counts.count,winner.name
+  FROM counts LEFT JOIN LATERAL (
+    SELECT coalesce(${brand},${staffDisplayTextSql('make','$1::text')},${placeholder}) AS name
+    ${from.localized} WHERE v.id=substring(counts.label_order FROM 19 FOR 36)::uuid
+  ) winner ON true WHERE counts.whole_catalog=0 AND counts.make_id IS NOT NULL`,params);
+  return result.rows;
+}
 function publicSearch(query:Pick<PublicVehicleQuery,'q'|'locale'|'view'>,params:unknown[],brandSql?:string):string|null {
   const keyword=query.q?.trim();if(!keyword) return null;
   params.push(query.locale);const localeParameter=`$${params.length}::text`;
@@ -393,7 +420,7 @@ function staffFacetSelection(query:PublicFilterQuery,params:unknown[],from:strin
   const names:Record<string,string>={};
   if(query.view==='localized') {
     params.push(query.locale);const language=`$${params.length}::text`;
-    params.push({zh:'待翻译',en:'Awaiting translation',ru:'Ожидает перевода'}[query.locale]);const placeholder=`$${params.length}::text`;
+    params.push(staffLabelPlaceholder[query.locale]);const placeholder=`$${params.length}::text`;
     for(const field of nameFields)
       names[field]=`coalesce(${field==='make'?`${brandSql},`:''}${staffDisplayTextSql(field,language)},${placeholder})`;
   } else for(const field of nameFields) names[field]=`${fact}->'${field}'->>'name'`;
@@ -429,7 +456,7 @@ function facetData(staff:CatalogFacetRow[],external:CatalogFacetRow[],query:Publ
   const overview=projection==='overview'||projection==='overview-models';
   const localizedFull=view==='localized'&&!projection;
   const variants=localizedFull||projection==='variants';
-  return PublicVehicleFiltersSchema.shape.data.parse({catalog:'curated',...((overview||(!projection&&includeExternal))?{total}:{}),
+  return PublicVehicleFiltersSchema.shape.data.parse({catalog:'curated',...((overview||projection==='home-overview'||(!projection&&includeExternal))?{total}:{}),
     makes:named('make'),models:named('model'),powertrains:enums('powertrain'),
     ...(overview?{hasTrims,hasGenerations}:{}),
     ...(variants?{trims:named('trim'),generations:named('generation')}:{}),
@@ -1000,7 +1027,7 @@ export class InventoryService {
       const fuseStaffKeywordPage=localized&&!!query.q?.trim()&&isShallowNumberedCardPage(query);
       phase?.(fuseStaffKeywordPage?'staff_keyword_page':'staff_count');
       const params:unknown[]=[];const where=` WHERE ${publicConditions(query,params,quote)}`;
-      const matchFrom=await staffCatalogFrom(tx);
+      const {localized:matchFrom}=await staffCatalogFrom(tx);
       const staffPage=fuseStaffKeywordPage
         ? await readStaffKeywordPage(tx,query.locale,where,params,limit,offset,matchFrom) : null;
       const staffTotal=staffPage?.total??(await tx.query<{total:number}>(`SELECT count(*)::int AS total ${matchFrom}${where}`,params)).rows[0]!.total;
@@ -1175,9 +1202,12 @@ export class InventoryService {
       return {value:facetData([],[],query,includeExternal)};
     }
     phase?.('staff_facets');
-    const params:unknown[]=[];const selection=staffFacetSelection(query,params,await staffCatalogFrom(tx),quote,scope?.pairs);
+    const from=await staffCatalogFrom(tx);
+    const params:unknown[]=[];
     await refresh?.();
-    const staff=await aggregateCatalogFacets(tx,selection,params,query.projection);
+    const staff=query.projection==='home-overview'
+      ? await staffHomepageFacets(tx,query,from)
+      : await aggregateCatalogFacets(tx,staffFacetSelection(query,params,from.localized,quote,scope?.pairs),params,query.projection);
     let external:CatalogFacetRow[]=[];
     if(includeExternal) {
       phase?.('supplier_facets');

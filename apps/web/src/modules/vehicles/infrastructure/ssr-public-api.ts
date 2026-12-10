@@ -98,7 +98,7 @@ export function getSsrPublicHomepage(locale: Locale, protocol: PublicHtmlCachePr
     readSsr({ path: canonicalPublicPath('/api/v1/home/vehicles', { locale, ...publicUsdView }),
       priceView: 'usd', schema: localizedHomeSchema(locale, 'usd'),
       media: value => media(value.data.sections.flatMap(section => section.vehicles)) }, undefined, versions.catalog, exactHomepageLocale),
-    readSsrFilters(locale, {}, { projection: 'overview' }, versions.filters, exactHomepageLocale),
+    readSsrFilters(locale, {}, { projection: protocol === 3 ? 'overview' : 'home-overview' }, versions.filters, exactHomepageLocale),
     readSsrFilters(locale, {}, { projection: 'home-models' }, versions.filters, exactHomepageLocale),
   ] as const;
 }

@@ -16,6 +16,7 @@ import { getSsrServiceSecret } from '@/shared/config/ssr-service-secret';
 import type { PublicHtmlCacheProtocol } from '@/shared/lib/public-html-render-proof';
 import { parsePublicBrowseStamp } from '@/shared/lib/public-browse-stamp';
 import { retryAfterSeconds } from '@/shared/lib/retry-after';
+import { readWithHomeOverviewFallback } from './home-overview-compatibility';
 import { PublicApiError, publicApiOrigin, readPublicJsonBody } from './public-http';
 import { anonymousPublicEnvelope, ssrCacheStampSchema, type SsrCacheProtocol, type SsrPublicDescriptor, type SsrPublicEnvelope } from './ssr-public-reader';
 
@@ -54,8 +55,9 @@ async function requestInternal(path: string, { visitorHeaders, scope, snapshot, 
         || target.searchParams.has('pagination')))
       || (snapshot?.allowInlineSnapshot && (!target.pathname.startsWith(`${prefix}/vehicles/`)
         || target.searchParams.get('projection') !== 'detail-inline-v1'))) throw new PublicApiError(503);
-    const response = await fetch(target.href, {
-      method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error', signal: signal ?? AbortSignal.timeout(5000),
+    const deadline = signal ?? AbortSignal.timeout(5000);
+    const response = await readWithHomeOverviewFallback(target, url => fetch(url.href, {
+      method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error', signal: deadline,
       headers: {
         Accept: 'application/json', 'Cache-Control': 'no-store', 'X-HD-SSR-Key': getSsrServiceSecret(),
         [INTERNAL_PUBLIC_CATALOG_CACHE_PROTOCOL_HEADER]: String(protocol),
@@ -66,9 +68,9 @@ async function requestInternal(path: string, { visitorHeaders, scope, snapshot, 
         ...(snapshot?.allowOffsetSnapshot ? { [offsetSnapshotHeader]: '1' } : {}),
         ...(snapshot?.allowInlineSnapshot ? { [inlineSnapshotHeader]: '1' } : {}),
       },
-    });
+    }));
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
+      if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
       throw new PublicApiError([400, 404, 429].includes(response.status) ? response.status : 503,
         response.status === 429 ? String(retryAfterSeconds(response.headers.get('retry-after'))) : undefined);
     }

@@ -50,6 +50,7 @@ export function usePublicResource<T>(
     cooldown,
     loadOnMount = false,
     compatibilityUrl,
+    isCompatibilityResponse,
   }: {
     navigationPath?: string;
     navigationSearch?: string;
@@ -57,6 +58,7 @@ export function usePublicResource<T>(
     cooldown?: { current: number };
     loadOnMount?: boolean;
     compatibilityUrl?: string;
+    isCompatibilityResponse?: (response: Response) => Promise<boolean>;
   } = {},
 ) {
   const navigation = useSyncExternalStore(
@@ -72,8 +74,8 @@ export function usePublicResource<T>(
     navigation: number;
   }>({ url: loadOnMount && !initial ? null : url, data: initial, phase: initial ? 'fresh' : 'error', missing: false, navigation: 0 });
   const [loadingUrl, setLoadingUrl] = useState<string | null>(null);
-  const active = useRef({ url, schema, navigationPath, navigationSearch, compatibilityUrl });
-  active.current = { url, schema, navigationPath, navigationSearch, compatibilityUrl };
+  const active = useRef({ url, schema, navigationPath, navigationSearch, compatibilityUrl, isCompatibilityResponse });
+  active.current = { url, schema, navigationPath, navigationSearch, compatibilityUrl, isCompatibilityResponse };
   const request = useRef<{
     id: number;
     controller?: AbortController;
@@ -126,7 +128,7 @@ export function usePublicResource<T>(
     setLoadingUrl(target);
     const deadline = createRequestDeadline(controller.signal, 8000);
     try {
-      const fallback = active.current.compatibilityUrl;
+      const { compatibilityUrl: fallback, isCompatibilityResponse } = active.current;
       const read = (resourceUrl: string) => fetch(resourceUrl, {
         cache: 'no-store',
         credentials: 'omit',
@@ -135,9 +137,10 @@ export function usePublicResource<T>(
         headers: { Accept: 'application/json' },
       });
       let response = await read(target);
-      if (response.status === 400 && fallback && isCurrent()) {
-        await response.body?.cancel();
-        response = await read(fallback);
+      if (response.status === 400 && fallback && isCurrent()
+        && (!isCompatibilityResponse || await isCompatibilityResponse(response))) {
+        if (!response.bodyUsed) await response.body?.cancel();
+        if (isCurrent()) response = await read(fallback);
       }
       if (response.status === 429) {
         await response.body?.cancel();
