@@ -173,6 +173,51 @@ test('anonymous browse API shares a fenced snapshot and direct detail still foll
   assert.equal((await call('/vehicles/'+manual+'?locale=zh')).statusCode,404);
 });
 
+test('homepage overview returns exact total and brands with existing browse and live cache rules', async t => {
+  const {app,db,manual,supplier,call,generation,internalPrefix}=await createBrowseFixture(t);
+  const originalGeneration=await generation();
+  const browseHeaders={'x-hd-browse-policy':'browse-600-v1'};
+  const route=(locale:string,projection:string)=>'/vehicle-filters?catalog=curated&view=localized&locale='+locale+'&projection='+projection;
+  const overview=(locale:string)=>route(locale,'overview');
+  const home=(locale:string)=>route(locale,'home-overview');
+  const check=(result:Awaited<ReturnType<typeof call>>,expected:{total:number;makes:unknown})=>{
+    assert.equal(result.statusCode,200,result.body);
+    assert.deepEqual(result.json().data,{catalog:'curated',total:expected.total,makes:expected.makes,models:[],powertrains:[]});
+  };
+  for (const locale of ['zh','en','ru']) {
+    const old=await call(overview(locale));
+    assert.equal(old.statusCode,200,old.body);
+    const response=await call(home(locale),browseHeaders,true);
+    check(response,old.json().data);
+    const cached=await call(home(locale));
+    check(cached,old.json().data);
+    assert.equal(cached.headers['x-hd-browse-generation'],originalGeneration);
+    assert.equal(cached.headers['x-hd-browse-generated-at'],response.headers['x-hd-browse-generated-at']);
+    assert.equal(cached.headers['x-hd-browse-expires-at'],response.headers['x-hd-browse-expires-at']);
+    assert.equal(Date.parse(String(cached.headers['x-hd-browse-expires-at']))-Date.parse(String(cached.headers['x-hd-browse-generated-at'])),600_000);
+    const live=await call(home(locale),{'x-hd-catalog-scope':'filters'},true);
+    check(live,old.json().data);
+    assert.ok(live.json().meta.catalogCache);
+  }
+  assert.equal((await app.inject({url:internalPrefix+home('zh')})).statusCode,404);
+  const invalid=await call(home('zh')+'&make=toyota');
+  assert.equal(invalid.statusCode,400);
+  assert.deepEqual(invalid.json().error.fields.map((field:{path:string})=>field.path),['make']);
+
+  await db.pool.query("UPDATE external_listings SET upstream_state='withdrawn' WHERE id=$1",[supplier]);
+  assert.equal(await generation(),originalGeneration);
+  assert.equal((await call(home('zh'))).json().data.total,2);
+  // The live-version filter sees the withdrawal immediately. Normal browse
+  // retains its existing TTL until the explicit first-party archive rotates it.
+  assert.equal((await call(home('zh'),{'x-hd-catalog-scope':'filters'},true)).json().data.total,1);
+  await db.pool.query("UPDATE vehicles SET publication_state='archived' WHERE id=$1",[manual]);
+  const changed=await generation();
+  assert.notEqual(changed,originalGeneration);
+  const empty=await call(home('zh'));
+  check(empty,{total:0,makes:[]});
+  assert.equal(empty.headers['x-hd-browse-generation'],changed);
+});
+
 test('a real PostgreSQL connection limit fails a warm browse read safely and recovery sees committed changes', async t => {
   const {db,config,manual,supplier,source}=await createBrowseFixture(t);
   const role='hd_browse_limited_'+randomBytes(8).toString('hex');

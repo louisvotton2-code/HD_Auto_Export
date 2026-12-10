@@ -10,6 +10,7 @@ import {
   PublicFreshnessBoundary,
   usePublicResource,
   PublicResourceStatus,
+  isUnsupportedHomeOverview,
   localizedHomeSchema,
   publicQueryString,
   publicUsdFilterQuery,
@@ -50,10 +51,13 @@ export function PublicHome({
   );
   const filterQuery = publicUsdFilterQuery(locale);
   const facets = usePublicResource(
-    `/api/v1/vehicle-filters/?${publicQueryString({ ...filterQuery, projection: 'overview' })}`,
+    `/api/v1/vehicle-filters/?${publicQueryString({ ...filterQuery, projection: 'home-overview' })}`,
     initialFilters,
     PublicVehicleFiltersSchema,
-    { navigationPath: `/${locale}/`, cooldown },
+    {
+      navigationPath: `/${locale}/`, cooldown, isCompatibilityResponse: isUnsupportedHomeOverview,
+      compatibilityUrl: `/api/v1/vehicle-filters/?${publicQueryString({ ...filterQuery, projection: 'overview' })}`,
+    },
   );
   const models = usePublicResource(
     `/api/v1/vehicle-filters/?${publicQueryString({ ...filterQuery, projection: 'home-models' })}`,

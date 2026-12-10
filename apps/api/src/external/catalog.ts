@@ -310,6 +310,7 @@ const overviewFacetKinds = ['make','powertrain','drivetrain','year'] as const;
 const projectedFacetKinds = {
   overview: overviewFacetKinds,
   'overview-models': [...overviewFacetKinds,'model'],
+  'home-overview': ['make'],
   'home-models': ['model'],
   models: ['model'],
   variants: ['trim','generation'],
@@ -860,6 +861,7 @@ const fullFacetDimensions = ['make_id','model_id','trim_id','generation_id','pow
 const projectedFacetDimensions = {
   overview: ['make_id','powertrain','drivetrain','model_year'],
   'overview-models': ['make_id','model_id','powertrain','drivetrain','model_year'],
+  'home-overview': ['make_id'],
   'home-models': ['make_id','model_id'],
   models: ['make_id','model_id'],
   variants: ['make_id','model_id','trim_id','generation_id'],
@@ -890,6 +892,25 @@ function externalOverviewGroups(withModels:boolean) {
   )`;
 }
 
+const globalMakeWinner = `CROSS JOIN LATERAL (
+      SELECT f.listing_id FROM external_catalog_filter f
+      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
+      ${filterOrdered} LIMIT 1
+    ) winner`;
+
+const homeOverviewStatement = `WITH makes AS (
+  SELECT f.dimensions[1] AS id,sum(f.row_count)::int AS count
+  FROM external_catalog_global_facets f ${groupVisible} AND f.dimensions[1] IS NOT NULL
+  GROUP BY f.dimensions[1]
+), winners AS (
+  SELECT g.id,winner.listing_id FROM makes g ${globalMakeWinner}
+) SELECT 'make' AS kind,g.id,NULL::text AS make_id,NULL::text AS model_id,g.count,
+  ${externalFacetLabel('make')} AS name
+FROM makes g LEFT JOIN winners winner USING (id)
+LEFT JOIN external_catalog_search label ON label.listing_id=winner.listing_id AND label.locale=$1::text
+${facetLabelJoins}
+UNION ALL SELECT 'total',NULL,NULL,NULL,(${activeSupplierLocaleCountSql}),NULL`;
+
 // The global counters avoid scanning every visible listing. Resolve the names
 // from live winner rows to retain staff overrides and locale label precedence.
 function globalOverviewStatement(groups:string, withModels:boolean, scope='', singleModel=false) {
@@ -913,11 +934,7 @@ function globalOverviewStatement(groups:string, withModels:boolean, scope='', si
     ${perModelWinner('g.make_id','g.id',' WHERE (masks.mask_bits & (1 << visible.mask))<>0')} WHERE g.kind='model'`:'';
   // Keep the make label within the selected model, using one ordered lookup
   // per visible language mask even if few vehicles in this brand match it.
-  const makeWinner=singleModel?perModelWinner('g.id','$3::text',''):`CROSS JOIN LATERAL (
-      SELECT f.listing_id FROM external_catalog_filter f
-      ${filterVisible} AND f.make_id=g.id AND f.make_id IS NOT NULL
-      ${filterOrdered} LIMIT 1
-    ) winner`;
+  const makeWinner=singleModel?perModelWinner('g.id','$3::text',''):globalMakeWinner;
   return `WITH atoms AS MATERIALIZED (
     SELECT f.dimensions[1] AS make_id,f.dimensions[2] AS model_id,f.dimensions[3] AS powertrain,
       f.dimensions[4] AS drivetrain,f.dimensions[5]::integer AS model_year,f.has_trim AS has_trims,
@@ -941,6 +958,7 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
   observe?: (phase:SupplierFacetPhase)=>void, beforeSupplement?:()=>Promise<void>) {
   const {projection}=query;
   const overview=isFacetOverview(projection);
+  const homeOverview=projection==='home-overview';
   const shortScoped=isScopedShortKeywordSearch(query);
   const indexedHan=await preferIndexedHanPair(tx,query);
   // Full English/Russian facets can match verified compact text and use the
@@ -1047,10 +1065,10 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
     FROM matched GROUP BY ${groupBy}
   )`;
   if(useRollup)observe?.('supplier_overview_rollup');
-  if(useGlobalFacets)observe?.('supplier_global_rollup');
+  if(useGlobalFacets||homeOverview)observe?.('supplier_global_rollup');
   // Select the name from the same atom that supplies the ordered winning ID.
   // Tied keys identify the same vehicle, so a filled copy of that name is safe.
-  const statement=useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope,match.makeModelOnly):
+  const statement=homeOverview?homeOverviewStatement:useGlobalFacets?globalOverviewStatement(groups,projection!=='overview',globalScope,match.makeModelOnly):
     useRollup?`WITH ${atoms}${groups}, winner_labels AS (
     SELECT DISTINCT ON (make_id) make_id,make_name,
       CASE WHEN label_pending THEN substring(label_order FROM 19 FOR 36)::uuid END AS pending_make_winner
@@ -1068,6 +1086,8 @@ export async function externalFacets(tx: Queryable, query: PublicFilterQuery,quo
     CASE g.kind ${needed.map(kind=>`WHEN '${kind}' THEN winner.${kind}`).join(' ')} END AS name
   FROM facets g LEFT JOIN winner_labels winner ON winner.listing_id=substring(g.label_order FROM 19 FOR 36)::uuid`;
   const result=await tx.query<OverviewFacetRow>(statement,values);
+  if(homeOverview&&result.rows.some(row=>row.kind==='total'&&row.count===null))
+    throw new ApiError(503,'SERVICE_UNAVAILABLE','Public catalog is temporarily unavailable.',undefined,true);
   // Historical projections may contain a null label despite a present ID. The
   // previous min(order || name) ignored those rows; preserve that rare fallback
   // without probing labels for every normal matched vehicle.

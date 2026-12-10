@@ -103,7 +103,7 @@ test.describe('facets-only Retry-After shares the page cooldown', () => {
           const url = new URL(request.url());
           expect(pathOf(url.href)).toBe('/api/v1/vehicle-filters');
           return url.searchParams.get('projection');
-        }).sort()).toEqual(['home-models', 'overview']);
+        }).sort()).toEqual(['home-models', 'home-overview']);
         await expect(
           page.locator('[data-home-section="popular-models"] a[href*="model="]'),
         ).toHaveCount(2);
