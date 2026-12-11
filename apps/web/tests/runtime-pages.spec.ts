@@ -43,7 +43,7 @@ for (const locale of ['zh', 'en', 'ru'] as const) {
         locale === 'zh' ? 'zh-Hans' : locale,
       );
       await expect(page.locator('.reset-button')).toBeEnabled();
-      const singleQuote: readonly string[] = ['albania', 'tajikistan', 'turkmenistan'];
+      const singleQuote: readonly string[] = ['kazakhstan', 'albania', 'tajikistan', 'turkmenistan'];
       const defaultResult = page.getByTestId(singleQuote.includes(destination) ? 'total' : 'manufacture-range-total');
       await expect(defaultResult).toBeVisible();
       await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
@@ -205,13 +205,13 @@ test('browser initialization and reset use the Shanghai calendar date and ignore
   await page.clock.setFixedTime(new Date('2026-12-20T20:30:00Z'));
   await page.locator('.reset-button').click();
   await expect.poll(effectiveDate).toBe('2027-01-04');
-  await expect(page.getByTestId('manufacture-range-total')).toHaveCount(0);
+  await expect(page.getByTestId('manufacture-range-total')).toBeVisible();
 });
 
 test('a future browser year remains explicit instead of silently applying expired reference rules', async ({
   page,
 }) => {
-  await page.clock.setFixedTime(new Date('2027-01-01T04:00:00Z'));
+  await page.clock.setFixedTime(new Date('2028-01-01T04:00:00Z'));
   await page.goto('/zh/calculator/russia/');
   await expect(page.locator('.reset-button')).toBeEnabled();
   await expect(page.locator('[name="customsDateDay"]')).toBeVisible();
