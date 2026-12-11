@@ -107,25 +107,41 @@ async function main(){
   }else if(command!=='status'){
    const directory=env.FULL_SYNC_ARCHIVE_ROOT;if(!directory||!path.isAbsolute(directory))throw new FullSyncError('SYNC_ARCHIVE_ROOT_REQUIRED');await mkdir(directory,{recursive:true,mode:0o700});
    if(!env.CHINACARAPI_KEY_FILE)throw new FullSyncError('SYNC_KEY_FILE_REQUIRED');
+   let afterRussianPilotTick:((()=>Promise<void>)&{beforeVendorRequest():Promise<void>})|undefined;
    const client=new FullSyncClient(readLocalSecret(env.CHINACARAPI_KEY_FILE,1024),{
     beforeRequest:async()=>{
+     await afterRussianPilotTick?.beforeVendorRequest();
      const row=(await db.pool.query('SELECT greatest(0,extract(epoch FROM(request_after-clock_timestamp()))*1000) AS wait FROM external_full_sync WHERE id=1')).rows[0]!;
      const wait=Number(row.wait);if(wait>60_000)throw new FullSyncError('SYNC_RATE_LIMITED',wait);if(wait)await delay(wait);
      await db.pool.query("UPDATE external_full_sync SET request_after=clock_timestamp()+interval '500 milliseconds' WHERE id=1");
+     await afterRussianPilotTick?.beforeVendorRequest();
     },defer:async ms=>{await db.pool.query("UPDATE external_full_sync SET request_after=greatest(request_after,clock_timestamp()+$1*interval '1 millisecond') WHERE id=1",[ms]);},
     beforeBulk:(count,source)=>reserveBulkQuota(db,count,source),
     onBulkAttempt:observation=>console.info(JSON.stringify({event:'external.full_sync.bulk_attempt',...observation}))
    });
    worker=new FullSyncWorker(db,client,directory,undefined,observation=>console.info(JSON.stringify(observation)),heavyWorkPausePercent,projectedPeakPausePercent);
    if(!await worker.acquire()){process.exitCode=75;return;}
+
+   const russianPilotRoot=env.FULL_SYNC_RU_PILOT_ROOT;
+   if(command==='serve'&&russianPilotRoot){
+    try{
+     const [{createRuPilot},{applyRuPilot,readRuPilotTargets}]=await Promise.all([import('./ru-pilot-hook.js'),import('./ru-pilot-apply.js')]);
+     afterRussianPilotTick=createRuPilot({db,client,worker,directory,controlRoot:russianPilotRoot,readTargets:readRuPilotTargets,apply:applyRuPilot});
+    }catch{console.error(JSON.stringify({event:'external.ru_refresh.attach_refused'}));}
+   }
    let stopped=false;process.once('SIGTERM',()=>{stopped=true;});process.once('SIGINT',()=>{stopped=true;});
    const max=Number(flags.get('--max-ticks')??1);if(!Number.isInteger(max)||max<1||max>10000)throw new FullSyncError('SYNC_USAGE');
    for(let i=0;!stopped&&(command==='serve'||i<max);i++){
-    try{await worker.tick();}catch(error){
+    let stockTickCompleted=false;
+    try{await worker.tick();stockTickCompleted=true;}catch(error){
      if(command!=='serve')throw error;
      console.error(JSON.stringify({code:error instanceof FullSyncError?error.code:'SYNC_FAILED',phase:worker.tickPhase,
       cause:classifyCapacityFailure(error).code}));
      await delay(Math.min(60_000,Math.max(5000,error instanceof FullSyncError?error.retryAfterMs:5000)));
+    }
+    if(!stopped&&stockTickCompleted&&afterRussianPilotTick){
+     try{await afterRussianPilotTick();}
+     catch{console.error(JSON.stringify({event:'external.ru_refresh.pilot_refused'}));}
     }
     if(command==='serve')await delay(5000);
    }
