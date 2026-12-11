@@ -1,0 +1,405 @@
+import { DisplayTextSchema } from '@hd/contracts/public';
+import type { PoolClient } from 'pg';
+import { physicalCleanupAllowed } from '../../backup-lease.js';
+import type { Database } from '../../db/index.js';
+import { canonicalJson, jsonHash, sha256 } from '../normalize.js';
+import {
+  archiveSourceDocuments, loadSourceDocuments, persistSourceBlob, persistSourceDocument, protectSourceBlob,
+  sourceDocumentHash, type SourceConfigurationItem, type SourceDocument,
+} from '../sources/index.js';
+import { planRussianRefresh } from './ru-pilot-projection.js';
+import type { Bulk, Source } from './types.js';
+
+export type RuPilotTarget = Parameters<typeof planRussianRefresh>[0]['beforeRequest'] & {
+  configurationRevision: string;
+  detailHeads: string;
+};
+type Result = {
+  externalId: string;
+  status: 'published' | 'unchanged' | 'not_found' | 'identity_changed' |
+    Exclude<ReturnType<typeof planRussianRefresh>['status'], 'projection_ready'>;
+  recovered?: boolean;
+  beforeRevision?: string;
+  afterRevision?: string;
+  preimageSha256?: string;
+};
+type Response = Bulk & { observedAt: string };
+type TargetRow = Omit<RuPilotTarget, 'revision'> & {
+  revision: string;
+  heads: number;
+  headBytes: number;
+};
+type State = { ready: boolean; binding: string };
+type NativeLease = Readonly<{ pid: number; fence: string }>;
+type Config = { revision: string; total: number; entries: { position: number; data: SourceConfigurationItem }[] };
+const scope = ['specs.transmissionType', 'specs.driveType', 'specs.emissionStandard'];
+const digest = /^[a-f0-9]{64}$/u;
+const idPattern = /^\d{1,100}$/u;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const exactTime = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/u;
+const settings = "SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='1200ms'; SET LOCAL transaction_timeout='3s'; SET LOCAL idle_in_transaction_session_timeout='2s'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL timezone='UTC'; SET LOCAL search_path=pg_catalog,public";
+const maxTargets = 16;
+
+const nativeSql = `
+  WITH lease AS MATERIALIZED (
+    SELECT count(*)::int AS count,min(pid) AS pid FROM pg_locks
+    WHERE locktype='advisory' AND objid=78291333 AND classid=0 AND mode='ExclusiveLock' AND objsubid=1
+      AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+  )
+  SELECT s.worker_fence>0 AND lease.count=1 AND lease.pid>0
+    AND lease.pid=$1::int AND s.worker_fence=$2::bigint
+    AND s.enabled AND NOT (s.paused OR s.disk_paused OR s.capacity_pending)
+    AND s.receive_cursor IS NOT NULL AND s.received_events=s.applied_events
+    AND s.next_delta_at>statement_timestamp()+interval '25 seconds'
+    AND s.next_snapshot_at='infinity' AND p.phase='delta' AND NOT (p.cursor_invalid OR p.recovery_pending_receive)
+    AND NOT EXISTS(SELECT FROM public.external_full_work WHERE kind='detail' AND priority>=100
+      AND due_at<=statement_timestamp() AND attempts<5 LIMIT 1)
+    AND NOT EXISTS(SELECT FROM public.external_full_events WHERE public_outcome='pending' AND was_public
+      AND (source_type='price' OR operation='withdraw') LIMIT 1) AS ready,
+    encode(sha256(convert_to(jsonb_build_array(lease.pid,s.worker_fence::text,s.mode,
+      s.receive_cursor::text,s.received_events::text,s.applied_events::text,s.recovery_count,
+      p.phase,p.snapshot_id,p.retained_snapshot_id,p.high_water::text,p.last_terminal_cursor::text,
+      p.cursor_invalid,p.recovery_pending_receive)::text,'UTF8')),'hex') AS binding
+  FROM public.external_full_sync s JOIN public.external_full_delta_policy p USING(id) CROSS JOIN lease
+  WHERE s.id=1`;
+
+const targetSql = `
+  SELECT l.id::text AS "listingId",m.source,m.external_id AS "externalId",m.canonical_id AS "canonicalId",
+    l.source_revision::text AS revision,m.event_order::text AS "eventOrder",
+    m.desired_generation::text AS "desiredGeneration",m.applied_generation::text AS "appliedGeneration",
+    c.price_cny::text AS "publishedCny",
+    to_char(l.source_updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "publishedSourceUpdatedAt",
+    (l.upstream_state='active' AND l.formal_primary AND l.formal_canonical_id=m.canonical_id
+      AND m.state='active' AND NOT m.verification_pending
+      AND m.locales @> ARRAY['en','ru','zh'] AND cardinality(m.locales)=3
+      AND m.desired_generation=m.applied_generation AND f.active AND (f.locale_mask & 7)=7
+      AND c.price_cny=f.price_cny AND c.price_cny>0
+      AND (c.make_id,c.model_id,c.trim_id) IS NOT DISTINCT FROM (f.make_id,f.model_id,f.trim_id)
+      AND EXISTS(SELECT FROM public.external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))
+      AND EXISTS(SELECT FROM public.external_canonical_bindings b
+        WHERE (b.provider,b.canonical_id,b.source,b.external_id)=('chinacarapi',m.canonical_id,m.source,m.external_id)))
+      AS "activeRepresentative",
+    (EXISTS(SELECT FROM public.external_full_work w WHERE (w.source,w.external_id)=(m.source,m.external_id))
+      OR EXISTS(SELECT FROM public.external_full_events e WHERE (e.source,e.external_id)=(m.source,m.external_id)
+        AND e.public_outcome='pending')) AS "blockedByNativeWork",
+    EXISTS(SELECT FROM public.external_listing_overrides o WHERE o.listing_id=l.id) AS overridden,
+    cfg.revision AS "configurationRevision",heads.binding AS "detailHeads",heads.count AS heads,
+    heads.bytes AS "headBytes"
+  FROM unnest($2::text[]) WITH ORDINALITY requested(id,ordinal)
+  JOIN public.external_full_members m ON (m.source,m.external_id)=($1,requested.id)
+  JOIN public.external_listings l ON (l.provider,l.platform_id,l.external_id)=('chinacarapi',m.source,m.external_id)
+  JOIN public.external_catalog c ON c.listing_id=l.id
+  JOIN public.external_catalog_filter f ON f.listing_id=l.id
+  JOIN public.external_source_segment_sets cfg ON (cfg.listing_id,cfg.locale,cfg.kind)=(l.id,'ru','configuration')
+  CROSS JOIN LATERAL (
+    SELECT count(*)::int AS count,coalesce(sum(octet_length(x.merged_payload::text)),0)::int AS bytes,
+      encode(sha256(convert_to(jsonb_agg(jsonb_build_array(x.kind,x.locale,x.document_id,
+        x.observed_at,x.version) ORDER BY x.kind,x.locale)::text,'UTF8')),'hex') AS binding
+    FROM (SELECT h.kind,h.locale,h.document_id,h.observed_at,h.merged_payload,h.xmin::text AS version
+      FROM public.external_source_heads h
+      WHERE (h.provider,h.source,h.external_id)=('chinacarapi',m.source,m.external_id)
+      ORDER BY h.kind,h.locale LIMIT 21) x
+  ) heads
+  ORDER BY requested.ordinal`;
+
+const configSql = `
+  SELECT s.revision,s.total,coalesce((
+    SELECT jsonb_agg(jsonb_build_object('position',x.position,'data',x.data) ORDER BY x.position)
+    FROM (SELECT position,data FROM public.external_source_segments
+      WHERE (listing_id,locale,kind)=($1,'ru','configuration') ORDER BY position LIMIT 101) x
+  ),'[]'::jsonb) AS entries
+  FROM public.external_source_segment_sets s
+  WHERE (s.listing_id,s.locale,s.kind)=($1,'ru','configuration') FOR UPDATE OF s NOWAIT`;
+
+async function nativeState(tx: PoolClient, lease: NativeLease) {
+  return (await tx.query<State>(nativeSql,[lease.pid,lease.fence])).rows[0];
+}
+
+function target(row: TargetRow | undefined): RuPilotTarget | undefined {
+  if (!row) return;
+  const { heads, headBytes, revision, ...value } = row;
+  const parsedRevision = Number(revision);
+  if (heads < 2 || heads > 20 || headBytes > 1_048_576 ||
+    !Number.isSafeInteger(parsedRevision) || parsedRevision < 1 ||
+    !value.publishedSourceUpdatedAt || !digest.test(value.detailHeads) || !digest.test(value.configurationRevision)) return;
+  return { ...value, revision: parsedRevision };
+}
+
+function eligible(value: RuPilotTarget | undefined): value is RuPilotTarget {
+  return !!value && value.activeRepresentative === true && !value.blockedByNativeWork && !value.overridden;
+}
+
+export async function readRuPilotTargets(db: Database, source: Source, ids: readonly string[]) {
+  if (!['che168','dongchedi'].includes(source) || !ids.length || ids.length > maxTargets ||
+    new Set(ids).size !== ids.length || ids.some(id => !idPattern.test(id))) throw new Error('RU_PILOT_TARGETS');
+  return db.transaction(async tx => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY');
+    await tx.query(settings);
+    const rows = (await tx.query<TargetRow>(targetSql, [source, ids])).rows;
+    const frozen = rows.map(target);
+    if (rows.length !== ids.length || !frozen.every(eligible) ||
+      frozen.some((entry, index) => entry.externalId !== ids[index])) throw new Error('RU_PILOT_INELIGIBLE');
+    return frozen;
+  });
+}
+
+async function config(tx: PoolClient, listingId: string) {
+  const row = (await tx.query<Config>(configSql, [listingId])).rows[0];
+  if (!row || row.total < 3 || row.total > 100 || row.entries.length !== row.total ||
+    row.entries.some((entry, index) => entry.position !== index || typeof entry.data?.id !== 'string') ||
+    new Set(row.entries.map(entry => entry.data.id)).size !== row.total) return;
+  const items = row.entries.map(entry => entry.data);
+  if (jsonHash([listingId, 'ru', 'configuration', items]) !== row.revision) return;
+  return { ...row, items };
+}
+
+async function sourceVersion(tx: PoolClient, id: RuPilotTarget, updatedAt: string, observedAt: string) {
+  // JS dates truncate sub-millisecond precision. Require this exact comparison as well as BE's mapped proof.
+  const row = (await tx.query<{ valid: boolean; certified: boolean | null }>(`
+    WITH input AS MATERIALIZED (
+      SELECT CASE WHEN pg_input_is_valid($4::text,'timestamp with time zone')
+        THEN ($4::text)::timestamptz END AS source_at
+    )
+    SELECT input.source_at IS NOT NULL AS valid,
+      input.source_at=$3::timestamptz AND input.source_at<=$5::timestamptz
+      AND count(*) FILTER (WHERE h.locale IN ('en','zh') AND d.source_updated_at=input.source_at
+        AND CASE WHEN pg_input_is_valid(h.merged_payload->>'updatedAt','timestamp with time zone')
+          THEN (h.merged_payload->>'updatedAt')::timestamptz=input.source_at ELSE false END)=2
+      AND count(*) FILTER (WHERE h.locale='ru' AND
+        (d.source_updated_at IS NULL OR d.source_updated_at>input.source_at OR h.observed_at>=$5::timestamptz))=0 AS certified
+    FROM public.external_source_heads h JOIN public.external_source_documents d
+      ON (d.id,d.provider,d.source,d.external_id,d.kind,d.locale)=
+         (h.document_id,h.provider,h.source,h.external_id,h.kind,h.locale)
+    CROSS JOIN input
+    WHERE (h.provider,h.source,h.external_id,h.kind)=('chinacarapi',$1,$2,'detail')
+    GROUP BY input.source_at`,
+  [id.source,id.externalId,id.publishedSourceUpdatedAt,updatedAt,observedAt])).rows[0];
+  return row?.certified ? 'matched' : row?.valid === false ? 'source_unverified' : 'source_version_unverified';
+}
+
+async function retainOldRussianHead(tx: PoolClient, id: RuPilotTarget, reference: string) {
+  const heads = await tx.query<{ id: string; hash: string; response_hash: string | null }>(`
+    SELECT d.id,d.hash,d.response_hash FROM public.external_source_heads h JOIN public.external_source_documents d
+      ON (d.id,d.provider,d.source,d.external_id,d.kind,d.locale)=
+         (h.document_id,h.provider,h.source,h.external_id,h.kind,h.locale)
+    WHERE (h.provider,h.source,h.external_id,h.kind,h.locale)=('chinacarapi',$1,$2,'detail','ru')`,
+  [id.source,id.externalId]);
+  for (const head of heads.rows) {
+    await tx.query(`INSERT INTO public.external_source_document_refs(document_id,kind,reference)
+      VALUES($1,'pending',$2) ON CONFLICT DO NOTHING`, [head.id, reference]);
+    await protectSourceBlob(tx, head.hash, { kind: 'pending', reference });
+    if (head.response_hash) await protectSourceBlob(tx, head.response_hash, { kind: 'pending', reference });
+  }
+}
+
+// A pending archive reference is the restart witness for the public CAS, including
+// the safe projection-only case where the approved mapper forbids moving the RU head.
+function outcomePrefix(reference: string, responseSha256: string, observedAt: string) {
+  return `${reference}:outcome:${jsonHash([responseSha256,observedAt])}:`;
+}
+
+async function previousOutcome(tx: PoolClient, doc: SourceDocument, reference: string, before: string) {
+  const { identity, observedAt, rawResponse } = doc;
+  const prefix = outcomePrefix(reference,rawResponse!.hash,observedAt);
+  const result = await tx.query<{ reference: string }>(`
+    SELECT p.reference FROM public.external_source_documents d
+    JOIN public.external_source_responses r ON r.document_id=d.id
+    JOIN public.external_source_document_refs p ON p.document_id=d.id AND p.kind='pending'
+    WHERE (d.provider,d.source,d.external_id,d.kind,d.locale)=('chinacarapi',$1,$2,'detail','ru')
+      AND d.hash=$3 AND r.response_hash=$4
+      AND EXISTS(SELECT FROM public.external_source_blob_refs b
+        WHERE (b.hash,b.kind,b.reference)=($4,'pending',$5))
+      AND starts_with(p.reference,$6) LIMIT 2`,
+  [identity.source,identity.externalId,sourceDocumentHash(doc),rawResponse!.hash,reference,prefix]);
+  if (!result.rows.length) return;
+  const match = /^(published|unchanged|archive_only_unverified):([a-f0-9]{64}):([a-f0-9]{64}):([a-f0-9]{64}|-)$/u
+    .exec(result.rows[0]!.reference.slice(prefix.length));
+  if (result.rows.length !== 1 || !match || match[2] !== before ||
+    (match[1] === 'published') === (match[2] === match[3]) ||
+    (match[1] === 'published') === (match[4] === '-')) throw new Error('RU_PILOT_OUTCOME_BINDING');
+  return { externalId:identity.externalId,status:match[1] as Result['status'],
+    beforeRevision:before,afterRevision:match[3],recovered:true,
+    ...(match[4] !== '-' ? {preimageSha256:match[4]} : {}) };
+}
+
+async function writeConfiguration(tx: PoolClient, listingId: string, initial: NonNullable<Awaited<ReturnType<typeof config>>>,
+  proposed: readonly SourceConfigurationItem[]) {
+  const changed = initial.entries.flatMap(({ data, position }) => {
+    const next = proposed[position];
+    if (!next || next.id !== data.id) throw new Error('RU_PILOT_PROJECTION_SCOPE');
+    if (canonicalJson(data) === canonicalJson(next)) return [];
+    if (!scope.includes(data.id) || next.value.contentLocale !== 'ru') throw new Error('RU_PILOT_PROJECTION_SCOPE');
+    DisplayTextSchema.parse(next.name);
+    DisplayTextSchema.parse(next.value);
+    return [{ position, previous: data, next }];
+  });
+  if (proposed.length !== initial.total) throw new Error('RU_PILOT_PROJECTION_SCOPE');
+  const revision = jsonHash([listingId,'ru','configuration',proposed]);
+  if (changed.length === 0) return initial.revision;
+  const set = await tx.query(`
+    UPDATE public.external_source_segment_sets SET revision=$3
+    WHERE (listing_id,locale,kind)=($1,'ru','configuration') AND revision=$2 AND total=$4 AND revision<>$3`,
+  [listingId, initial.revision, revision, initial.total]);
+  const written = await tx.query(`
+    UPDATE public.external_source_segments AS p SET data=s."next"
+    FROM jsonb_to_recordset($2::jsonb) AS s(position integer,previous jsonb,"next" jsonb)
+    WHERE (p.listing_id,p.locale,p.kind,p.position)=($1,'ru','configuration',s.position)
+      AND p.data=s.previous AND p.data->>'id'=ANY($3::text[])
+    RETURNING p.position`, [listingId, JSON.stringify(changed), scope]);
+  if (set.rowCount !== 1 || written.rowCount !== changed.length) throw new Error('RU_PILOT_CONFIGURATION_CAS');
+  const published = await tx.query(`SELECT public.queue_public_catalog_metadata_change()
+    WHERE EXISTS(SELECT FROM public.external_catalog_filter WHERE listing_id=$1 AND active AND (locale_mask & 4)=4)`, [listingId]);
+  const external = await tx.query('UPDATE public.external_catalog_state SET revision=revision+1 WHERE id=1');
+  if (published.rowCount !== 1 || external.rowCount !== 1) throw new Error('RU_PILOT_PUBLICATION_CAS');
+  await tx.query('SET CONSTRAINTS ALL IMMEDIATE');
+  return revision;
+}
+
+class Yield extends Error {}
+
+async function applyOne(db: Database, beforeRequest: RuPilotTarget, row: Bulk['results'][number],
+  response: Response, reference: string, expiresAt: number,
+  assertWriteAuthority: (slackMs: number) => Promise<void>, lease: NativeLease): Promise<Result> {
+  const { externalId, source, listingId } = beforeRequest;
+  const result = (status: Result['status']): Result => ({ externalId, status });
+  const { observedAt, rawResponse } = response;
+  return db.transaction(async tx => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    await tx.query(settings);
+    // Native ticks lock this row before the formal writer. A new session can take
+    // the advisory lease but cannot advance the old fence until our transaction ends.
+    const fenced = await tx.query(`SELECT 1 FROM public.external_full_sync
+      WHERE id=1 AND worker_fence=$1::bigint FOR SHARE NOWAIT`,[lease.fence]);
+    if (fenced.rowCount !== 1) throw new Yield();
+    const backupClear = await physicalCleanupAllowed(tx);
+    const formal = backupClear && (await tx.query('SELECT pg_try_advisory_xact_lock(78291332) AS held')).rows[0]?.held;
+    const identityLock = formal && (await tx.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS held',
+      [`chinacarapi:${source}:${externalId}`])).rows[0]?.held;
+    const native = identityLock ? await nativeState(tx,lease) : undefined;
+    if (!native?.ready || Date.now() + 3000 >= expiresAt) throw new Yield();
+    const member = await tx.query(`SELECT 1 FROM public.external_full_members
+      WHERE (source,external_id)=($1,$2) FOR UPDATE NOWAIT`, [source,externalId]);
+    const listing = await tx.query(`SELECT 1 FROM public.external_listings
+      WHERE (id,provider,platform_id,external_id)=($1,'chinacarapi',$2,$3) FOR UPDATE NOWAIT`,
+    [listingId,source,externalId]);
+    if (typeof row.updatedAt !== 'string' || !exactTime.test(row.updatedAt) ||
+      !Number.isFinite(Date.parse(row.updatedAt)) || row.status !== 'active')
+      return result('source_unverified');
+    const identity = { provider: 'chinacarapi', source, externalId } as const;
+    const document: SourceDocument = { identity, kind:'detail', locale:'ru', observedAt,
+      sourceUpdatedAt:row.updatedAt, payload:row, rawResponse:{hash:rawResponse.hash} };
+    const recovered = await previousOutcome(tx,document,reference,beforeRequest.configurationRevision);
+    if (recovered) return recovered;
+    if (member.rowCount !== 1 || listing.rowCount !== 1) return result('identity_changed');
+    const current = target((await tx.query<TargetRow>(targetSql, [source,[externalId]])).rows[0]);
+    if (!eligible(current) || current.listingId !== listingId) return result('yield_to_native');
+    const { detailHeads, configurationRevision, ...stable } = current;
+    const { detailHeads: oldHeads, configurationRevision: oldConfig, ...oldStable } = beforeRequest;
+    if (canonicalJson(stable) !== canonicalJson(oldStable)) return result('yield_to_native');
+    const initial = await config(tx, listingId);
+    if (!initial || initial.revision !== configurationRevision) return result('yield_to_native');
+    if (detailHeads !== oldHeads || configurationRevision !== oldConfig) return result('yield_to_native');
+    const version = await sourceVersion(tx,current,row.updatedAt,observedAt);
+    if (version !== 'matched') return result(version);
+    const docs = await loadSourceDocuments(tx, identity);
+    const evaluation = planRussianRefresh({beforeRequest,current,currentConfiguration:initial.items,docs,
+      response:row,responseSha256:rawResponse.hash,observedAt});
+    if (evaluation.status !== 'projection_ready' && evaluation.status !== 'archive_only_unverified')
+      return result(evaluation.status);
+
+    // Keep the prior RU source document and raw evidence recoverable before advancing the head.
+    await retainOldRussianHead(tx,current,reference);
+    const [archived] = await archiveSourceDocuments(tx,[evaluation.doc],reference);
+    if (!archived) throw new Error('RU_PILOT_ARCHIVE_CAS');
+    let updated = initial.revision;
+    let preimageSha256: string | undefined;
+    let status:Result['status'] = 'archive_only_unverified';
+    if (evaluation.status === 'projection_ready') {
+      if (evaluation.canAdvanceHead) {
+        const saved = await persistSourceDocument(tx,evaluation.doc);
+        if (!saved.headChanged || saved.id !== archived.id) throw new Error('RU_PILOT_HEAD_CAS');
+      }
+      updated = await writeConfiguration(tx,listingId,initial,evaluation.items);
+      status = updated === initial.revision ? 'unchanged' : 'published';
+      if (status === 'published') {
+        const preimage = { listingId,locale:'ru',kind:'configuration',revision:initial.revision,
+          entries:initial.entries.filter(entry => scope.includes(entry.data.id)) };
+        preimageSha256 = jsonHash(preimage);
+        await persistSourceBlob(tx,preimageSha256,preimage);
+        await protectSourceBlob(tx,preimageSha256,{kind:'pending',reference});
+      }
+    }
+    await tx.query(`INSERT INTO public.external_source_document_refs(document_id,kind,reference)
+      VALUES($1,'pending',$2)`, [archived.id,
+      `${outcomePrefix(reference,rawResponse.hash,observedAt)}${status}:${initial.revision}:${updated}:${preimageSha256 ?? '-'}`]);
+    // Filesystem-only authority avoids acquiring a second pool client inside the transaction.
+    await assertWriteAuthority(0);
+    const end = await nativeState(tx,lease);
+    if (!end?.ready || end.binding !== native.binding || Date.now() >= expiresAt) throw new Yield();
+    // An IO-bound native check may span a host revocation; check once more directly before returning to COMMIT.
+    await assertWriteAuthority(0);
+    if (Date.now() >= expiresAt) throw new Yield();
+    return { ...result(status),beforeRevision:initial.revision,afterRevision:updated,
+      ...(preimageSha256 ? {preimageSha256} : {}) };
+  });
+}
+
+export async function applyRuPilot(input: {
+  db: Database;
+  plan: { source:Source; expiresAt:string; targets:readonly RuPilotTarget[] };
+  applyExpiresAt: string;
+  response: Response;
+  archiveReference: string;
+  assertWindow: () => Promise<void>;
+  assertWriteAuthority: (slackMs: number) => Promise<void>;
+  nativeLease: NativeLease;
+}) {
+  const { db, plan, applyExpiresAt, response, archiveReference, assertWindow, assertWriteAuthority, nativeLease } = input;
+  const { observedAt, rawResponse, results, notFound } = response;
+  const targets = new Map(plan.targets.map(item => [item.externalId, item]));
+  const found = new Map(results.map(item => [item.id, item]));
+  const missing = new Set(notFound);
+  const originalExpiresAt = Date.parse(plan.expiresAt);
+  const expiresAt = Date.parse(applyExpiresAt);
+  const validIds = [...results.map(item => item.id), ...notFound];
+  const recorded = JSON.parse(rawResponse.body) as Pick<Bulk,'results'|'notFound'>;
+  if (!/^ru-pilot:[a-z0-9-]{8,80}$/u.test(archiveReference) ||
+    !Number.isInteger(nativeLease?.pid) || nativeLease.pid < 1 || nativeLease.pid > 2_147_483_647 ||
+    typeof nativeLease.fence !== 'string' || !/^[1-9][0-9]{0,18}$/u.test(nativeLease.fence) ||
+    BigInt(nativeLease.fence) > 9_223_372_036_854_775_807n ||
+    !exactTime.test(plan.expiresAt) || !Number.isFinite(originalExpiresAt) ||
+    !exactTime.test(applyExpiresAt) || !Number.isFinite(expiresAt) ||
+    !exactTime.test(observedAt) || !Number.isFinite(Date.parse(observedAt)) || Date.parse(observedAt) >= originalExpiresAt ||
+    !digest.test(rawResponse.hash) || sha256(rawResponse.body) !== rawResponse.hash ||
+    canonicalJson(results) !== canonicalJson(recorded.results) || canonicalJson(notFound) !== canonicalJson(recorded.notFound) ||
+    !targets.size || targets.size > maxTargets || plan.targets.length !== targets.size ||
+    validIds.length !== targets.size || new Set(validIds).size !== targets.size ||
+    validIds.some(id => !targets.has(id) || !idPattern.test(id)) || results.some(item => item.source !== plan.source) ||
+    plan.targets.some(item => item.source !== plan.source || !uuid.test(item.listingId) || !eligible(item)))
+    throw new Error('RU_PILOT_RESPONSE_BINDING');
+
+  const completed: Result[] = [];
+  const finish = (status: 'complete'|'yield') => {
+    const counts: Partial<Record<Result['status'],number>> = {};
+    for (const item of completed) counts[item.status] = (counts[item.status] ?? 0) + 1;
+    return { status, results:completed, counts };
+  };
+  for (const target of plan.targets) {
+    if (Date.now() + 3500 >= expiresAt) return finish('yield');
+    await assertWindow();
+    await assertWriteAuthority(3500);
+    if (missing.has(target.externalId)) {
+      completed.push({externalId:target.externalId,status:'not_found'});
+      continue;
+    }
+    try {
+      completed.push(await applyOne(db,target,found.get(target.externalId)!,response,archiveReference,expiresAt,
+        assertWriteAuthority,nativeLease));
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      if (error instanceof Yield || code === '55P03' || code === '57014' || code === '25P04') return finish('yield');
+      throw error;
+    }
+  }
+  return finish('complete');
+}

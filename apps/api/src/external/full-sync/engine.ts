@@ -107,6 +107,20 @@ export class FullSyncWorker{
   this.fence=String(state.worker_fence);this.reportOwed=state.last_error_code===detailMaterializationTimeout;return true;}
  async close(){if(this.lock){try{await this.lock.query('SELECT pg_advisory_unlock(78291333)');}finally{this.lock.release();this.lock=null;}}}
  private async alive(){if(!this.lock||this.lost)throw new FullSyncError('SYNC_LEASE_LOST');await this.lock.query('SELECT 1');}
+ /** Prove that the connection acquired by this process still holds the native lease. */
+ async verifyRuPilotLease():Promise<{pid:number;fence:string}>{
+  const connection=this.lock,fence=this.fence;
+  if(!connection||this.lost||!fence)throw new FullSyncError('SYNC_LEASE_LOST');
+  const {rows:[lease]}=await connection.query<{pid:number;fence:string}>(`
+   SELECT pg_backend_pid() AS pid,worker_fence::text AS fence
+   FROM public.external_full_sync WHERE id=1 AND worker_fence=$1::bigint
+     AND EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=78291333 AND classid=0
+       AND objsubid=1 AND mode='ExclusiveLock' AND granted AND pid=pg_backend_pid()
+       AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))`,[fence]);
+  if(!lease||lease.fence!==fence||this.lost||this.lock!==connection||this.fence!==fence)
+   throw new FullSyncError('SYNC_LEASE_LOST');
+  return lease;
+ }
  private async transaction<T>(work:(tx:PoolClient)=>Promise<T>,onBackend?:(pid:number)=>void):Promise<T>{
   await this.alive();return this.db.transaction(async tx=>{
    const {worker_fence, pid}=(await tx.query<{worker_fence:string;pid?:number}>(
