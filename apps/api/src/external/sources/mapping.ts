@@ -1,3 +1,4 @@
+import { supplierTechnicalEnum } from '../../vehicles/configuration-technical-facts.js';
 import type { ExternalUpsertCandidate } from '@hd/contracts/admin';
 import type { DisplayText, Locale } from '@hd/contracts/public';
 import { adaptChinaCarSample } from '../china-car-sample.js';
@@ -116,17 +117,91 @@ export function adaptSourceDocuments(documents:SourceDocument[],revision:number,
   }
   const photos=allPhotos(base);
   const fullConfiguration={} as Record<Locale,SourceConfigurationItem[]>;
-  for(const locale of ['zh','en','ru'] as const){const localized=captures[locale];const matching=localized&&matchingFacts(base,localized);
-    const localizedRow=matching?object(mergePresent(base,localized)):structuredClone(base);const localizedSpecs=latest('specs',locale);if(localizedSpecs){const sheet=object(localizedSpecs.payload);if(sheet.trimId!==undefined&&String(sheet.trimId)!==String(object(base.trim).id))throw new Error('Shared trim identity differs.');localizedRow.specs=mergePresent(localizedRow.specs,sheet.summary??sheet.specs??sheet);if(sheet.equipment!==undefined)localizedRow.equipment=sheet.equipment;localizedRow.specSections=sheet.sections;}if(unknownSeats)suppressSeats(localizedRow);fullConfiguration[locale]=configuration(localizedRow,locale,disputed);}
+  for(const locale of ['zh','en','ru'] as const){
+    const localized=captures[locale];
+    const matching=localized&&matchingFacts(base,localized);
+    const localizedRow=matching?object(mergePresent(base,localized)):structuredClone(base);
+    if(locale==='ru'&&!matching&&localized&&base.transmission==='Automatic'&&
+      text(localized.transmission)?.trim().toLowerCase()==='автомат'&&
+      matchingFacts(base,localized,'Automatic')&&gearboxDetailsAgree(base,localized)){
+      // This abbreviation proves no other localized configuration claims.
+      overlayVerifiedRussianSpecs(object(localizedRow.specs),object(localized.specs));
+    }
+    const localizedSpecs=latest('specs',locale);
+    if(localizedSpecs){
+      const sheet=object(localizedSpecs.payload);
+      if(sheet.trimId!==undefined&&String(sheet.trimId)!==String(object(base.trim).id))throw new Error('Shared trim identity differs.');
+      localizedRow.specs=mergePresent(localizedRow.specs,sheet.summary??sheet.specs??sheet);
+      if(sheet.equipment!==undefined)localizedRow.equipment=sheet.equipment;
+      localizedRow.specSections=sheet.sections;
+    }
+    if(unknownSeats)suppressSeats(localizedRow);
+    fullConfiguration[locale]=configuration(localizedRow,locale,disputed);
+  }
   // The legacy detail preview uses the same whitelist; complete entries remain in the paginated projection.
   candidate.specifications=fullConfiguration.en.slice(0,500).map(item=>({name:{text:item.name.text!,contentLocale:item.name.contentLocale!},value:{text:item.value.text!,contentLocale:item.value.contentLocale!}}));
   candidate.images=photos.items.slice(0,30);
   return {candidate,fullPhotos:photos.items,fullConfiguration,duplicateOf:text(csv.duplicate_of)??text(base.duplicate_of),rejectedPhotos:photos.rejected,evidence:projectVehicleEvidence(documents)};
 }
 
-function matchingFacts(base:ObjectValue,localized:ObjectValue){
- const signature=(row:ObjectValue)=>{
+function normalizedSpecLabel(value:unknown){
+ return text(value)?.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
+}
+
+function technicalSpecKind(key:'transmissionType'|'driveType',label:string){
+ return supplierTechnicalEnum(key,label,'en')??supplierTechnicalEnum(key,label,'ru')??supplierTechnicalEnum(key,label,'zh');
+}
+
+function transmissionKind(value:unknown){
+ const label=normalizedSpecLabel(value);
+ if(!label)return null;
+ if(/^(?:wet dual[- ]clutch transmission(?: \(dct\))?|湿式双离合(?:变速箱)?(?:\s*\(dct\))?|робот с двойным мокрым сцеплением(?: \(dct\))?)$/u.test(label))return 'wet-dct';
+ if(/^(?:dry dual[- ]clutch transmission(?: \(dct\))?|干式双离合(?:变速箱)?(?:\s*\(dct\))?|робот с двойным сухим сцеплением(?: \(dct\))?)$/u.test(label))return 'dry-dct';
+ return technicalSpecKind('transmissionType',label);
+}
+
+function driveKind(value:unknown){
+ const label=normalizedSpecLabel(value);
+ if(!label)return null;
+ if(label==='front-wheel drive (fwd)'||label==='передний (fwd)')return 'fwd';
+ return technicalSpecKind('driveType',label);
+}
+
+function chinaEmissionLevel(value:unknown){
+ const label=normalizedSpecLabel(value);
+ const code=label&&/^(?:china |китай |国 ?)(vi|iv|v|iii|ii|i|[1-6])$/u.exec(label)?.[1];
+ if(!code)return null;
+ return /^[1-6]$/u.test(code)?Number(code):['i','ii','iii','iv','v','vi'].indexOf(code)+1;
+}
+
+function overlayVerifiedRussianSpecs(base:ObjectValue,localized:ObjectValue){
+ const fields={transmissionType:transmissionKind,driveType:driveKind,emissionStandard:chinaEmissionLevel};
+ for(const [field,canonical] of Object.entries(fields)){
+  const expected=canonical(base[field]);
+  if(expected!==null&&expected===canonical(localized[field]))base[field]=localized[field];
+ }
+}
+
+function gearCount(value:unknown){
+ const count=number(typeof value==='string'?value.trim():value);
+ return count!==null&&Number.isSafeInteger(count)&&count>0?count:null;
+}
+
+function gearboxDetailsAgree(base:ObjectValue,localized:ObjectValue){
+ const a=object(base.specs),b=object(localized.specs);
+ // Missing fields inherit from the base. Replacing a field requires a proven match.
+ const same=(left:unknown,right:unknown,canonical:(value:unknown)=>string|number|null)=>{
+  if(right===undefined||left===right)return true;
+  const expected=canonical(left);
+  return expected!==null&&expected===canonical(right);
+ };
+ return same(a.transmissionType,b.transmissionType,transmissionKind)&&same(a.gears,b.gears,gearCount);
+}
+
+function matchingFacts(base:ObjectValue,localized:ObjectValue,localizedTransmission=localized.transmission){
+ const signature=(row:ObjectValue,transmission:unknown)=>{
   const specs=object(row.specs),ev=object(specs.ev);
-  return [row.source,row.id,row.updatedAt,row.status,object(row.make).id,object(row.model).id,object(row.trim).id,row.modelYear,row.firstRegistration,row.manufactureDate,row.mileageKm,object(row.price).cny,row.fuel,row.transmission,row.powerKw,specs.displacementCc,specs.powerKw,specs.energyType,ev.rangeKm,ev.batteryKwh];
- };return jsonHash(signature(base))===jsonHash(signature(localized));
+  return [row.source,row.id,row.updatedAt,row.status,object(row.make).id,object(row.model).id,object(row.trim).id,row.modelYear,row.firstRegistration,row.manufactureDate,row.mileageKm,object(row.price).cny,row.fuel,transmission,row.powerKw,specs.displacementCc,specs.powerKw,specs.energyType,ev.rangeKm,ev.batteryKwh];
+ };
+ return jsonHash(signature(base,base.transmission))===jsonHash(signature(localized,localizedTransmission));
 }
