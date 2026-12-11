@@ -11,12 +11,13 @@ import type {FullSyncWorker} from './engine.js';
 import {checkBulkQuota,syncAccount} from './quota.js';
 import {FullSyncError,LIMITS,type Bulk,type Source} from './types.js';
 import type {RuPilotTarget} from './ru-pilot-apply.js';
+import type {CampaignVerification} from './ru-campaign-broker.js';
 
 type Plan = {
   schemaVersion:1;
   runId:string;
   release:string;
-  source:'che168';
+  source:Source;
   expiresAt:string;
   targets:RuPilotTarget[];
 };
@@ -31,6 +32,7 @@ type ApplyInput = {
   assertWriteAuthority:(slackMs:number)=>Promise<void>;
   archiveReference:string;
   nativeLease:RuPilotLeaseProof;
+  scope?:'complete';
 };
 type ApplyResult = {
   status:'complete'|'yield';
@@ -45,13 +47,23 @@ type Options = {
   controlRoot:string;
   readTargets:(db:Database,source:Source,ids:string[])=>Promise<readonly RuPilotTarget[]>;
   apply:(input:ApplyInput)=>Promise<ApplyResult>;
+  campaign?:{
+    resultName:string;
+    assertAuthority:(slackMs:number,sending:boolean,binding?:{initialSha256:string;responseSha256:string;intentSha256:string;explicitArchive?:boolean})=>
+      Promise<{expiresAt:string;sha256:string}>;
+    readTargets:Options['readTargets'];
+    claimSend:(intentSha256:string,initialAllowSha256:string,requestedCount:number)=>Promise<void>;
+    verifySend:(intentSha256:string,initialAllowSha256:string,requestedCount:number)=>Promise<CampaignVerification>;
+    recordTerminal:(result:Buffer,guard:()=>Promise<void>)=>Promise<void>;
+    verifyTerminal:(result:Buffer)=>Promise<void>;
+  };
 };
 type Intent = {
   schemaVersion:1;
   runId:string;
   release:string;
   planSha256:string;
-  source:'che168';
+  source:Source;
   locale:'ru';
   requestedIdsSha256:string;
   requestedCount:number;
@@ -62,8 +74,8 @@ type ResponseHeader = {schemaVersion:1;intentSha256:string;observedAt:string;bod
 type GrantMode = 'initial'|'archive-only';
 type ApplyAuthorization = {expiresAt:string;resumeSha256?:string};
 
-const archiveRoot='/private/full-sync';
-const root=archiveRoot+'/ru-refresh-pilot';
+export const archiveRoot='/private/full-sync';
+const pilotRoot=archiveRoot+'/ru-refresh-pilot';
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const digest=/^[a-f0-9]{64}$/;
 const revision=/^[a-f0-9]{40}$/;
@@ -75,7 +87,7 @@ const maximumPlanBytes=65536;
 const sendSlackMs=35000;
 const applySlackMs=3500;
 const maximumResponseBytes=LIMITS.bodyBytes+4097;
-const errorCode=(error:unknown)=>error instanceof FullSyncError && /^(?:SYNC|RU_PILOT)_[A-Z0-9_]{1,48}$/.test(error.code)
+const errorCode=(error:unknown)=>error instanceof FullSyncError && /^(?:SYNC|RU_PILOT|RU_CAMPAIGN)_[A-Z0-9_]{1,48}$/.test(error.code)
   ? error.code : 'RU_PILOT_UNCERTAIN';
 const errno=(error:unknown)=>(error as NodeJS.ErrnoException | null)?.code;
 function requirePilot(condition:unknown,code:string):asserts condition{
@@ -93,6 +105,7 @@ function parse(bytes:Buffer):unknown{
   catch{throw new FullSyncError('RU_PILOT_INVALID_FILE');}
 }
 
+export function ruPrivateFiles(root:string){
 async function verifyRoot(){
   try{
     const [parent,dir,actual]=await Promise.all([lstat(archiveRoot),lstat(root),realpath(root)]);
@@ -146,16 +159,20 @@ async function durableFile(name:string,data:Buffer){
   }
 }
 const durableJson=(name:string,value:unknown)=>durableFile(name,Buffer.from(JSON.stringify(value)+'\n'));
+return {verifyRoot,readPrivate,durableFile,durableJson};
 
-function readPlan(bytes:Buffer):Plan{
+}
+type Files=ReturnType<typeof ruPrivateFiles>;
+
+function readPlan(bytes:Buffer,complete:boolean):Plan{
   const value=parse(bytes);
   requirePilot(record(value) && value.schemaVersion===1 && typeof value.runId==='string' && runPattern.test(value.runId) &&
     typeof value.release==='string' && revision.test(value.release) && value.release===process.env.HD_RELEASE_ID &&
-    value.source==='che168' && Number.isFinite(utc(value.expiresAt)) &&
+    (value.source==='che168' || complete && value.source==='dongchedi') && Number.isFinite(utc(value.expiresAt)) &&
     Array.isArray(value.targets) && value.targets.length>0 && value.targets.length<=16,'RU_PILOT_PLAN');
   const seenIds=new Set(), seenListings=new Set(), seenCanonical=new Set();
   for(const item of value.targets){
-    requirePilot(record(item) && item.source==='che168' && typeof item.externalId==='string' && sourceId.test(item.externalId) &&
+    requirePilot(record(item) && item.source===value.source && typeof item.externalId==='string' && sourceId.test(item.externalId) &&
       typeof item.listingId==='string' && uuid.test(item.listingId) && typeof item.canonicalId==='string' &&
       item.canonicalId.length>0 && item.canonicalId.length<=256 && item.activeRepresentative===true &&
       item.blockedByNativeWork===false && item.overridden===false && typeof item.configurationRevision==='string' &&
@@ -168,7 +185,7 @@ function readPlan(bytes:Buffer):Plan{
   }
   return value as unknown as Plan;
 }
-async function validateAllow(plan:Plan,planSha256:string,mode:GrantMode,slackMs:number,expiresAt=plan.expiresAt){
+async function validateAllow({readPrivate}:Files,plan:Plan,planSha256:string,mode:GrantMode,slackMs:number,expiresAt=plan.expiresAt){
   const bytes=await readPrivate('allow.json',4096,{hostOwned:true});
   const allow=bytes && parse(bytes);
   const now=Date.now();
@@ -217,7 +234,7 @@ async function assertOwnLease(options:Options,expected?:RuPilotLeaseProof){
     (!expected || proof.pid===expected.pid && proof.fence===expected.fence),'RU_PILOT_LEASE_YIELD');
   return proof;
 }
-async function assertNative(options:Options,plan:Plan,sending:boolean,expected?:RuPilotLeaseProof){
+async function assertNative(options:Options,plan:Plan,sending:boolean,expected?:RuPilotLeaseProof,quotaAlreadyReserved=false){
   const lease=await assertOwnLease(options,expected);
   await options.db.transaction(async tx=>{
     await tx.query("SET LOCAL statement_timeout='1200ms'; SET LOCAL lock_timeout='150ms'; SET LOCAL transaction_timeout='3s'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL enable_seqscan=off");
@@ -228,9 +245,9 @@ async function assertNative(options:Options,plan:Plan,sending:boolean,expected?:
     requirePilot(row.rate_ready===true,'RU_PILOT_BACKOFF_YIELD');
     const account=syncAccount(row.account,row.server_now);
     requirePilot(account.product==='chinacarapi' && account.plan==='business' &&
-      account.dailyLimit===null && account.remainingToday===null,'RU_PILOT_ACCOUNT_BUDGET');
+      (options.campaign || account.dailyLimit===null && account.remainingToday===null),'RU_PILOT_ACCOUNT_BUDGET');
     // This is only a read-side check. The reused native client independently reserves quota once.
-    checkBulkQuota({account,checkedAt:row.account_checked_at,day:row.quota_day,used:row.bulk_ids,
+    if(!quotaAlreadyReserved)checkBulkQuota({account,checkedAt:row.account_checked_at,day:row.quota_day,used:row.bulk_ids,
       reservedSinceCheck:row.account_reserved_ids,requested:plan.targets.length,source:plan.source},row.server_now);
   });
   return lease;
@@ -238,7 +255,7 @@ async function assertNative(options:Options,plan:Plan,sending:boolean,expected?:
 function verifyIntent(bytes:Buffer,plan:Plan,planSha256:string,ids:string[]):Intent{
   const value=parse(bytes);
   requirePilot(record(value) && value.schemaVersion===1 && value.runId===plan.runId && value.release===plan.release &&
-    value.planSha256===planSha256 && value.source==='che168' && value.locale==='ru' &&
+    value.planSha256===planSha256 && value.source===plan.source && value.locale==='ru' &&
     value.requestedIdsSha256===jsonHash(ids) && value.requestedCount===ids.length && Number.isFinite(utc(value.createdAt)) &&
     typeof value.initialAllowSha256==='string' && digest.test(value.initialAllowSha256),
     'RU_PILOT_INTENT_DRIFT');
@@ -255,7 +272,7 @@ function responseHeader(bytes:Buffer,intentSha256:string){
   'RU_PILOT_RESPONSE_DRIFT');
   return {header:header as unknown as ResponseHeader,bodyOffset:newline+1};
 }
-function rawResponse(bytes:Buffer,intentSha256:string,ids:string[]):ArchivedResponse{
+function rawResponse(bytes:Buffer,intentSha256:string,ids:string[],source:Source):ArchivedResponse{
   const {header,bodyOffset}=responseHeader(bytes,intentSha256);
   const body=bytes.subarray(bodyOffset);
   requirePilot(header.bytes===body.length && header.bodySha256===sha(body),'RU_PILOT_RESPONSE_DRIFT');
@@ -265,7 +282,7 @@ function rawResponse(bytes:Buffer,intentSha256:string,ids:string[]):ArchivedResp
   const seen=new Set<string>();
   const want=new Set(ids);
   for(const item of payload.results){
-    requirePilot(record(item) && item.source==='che168' && typeof item.id==='string' &&
+    requirePilot(record(item) && item.source===source && typeof item.id==='string' &&
       want.has(item.id) && !seen.has(item.id),'RU_PILOT_RESPONSE_IDENTITY');
     seen.add(item.id);
   }
@@ -276,7 +293,7 @@ function rawResponse(bytes:Buffer,intentSha256:string,ids:string[]):ArchivedResp
   return {results:payload.results as Bulk['results'],notFound:payload.notFound as string[],
     rawResponse:{hash:header.bodySha256,body:body.toString('utf8')},observedAt:header.observedAt};
 }
-async function receive(options:Options,plan:Plan,ids:string[],intentSha256:string){
+async function receive(options:Options,{durableFile}:Files,plan:Plan,ids:string[],intentSha256:string){
   const pipe=options.client.bulk(plan.source,ids,'ru',{splitOnFailure:false});
   try{
     const first=await pipe.next();
@@ -287,7 +304,7 @@ async function receive(options:Options,plan:Plan,ids:string[],intentSha256:strin
       bodySha256:first.value.rawResponse.hash,bytes:body.length,
     };
     const combined=Buffer.concat([Buffer.from(JSON.stringify(header)+'\n'),body]);
-    rawResponse(combined,intentSha256,ids);
+    rawResponse(combined,intentSha256,ids,plan.source);
     await durableFile('response.raw',combined);
   }finally{
     // This exact native call has one batch and no splits. Advancing it is unnecessary.
@@ -309,12 +326,17 @@ async function persistResponse(options:Options,response:ArchivedResponse,referen
 }
 
 export function createRuPilot(options:Options){
-  const {db,worker,client,directory,controlRoot}=options;
-  requirePilot(controlRoot===root && directory===archiveRoot && worker.directory===directory &&
+  const {db,worker,client,directory,controlRoot,campaign}=options;
+  const files=ruPrivateFiles(controlRoot);
+  const {verifyRoot,readPrivate,durableJson}=files;
+  requirePilot((campaign ? /^\/private\/full-sync\/ru-refresh-campaign\/batch-[0-9]{6}$/u.test(controlRoot) :
+    controlRoot===pilotRoot) && directory===archiveRoot && worker.directory===directory &&
     worker.db===db && worker.client===client,'RU_PILOT_NATIVE_PROCESS');
+  const resultName=campaign?.resultName??'result.json';
+  requirePilot(resultName==='result.json'||/^result\.recovery-[0-9a-f]{24}\.json$/u.test(resultName),'RU_PILOT_RESULT_DRIFT');
   let running=false;
   let finished=false;
-  let requestCheck:(()=>Promise<void>)|undefined;
+  let requestCheck:((quotaAlreadyReserved?:boolean)=>Promise<void>)|undefined;
   async function afterTick():Promise<void>{
     if(running || finished)return;
     running=true;
@@ -322,16 +344,34 @@ export function createRuPilot(options:Options){
       if(!await verifyRoot())return;
       const bytes=await readPrivate('plan.json',maximumPlanBytes);
       if(!bytes)return;
-      const plan=readPlan(bytes);
+      const plan=readPlan(bytes,!!campaign);
       const planSha256=sha(bytes);
       const ids=plan.targets.map(target=>target.externalId);
+      const authorizeSend=async(slackMs:number)=>{
+        if(campaign){
+          const grant=await campaign.assertAuthority(slackMs,true);
+          requirePilot(utc(plan.expiresAt)>Date.now()+slackMs,'RU_PILOT_HOST_YIELD');
+          return grant;
+        }
+        return validateAllow(files,plan,planSha256,'initial',slackMs);
+      };
       const previous=await readPrivate('intent.json',4096);
-      const result=await readPrivate('result.json',8192);
+      const result=await readPrivate(resultName,campaign?65536:8192);
       if(result){
         const saved=parse(result);
         requirePilot(record(saved) && saved.runId===plan.runId && saved.planSha256===planSha256 &&
           saved.status==='complete' && previous,'RU_PILOT_RESULT_DRIFT');
-        verifyIntent(previous,plan,planSha256,ids);
+        const sealed=verifyIntent(previous,plan,planSha256,ids);
+        if(campaign){
+          const proof=await campaign.verifySend(sha(previous),sealed.initialAllowSha256,ids.length);
+          requirePilot(proof.status==='verified','RU_CAMPAIGN_NO_SEND_CONFLICT');
+          await campaign.verifyTerminal(result);
+        }
+        finished=true;
+        return;
+      }
+      if(campaign&&await readPrivate('stale-before-send.json',4096)){
+        requirePilot(!previous,'RU_CAMPAIGN_STALE_BINDING');
         finished=true;
         return;
       }
@@ -340,16 +380,21 @@ export function createRuPilot(options:Options){
         requirePilot(!await readPrivate('response.raw',maximumResponseBytes,{prefix:1}),'RU_PILOT_ORPHAN_RESPONSE');
         requirePilot(!await readPrivate('resume.json',4096,{hostOwned:true}) &&
           !await readPrivate('uncertain.json',4096),'RU_PILOT_ORPHAN_RESUME');
-        await validateAllow(plan,planSha256,'initial',sendSlackMs);
+        await authorizeSend(sendSlackMs);
         const sendingLease=await assertNative(options,plan,true);
         await worker.heavy();
-        const current=await options.readTargets(db,plan.source,ids);
+        const current=await (campaign?.readTargets??options.readTargets)(db,plan.source,ids);
         const byId=new Map(current.map(target=>[target.externalId,target]));
-        requirePilot(current.length===ids.length && byId.size===ids.length &&
-          plan.targets.every(target=>byId.has(target.externalId) && jsonHash(target)===jsonHash(byId.get(target.externalId))),
-        'RU_PILOT_TARGET_DRIFT');
+        const drifted=plan.targets.filter(target=>!byId.has(target.externalId) || jsonHash(target)!==jsonHash(byId.get(target.externalId)));
+        if(campaign&&drifted.length){
+          await durableJson('stale-before-send.json',{schemaVersion:1,runId:plan.runId,planSha256,
+            externalIds:drifted.map(target=>target.externalId)});
+          finished=true;
+          return;
+        }
+        requirePilot(current.length===ids.length && byId.size===ids.length && drifted.length===0,'RU_PILOT_TARGET_DRIFT');
         await assertNative(options,plan,true,sendingLease);
-        const initial=await validateAllow(plan,planSha256,'initial',sendSlackMs);
+        const initial=await authorizeSend(sendSlackMs);
         const entry:Intent={schemaVersion:1,runId:plan.runId,release:plan.release,planSha256,source:plan.source,locale:'ru',
           requestedCount:ids.length,requestedIdsSha256:jsonHash(ids),createdAt:new Date().toISOString(),
           initialAllowSha256:initial.sha256};
@@ -359,13 +404,19 @@ export function createRuPilot(options:Options){
         verifyIntent(intent,plan,planSha256,ids);
         // If the grant expired during durable publication, the sealed intent stays uncertain and is never retried.
         try{
-          requestCheck=async()=>{
-            await assertNative(options,plan,true,sendingLease);
-            const grant=await validateAllow(plan,planSha256,'initial',sendSlackMs);
+          requestCheck=async(quotaAlreadyReserved=false)=>{
+            await assertNative(options,plan,true,sendingLease,quotaAlreadyReserved);
+            const grant=await authorizeSend(sendSlackMs);
             requirePilot(grant.sha256===initial.sha256,'RU_PILOT_HOST_YIELD');
           };
           await requestCheck();
-          await receive(options,plan,ids,sha(intent));
+          if(campaign){
+            await campaign.claimSend(sha(intent),initial.sha256,ids.length);
+            // If the window changed while the separately stored claim committed,
+            // preserve uncertainty and never hand out another attempt automatically.
+            await requestCheck();
+          }
+          await receive(options,files,plan,ids,sha(intent));
         }catch(error){
           await durableJson('uncertain.json',{schemaVersion:1,runId:plan.runId,planSha256,
             intendedRequests:1,requestedCount:ids.length,reason:errorCode(error),status:'reconcile-no-resend'});
@@ -377,7 +428,13 @@ export function createRuPilot(options:Options){
       }
       const sealedIntent=verifyIntent(intent,plan,planSha256,ids);
       const intentSha256=sha(intent);
+      const issue=await campaign?.verifySend(intentSha256,sealedIntent.initialAllowSha256,ids.length);
       const prefix=await readPrivate('response.raw',maximumResponseBytes,{prefix:4097});
+      if(issue?.status==='confirmed-not-sent'){
+        requirePilot(!prefix,'RU_CAMPAIGN_NO_SEND_CONFLICT');
+        finished=true;
+        return;
+      }
       if(!prefix){
         if(!await readPrivate('uncertain.json',4096)){
           await durableJson('uncertain.json',{schemaVersion:1,runId:plan.runId,planSha256,
@@ -389,27 +446,40 @@ export function createRuPilot(options:Options){
       const {header}=responseHeader(prefix,intentSha256);
       requirePilot(utc(header.observedAt)>=utc(sealedIntent.createdAt) && utc(header.observedAt)<utc(plan.expiresAt),
         'RU_PILOT_RESPONSE_TIME');
-      const resumeFile=await readPrivate('resume.json',4096,{hostOwned:true});
       let authorization:ApplyAuthorization;
-      if(resumeFile){
-        authorization=validateResume(resumeFile,plan,planSha256,header,applySlackMs);
+      let assertAuthorized:(slackMs:number)=>Promise<void>;
+      if(campaign){
+        const binding={initialSha256:sealedIntent.initialAllowSha256,responseSha256:header.bodySha256,intentSha256,
+          explicitArchive:!!await readPrivate('uncertain.json',4096)};
+        const grant=await campaign.assertAuthority(applySlackMs,false,binding);
+        authorization={expiresAt:grant.expiresAt,
+          ...(grant.sha256!==sealedIntent.initialAllowSha256?{resumeSha256:grant.sha256}:{})};
+        assertAuthorized=async(slackMs:number)=>{
+          const current=await campaign.assertAuthority(slackMs,false,binding);
+          requirePilot(current.sha256===grant.sha256&&utc(authorization.expiresAt)>Date.now()+slackMs,'RU_PILOT_RESUME_YIELD');
+        };
       }else{
-        const grant=await validateAllow(plan,planSha256,'initial',applySlackMs);
-        requirePilot(grant.sha256===sealedIntent.initialAllowSha256,'RU_PILOT_RESUME_YIELD');
-        authorization={expiresAt:utc(grant.expiresAt)<utc(plan.expiresAt)?grant.expiresAt:plan.expiresAt};
-      }
-      const assertAuthorized=async(slackMs:number)=>{
-        const resume=await readPrivate('resume.json',4096,{hostOwned:true});
-        if(authorization.resumeSha256){
-          const current=validateResume(resume,plan,planSha256,header,slackMs);
-          requirePilot(current.resumeSha256===authorization.resumeSha256,'RU_PILOT_RESUME_YIELD');
-          await validateAllow(plan,planSha256,'archive-only',slackMs,authorization.expiresAt);
+        const resumeFile=await readPrivate('resume.json',4096,{hostOwned:true});
+        if(resumeFile){
+          authorization=validateResume(resumeFile,plan,planSha256,header,applySlackMs);
         }else{
-          requirePilot(!resume,'RU_PILOT_RESUME_YIELD');
-          const grant=await validateAllow(plan,planSha256,'initial',slackMs,authorization.expiresAt);
+          const grant=await validateAllow(files,plan,planSha256,'initial',applySlackMs);
           requirePilot(grant.sha256===sealedIntent.initialAllowSha256,'RU_PILOT_RESUME_YIELD');
+          authorization={expiresAt:utc(grant.expiresAt)<utc(plan.expiresAt)?grant.expiresAt:plan.expiresAt};
         }
-      };
+        assertAuthorized=async(slackMs:number)=>{
+          const resume=await readPrivate('resume.json',4096,{hostOwned:true});
+          if(authorization.resumeSha256){
+            const current=validateResume(resume,plan,planSha256,header,slackMs);
+            requirePilot(current.resumeSha256===authorization.resumeSha256,'RU_PILOT_RESUME_YIELD');
+            await validateAllow(files,plan,planSha256,'archive-only',slackMs,authorization.expiresAt);
+          }else{
+            requirePilot(!resume,'RU_PILOT_RESUME_YIELD');
+            const grant=await validateAllow(files,plan,planSha256,'initial',slackMs,authorization.expiresAt);
+            requirePilot(grant.sha256===sealedIntent.initialAllowSha256,'RU_PILOT_RESUME_YIELD');
+          }
+        };
+      }
       await assertAuthorized(applySlackMs);
       const nativeLease=await assertNative(options,plan,false);
       const assertWindow=async()=>{
@@ -420,24 +490,29 @@ export function createRuPilot(options:Options){
       await assertAuthorized(applySlackMs);
       const saved=await readPrivate('response.raw',maximumResponseBytes);
       requirePilot(saved,'RU_PILOT_RESPONSE_DRIFT');
-      const response=rawResponse(saved,intentSha256,ids);
+      const response=rawResponse(saved,intentSha256,ids,plan.source);
       requirePilot(response.rawResponse.hash===header.bodySha256 && response.observedAt===header.observedAt,
         'RU_PILOT_RESPONSE_DRIFT');
       const archiveReference='ru-pilot:'+plan.runId;
       await persistResponse(options,response,archiveReference,assertAuthorized,nativeLease);
       const applied=await options.apply({db,plan,applyExpiresAt:authorization.expiresAt,response,assertWindow,
-        assertWriteAuthority:assertAuthorized,archiveReference,nativeLease});
+        assertWriteAuthority:assertAuthorized,archiveReference,nativeLease,...(campaign ? {scope:'complete'} as const : {})});
       if(applied.status==='yield')return;
       requirePilot(applied.status==='complete' && applied.results.length===ids.length &&
         Object.entries(applied.counts).length<=24 && Object.entries(applied.counts).every(([key,count])=>
           /^[a-z][a-zA-Z0-9_]{0,47}$/.test(key) && Number.isSafeInteger(count) && count>=0 && count<=ids.length),
       'RU_PILOT_APPLY_RECEIPT');
-      await durableJson('result.json',{schemaVersion:1,runId:plan.runId,planSha256,source:plan.source,locale:'ru',
+      const resultBody={schemaVersion:1,runId:plan.runId,planSha256,source:plan.source,locale:'ru',
         status:'complete',supplierRequests:1,reservedIds:ids.length,requestedCount:ids.length,returnedCount:response.results.length,
         notFoundCount:response.notFound.length,responseSha256:response.rawResponse.hash,responseBytes:Buffer.byteLength(response.rawResponse.body),
         intentAt:sealedIntent.createdAt,responseObservedAt:response.observedAt,archiveResume:!!authorization.resumeSha256,
         intentToResponseMs:utc(response.observedAt)-utc(sealedIntent.createdAt),
-        finishedAt:new Date().toISOString(),counts:applied.counts});
+        finishedAt:new Date().toISOString(),counts:applied.counts,...(campaign ? {results:applied.results} : {})};
+      if(campaign){
+        const resultBytes=Buffer.from(JSON.stringify(resultBody)+'\n');
+        await campaign.recordTerminal(resultBytes,()=>assertAuthorized(applySlackMs));
+        await files.durableFile(resultName,resultBytes);
+      }else await durableJson('result.json',resultBody);
       finished=true;
     }catch(error){
       const code=error instanceof FullSyncError ? error.code : null;
@@ -449,5 +524,5 @@ export function createRuPilot(options:Options){
       running=false;
     }
   }
-  return Object.assign(afterTick,{beforeVendorRequest:async()=>{await requestCheck?.();}});
+  return Object.assign(afterTick,{beforeVendorRequest:async()=>{await requestCheck?.(!!campaign);}});
 }

@@ -155,10 +155,19 @@ async function main(){
    if(!await worker.acquire()){process.exitCode=75;return;}
 
    const russianPilotRoot=env.FULL_SYNC_RU_PILOT_ROOT;
-   if(command==='serve'&&russianPilotRoot){
+   const russianCampaignRoot=env.FULL_SYNC_RU_CAMPAIGN_ROOT;
+   if(command==='serve'&&(russianPilotRoot||russianCampaignRoot)){
     try{
-     const [{createRuPilot},{applyRuPilot,readRuPilotTargets}]=await Promise.all([import('./ru-pilot-hook.js'),import('./ru-pilot-apply.js')]);
-     afterRussianPilotTick=createRuPilot({db,client,worker,directory,controlRoot:russianPilotRoot,readTargets:readRuPilotTargets,apply:applyRuPilot});
+     if(russianPilotRoot&&russianCampaignRoot)throw new FullSyncError('RU_CAMPAIGN_SCHEDULER_CONFLICT');
+     const [{applyRuPilot,readRuPilotTargets}]=await Promise.all([import('./ru-pilot-apply.js')]);
+     const shared={db,client,worker,directory,readTargets:readRuPilotTargets,apply:applyRuPilot};
+     if(russianCampaignRoot){
+      const {createRuCampaign}=await import('./ru-campaign.js');
+      afterRussianPilotTick=createRuCampaign({...shared,controlRoot:russianCampaignRoot});
+     }else {
+      const {createRuPilot}=await import('./ru-pilot-hook.js');
+      afterRussianPilotTick=createRuPilot({...shared,controlRoot:russianPilotRoot!});
+     }
     }catch{console.error(JSON.stringify({event:'external.ru_refresh.attach_refused'}));}
    }
    let stopped=false;process.once('SIGTERM',()=>{stopped=true;});process.once('SIGINT',()=>{stopped=true;});
@@ -173,7 +182,7 @@ async function main(){
     }
     if(!stopped&&stockTickCompleted&&afterRussianPilotTick){
      try{await afterRussianPilotTick();}
-     catch{console.error(JSON.stringify({event:'external.ru_refresh.pilot_refused'}));}
+     catch{console.error(JSON.stringify({event:'external.ru_refresh.supplemental_refused'}));}
     }
     if(command==='serve')await delay(5000);
    }

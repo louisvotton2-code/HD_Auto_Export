@@ -55,11 +55,14 @@ class CatalogOperationFenceTest(unittest.TestCase):
             state.mkdir(parents=True,mode=0o700)
             marker = state/'inflight.json'
             binding = root/'volume.json'
+            campaign = root/'campaign.json'
+            save(campaign,{'schema':1,'enabled':False})
             save(binding,{'schema':1,**BOUND_VOLUME,'stateInode':state.stat().st_ino})
             actual = {'target':str(data),'uuid':BOUND_VOLUME['uuid'],'fsroot':'/data','maj:min':'253:17','id':51}
             mounts = {Path('/'):{'maj:min':'253:18'},data:actual,state:actual}
             with patch.object(fence,'DATA',data), patch.object(fence,'INFLIGHT',marker), \
                  patch.object(fence,'VOLUME_BINDING',binding), patch.object(fence,'OWNER_UID',os.getuid()), \
+                 patch.object(fence,'CAMPAIGN_ENROLLMENT',campaign), \
                  patch.object(fence,'mount_for',side_effect=mounts.__getitem__):
                 fence.check_clear()
                 for replaced in ({'fsroot':'/another-dir'},{'uuid':'87654321-abcd-45ab-89ba-111111222333'},
@@ -78,6 +81,19 @@ class CatalogOperationFenceTest(unittest.TestCase):
                 mounts[state] = actual
                 with self.assertRaisesRegex(fence.FenceUnavailable,'directory_changed'):
                     fence.check_clear()
+
+    def test_campaign_backup_requires_explicit_disabled_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registration=Path(tmp).resolve()/'campaign.json'
+            with patch.object(fence,'CAMPAIGN_ENROLLMENT',registration), patch.object(fence,'OWNER_UID',os.getuid()):
+                with self.assertRaisesRegex(fence.FenceUnavailable,'registration_invalid'):
+                    fence.check_campaign_clear()
+                registration.write_text('{')
+                registration.chmod(0o600)
+                with self.assertRaisesRegex(fence.FenceUnavailable,'registration_invalid'):
+                    fence.check_campaign_clear()
+                save(registration,{'schema':1,'enabled':False})
+                fence.check_campaign_clear()
 
     @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0, 'Linux root in the isolated rehearsal')
     def test_holder_crash_keeps_same_gate_for_each_release_entry(self):
@@ -102,8 +118,10 @@ print('ready',flush=True);time.sleep(30)'''
                     fcntl.flock(competitor,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 proc.kill()
                 self.assertEqual(proc.wait(timeout=5),-9)
+            campaign = directory/'campaign.json'
+            save(campaign,{'schema':1,'enabled':False})
             with patch.object(fence,'LOCKS',locks), patch.object(fence,'INFLIGHT',marker), \
-                 patch.object(fence,'verify_data_mount'):
+                 patch.object(fence,'CAMPAIGN_ENROLLMENT',campaign), patch.object(fence,'verify_data_mount'):
                 with self.assertRaisesRegex(fence.FenceUnavailable,'original_exclusive_locks'):
                     fence.before_release_mutation('receive')
                 with contextlib.ExitStack() as stack:
