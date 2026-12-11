@@ -314,6 +314,7 @@ test.describe('touch destination picker', () => {
     await expect(budget).toHaveAttribute('data-country', 'KZ');
     await expect(details).not.toHaveAttribute('open');
     await fillNumericDate(budget, 'manufactureDate', '2024-02');
+    await budget.locator('[name="steering"]').selectOption('left');
     await expect(budget.getByTestId('inline-estimate-total')).toContainText('KZT');
 
     await picker.tap();
@@ -347,6 +348,7 @@ test('the import calculator stays usable on both sides of the two-column breakpo
   await page.setViewportSize({ width: 1180, height: 1000 });
   await chooseVehicleDestination(calculator, 'KZ');
   await fillNumericDate(calculator, 'manufactureDate', '2024-02');
+  await calculator.locator('[name="steering"]').selectOption('left');
   await expect(calculator.getByTestId('inline-estimate-total')).toContainText('KZT');
 
   const summary = page.locator('main summary').filter({ hasText: 'Detailed vehicle information' });

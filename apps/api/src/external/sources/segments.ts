@@ -7,7 +7,7 @@ import type { FullSourceProjection, SourceConfigurationItem } from './mapping.js
 export type SegmentKind='photos'|'configuration';
 export type SourceSegmentPage={items:(PublicMedia|SourceConfigurationItem)[];total:number;revision:string};
 /** Must run after catalog projection, in the same transaction, before the worker checkpoint commits. */
-export async function refreshSourceSegments(tx:PoolClient,listingId:string,projection:FullSourceProjection,observedAt:string){
+export async function refreshSourceSegments(tx:PoolClient,listingId:string,projection:FullSourceProjection,observedAt:string,preserveInspection=false){
   const photos:PublicMedia[]=[];
   const mediaChanged=await syncExternalMedia(tx,listingId,projection.fullPhotos,observedAt);
   const stored=projection.fullPhotos.length
@@ -22,7 +22,7 @@ export async function refreshSourceSegments(tx:PoolClient,listingId:string,proje
       remote:{revision:row.revision,refreshedAt:row.refreshed_at.toISOString(),expiresAt:photo.expiresAt}}));
   }
   await queueExpiredExternalMedia(tx,listingId);
-  let changed=await refreshVehicleEvidence(tx,listingId,projection.evidence)||mediaChanged;
+  let changed=await refreshVehicleEvidence(tx,listingId,projection.evidence,preserveInspection)||mediaChanged;
   let configurationChanged=false;
   for(const locale of ['zh','en','ru'] as const)for(const kind of ['photos','configuration'] as const){
     const items=kind==='photos'?photos.map(photo=>({...photo,altText:displayText(locale,projection.fullPhotos[photo.sortOrder]?.alt??null)})):projection.fullConfiguration[locale];

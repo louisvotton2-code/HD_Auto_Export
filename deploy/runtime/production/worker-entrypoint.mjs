@@ -5,6 +5,10 @@ import {deploymentDatabaseIdentity} from '../database-name.mjs';
 const replayPlan = '/private/replay/plan.json';
 const admissionPlan = '/private/admission/plan.json';
 const admissionReceipt = '/private/admission/receipt.json';
+const archivedPriceMode = 'recover-archived-price';
+const archivedPricePermit = '/private/full-sync/price-recovery/allow.json';
+const fullSyncArchive = '/private/full-sync';
+const fullSyncCapacityDecision = '/private/capacity/decision.json';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const staffId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 const evidenceReference = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -72,6 +76,17 @@ export function workerInvocation(args) {
   }
   if (args[0] === 'full-sync') {
     const [, command, ...flags] = args;
+    const recovery = flags.some((flag, index) => flag === `--mode=${archivedPriceMode}` ||
+      flag === `--plan=${archivedPricePermit}` || (flag === '--mode' && flags[index + 1] === archivedPriceMode) ||
+      (flag === '--plan' && flags[index + 1] === archivedPricePermit) ||
+      (command === 'run' && index % 2 === 0 && (flag === '--plan' || flag.startsWith('--plan='))));
+    if (recovery) {
+      if (command !== 'run' || flags.length !== 4 || flags[0] !== '--mode' || flags[1] !== archivedPriceMode ||
+          flags[2] !== '--plan' || flags[3] !== archivedPricePermit) {
+        throw new Error('Archived price recovery requires the exact operation and fixed private permit');
+      }
+      return {argv: ['dist/external/full-sync/cli.js', ...args.slice(1)], formalFx: false, fullSync: true, priceRecovery: true};
+    }
     if (deltaCommands.has(command)) {
       if (!validDeltaArguments(command, flags)) throw new Error('Incremental sync policy requires an exact operation and arguments');
       return {argv: ['dist/external/full-sync/cli.js', ...args.slice(1)], formalFx: false, fullSync: false, replay: true};
@@ -131,7 +146,16 @@ export function checkWorkerMode(input, operation) {
       input.FULL_SYNC_ARCHIVE_ROOT || input.FULL_SYNC_CAPACITY_DECISION_FILE)) {
     throw new Error('One-shot maintenance must not inherit worker mounts or credentials');
   }
-  if (operation.fullSync && input.FULL_SYNC_ARCHIVE_ROOT !== '/private/full-sync') {
+  if ((input.HD_ARCHIVED_PRICE_RECOVERY_OPS !== undefined && input.HD_ARCHIVED_PRICE_RECOVERY_OPS !== 'true') ||
+      Boolean(operation.priceRecovery) !== (input.HD_ARCHIVED_PRICE_RECOVERY_OPS === 'true')) {
+    throw new Error('Archived price recovery requires the dedicated one-shot service');
+  }
+  if (operation.priceRecovery && (input.CHINACARAPI_KEY_FILE || input.CHINACARAPI_ACCOUNT_KEY_FILE ||
+      input.FULL_SYNC_RU_PILOT_ROOT || input.FULL_SYNC_RU_CAMPAIGN_ROOT ||
+      input.FULL_SYNC_CAPACITY_DECISION_FILE !== fullSyncCapacityDecision)) {
+    throw new Error('Archived price recovery requires the pinned capacity receipt and no provider credentials or refresh paths');
+  }
+  if (operation.fullSync && input.FULL_SYNC_ARCHIVE_ROOT !== fullSyncArchive) {
     throw new Error('Full sync requires the dedicated persistent archive mount');
   }
 }

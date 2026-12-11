@@ -387,7 +387,7 @@ test.describe('explicit public queries, stable activation and media regression',
       }).sort()).toEqual([
         '/api/v1/home/vehicles|',
         '/api/v1/vehicle-filters|home-models',
-        '/api/v1/vehicle-filters|overview',
+        '/api/v1/vehicle-filters|home-overview',
       ]);
       await expect(await resource(page, '/api/v1/home/vehicles')).toHaveAttribute('data-freshness', 'fresh');
 

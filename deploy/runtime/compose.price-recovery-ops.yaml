@@ -1,0 +1,52 @@
+# Render after the production layers. Use only the exact signed recovery worker.
+services:
+  full-price-recovery-ops:
+    image: hd-auto-api:${RELEASE_ID:?use the signed archived price recovery release}
+    pull_policy: never
+    platform: ${TARGET_PLATFORM:-linux/amd64}
+    profiles: [full-price-recovery-ops]
+    user: '${APP_UID:?use the existing non-root worker UID}:${APP_GID:?use its GID}'
+    init: true
+    entrypoint: [node, /app/production/worker-entrypoint.mjs]
+    command: [full-sync, run, --mode, recover-archived-price, --plan, /private/full-sync/price-recovery/allow.json]
+    restart: 'no'
+    read_only: true
+    tmpfs: ['/tmp:mode=1777,size=16777216']
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=256
+      HD_DATABASE_NAME: ${HD_DATABASE_NAME:?retain the current production database}
+      HD_DEPLOYMENT_ENV: production
+      HD_RELEASE_ID: ${RELEASE_ID}
+      HD_ARCHIVED_PRICE_RECOVERY_OPS: 'true'
+      DB_POOL_MAX: '2'
+      EXTERNAL_SYNC_MODE: 'off'
+      TRANSLATION_PROVIDER: disabled
+      FULL_SYNC_ARCHIVE_ROOT: /private/full-sync
+      FULL_SYNC_CAPACITY_DECISION_FILE: /private/capacity/decision.json
+      FULL_SYNC_CAPACITY_APPROVED_BYTES: ${FULL_SYNC_CAPACITY_APPROVED_BYTES:-0}
+      FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT: ${FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT:?use the current worker disk policy}
+      FULL_SYNC_PROJECTED_PEAK_PAUSE_PERCENT: ${FULL_SYNC_PROJECTED_PEAK_PAUSE_PERCENT:?use the current worker peak policy}
+    volumes:
+      - type: bind
+        source: ${FULL_SYNC_DATA_ROOT:?use the current mounted worker archive}
+        target: /private/full-sync
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/hd-auto/data/full-sync-capacity
+        target: /private/capacity
+        read_only: true
+        bind: {create_host_path: false}
+    secrets:
+      - {source: release_app_db_password, target: app_db_password}
+    networks:
+      default: {}
+    logging:
+      driver: local
+      options: {max-size: '1m', max-file: '2'}

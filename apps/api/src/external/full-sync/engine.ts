@@ -1,4 +1,5 @@
 import {physicalCleanupAllowed} from '../../backup-lease.js';
+import {recordAudit} from '../../activity/service.js';
 import {randomUUID} from 'node:crypto';
 import {createReadStream,createWriteStream} from 'node:fs';
 import {createGzip} from 'node:zlib';
@@ -24,6 +25,9 @@ import {observeMaterialization,type DetailMaterializationObserver} from './mater
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
 import {checkDeltaEventAudit} from './delta-event-audit.js';
+import {priceRecoveryRequest,readPriceBasis,readPriceRecoveryInspection,requireRecovery,verifyPriceDetailArchives,verifyPriceDetailHeads,verifyPriceEvent,
+ type PriceRecoveryProof,type PriceRecoveryRequest} from './archived-price-recovery.js';
+import {positiveCny} from './relist-audit-evidence.js';
 import {FullSyncError,LIMITS,type Actor,type FullApply,type Source,type Locale} from './types.js';
 const identity=(source:Source,externalId:string)=>({provider:'chinacarapi' as const,source,externalId});
 const workRef=(source:string,id:string,kind:string)=>`full:${source}:${id}:${kind}`;
@@ -800,72 +804,8 @@ export class FullSyncWorker{
    }
    if(performance.now()>=materializationDeadline){stop='budget';return applied;}
    const attempt=observation?.begin(job.source,job.external_id,String(job.generation));
-   try{const committed=await this.transaction(async tx=>{
-   await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-   const current=(await tx.query("SELECT * FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail' FOR UPDATE",[job.source,job.external_id])).rows[0];
-   if(!current||String(current.generation)!==String(job.generation)||current.attempts>=5||current.locales.length!==3)return;
-   const member=(await tx.query('SELECT * FROM external_full_members WHERE source=$1 AND external_id=$2 FOR UPDATE',[job.source,job.external_id])).rows[0]!;
-   if(String(current.generation)!==String(member.desired_generation)||member.state==='withdrawn'&&!job.replay_id){
-    await releaseSourceReferences(tx,'pending',workRef(job.source,job.external_id,'detail'));await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail'",[job.source,job.external_id]);return;}
-   const replay=job.replay_id?await checkScheduledReplayDetail(tx,job.source,job.external_id,String(current.generation)):undefined;
-   if(replay&&!replay.stillCurrent){
-    await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation));
-    return;
-   }
-   if(job.replay_id&&(!replay?.canApply||!await physicalCleanupAllowed(tx)))return;
-   attempt?.enter('load_pending_refs');
-   const docs=await loadSourceDocumentRefs(tx,current.document_refs),detail=docs.find(d=>d.kind==='detail'&&d.locale==='en')?.payload as Record<string,unknown>|undefined;
-   attempt?.enter('prepare_member');
-   // Explicit active/removed evidence is different from HTTP notFound, which remains unresolved.
-   const removed=(status:unknown)=>status==='removed'||status==='withdrawn';
-   const replayDetails=replay?docs.filter(d=>d.kind==='detail'):[];
-   const replayStatuses=replayDetails.map(d=>(d.payload as Record<string,unknown>)?.status);
-   const withdrawn=replay?replayStatuses.every(removed):removed(detail?.status);
-   if(replay){
-    const sourceTimes=replayDetails.map(doc=>new Date(doc.sourceUpdatedAt??doc.observedAt));
-    if(replayStatuses.length!==3||(!withdrawn&&replayStatuses.some(status=>status!=='active'))||
-       sourceTimes.some((at,index)=>!(at>=replay.business_at&&at<=new Date(replayDetails[index]!.observedAt))))
-     throw new FullSyncError('SYNC_REPLAY_STATUS_UNVERIFIED');
-    if(withdrawn){
-     const removedAt=new Date(Math.max(...sourceTimes.map(at=>at.getTime())));
-     for(const doc of replayDetails)await persistSourceDocument(tx,doc);
-     await rememberFormalWithdrawal(tx,job.source,job.external_id,replay.event_id,removedAt);
-     await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation),'verified_withdrawn');
-     return;
-    }
-    await permitFullSyncAdmission(tx,{basis:'replay',eventId:replay.event_id,replayId:replay.replay_id});
-    await tx.query("SELECT set_config('hd.external_full_admission_replay',$1,true)",[replay.replay_id]);
-    if(!await admitFormalListing(tx,job.source,job.external_id))return;
-    if(replay.operation==='relist')await clearFormalWithdrawal(tx,job.source,job.external_id,replay.business_at,replay.event_id);
-    await tx.query('UPDATE external_full_members SET event_order=$3,business_at=$4 WHERE source=$1 AND external_id=$2',
-     [job.source,job.external_id,replay.event_id,replay.business_at]);
-   }
-   if(Array.isArray(detail?.alsoListedOn))for(const entry of detail.alsoListedOn){if(entry&&typeof entry==='object'&&'source' in entry&&'id' in entry&&['che168','dongchedi'].includes(String(entry.source))&&/^\d{1,100}$/.test(String(entry.id)))await bindAlias(tx,job.source,job.external_id,{source:entry.source as Source,id:String(entry.id)},new Date().toISOString(),!restrictToSample&&!replay);}
-   const canonical=(await tx.query('SELECT canonical_id FROM external_full_members WHERE source=$1 AND external_id=$2',[job.source,job.external_id])).rows[0]!.canonical_id;
-   const at=new Date().toISOString();
-   const hasReport=detail?.hasInspectionReport===true||detail?.inspectionAvailable===true;
-   const noReport=detail?.hasInspectionReport===false&&detail?.inspectionAvailable!==true;
-   // Same-listing refresh keeps the last verified report observation while the recheck is queued.
-   const retainsReport=!withdrawn&&hasReport&&member.has_report===true&&member.canonical_id===canonical&&member.report_checked_at!=null&&
-    (member.report_state==='available'||member.report_state==='unavailable');
-   const reportState=noReport?'no_report':retainsReport?member.report_state:'pending';
-   await tx.query(`UPDATE external_full_members SET state=$3,locales=$4,applied_generation=desired_generation,last_detail_at=$5,verification_pending=false,
-    sampled=sampled OR (SELECT last_capacity_sample=0 FROM external_full_sync WHERE id=1),has_report=$6,report_state=$7 WHERE source=$1 AND external_id=$2`,[job.source,job.external_id,withdrawn?'withdrawn':'active',current.locales,at,hasReport,reportState]);
-   if(member.sampled&&withdrawn)await advanceCapacitySampleLifecycle(tx);
-   await this.apply(tx,{source:job.source,externalId:job.external_id,canonicalId:canonical,operation:withdrawn?'withdraw':'upsert',documents:docs,at,batchId:member.last_snapshot??randomUUID(),observe:attempt?.enter});
-   attempt?.enter('finish_job');
-   if(replay){
-    await tx.query("UPDATE external_full_admission_replay_items SET state='verified_active',processed_at=clock_timestamp() WHERE replay_id=$1 AND event_id=$2",
-     [replay.replay_id,replay.event_id]);
-    await finishReplayPlan(tx,replay.replay_id);
-   }
-   await recordDetailTiming(tx,job.source,job.external_id,String(member.desired_generation));
-   await releaseSourceReferences(tx,'pending',workRef(job.source,job.external_id,'detail'));await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail'",[job.source,job.external_id]);
-   await tx.query("UPDATE external_full_members SET photo_expires_at=(SELECT min(e.expires_at) FROM external_media e JOIN external_listings l ON l.id=e.listing_id WHERE l.provider='chinacarapi' AND l.platform_id=$1 AND l.external_id=$2 AND e.active) WHERE source=$1 AND external_id=$2",[job.source,job.external_id]);
-   if(!withdrawn&&!noReport)await queue(tx,job.source,job.external_id,'report',member.desired_generation,10);
-   attempt?.enter('commit');
-   return true;
-   },attempt?pid=>{attempt.backendPid=pid;}:undefined);
+   try{const committed=await this.transaction(tx=>this.materializeDetail(tx,job,restrictToSample,attempt),
+    attempt?pid=>{attempt.backendPid=pid;}:undefined);
    if(committed)applied++;
    attempt?.finish(committed?'applied':'skipped');
    }catch(error){
@@ -885,6 +825,144 @@ export class FullSyncWorker{
   stop='complete';
   return applied;
   }finally{observation?.finish(stop);}
+ }
+ /** Replay precisely one exhausted price through the normal stock writer. */
+ async recoverArchivedPrice(input:PriceRecoveryRequest,actor:Actor,proof?:PriceRecoveryProof){
+  const parsed=priceRecoveryRequest.safeParse(input);
+  requireRecovery(parsed.success,'SYNC_USAGE');
+  const request=parsed.data;
+  const {source,externalId,eventId,generation}=request;
+  await proof?.assertAuthority();
+  const lease=await this.verifyRuPilotLease();
+  await this.heavy();
+  return this.transaction(async tx=>{
+   await tx.query("SET LOCAL lock_timeout='500ms'; SET LOCAL transaction_timeout='30s'");
+   requireRecovery(await physicalCleanupAllowed(tx),'SYNC_PRICE_RECOVERY_BACKUP');
+   await tx.query('SELECT pg_advisory_xact_lock(78291332)');
+   requireRecovery((await tx.query("SELECT 1 FROM staff WHERE id=$1 AND role='admin' AND NOT banned FOR SHARE",[actor.id])).rowCount,
+    'SYNC_ADMIN_REQUIRED');
+   requireRecovery((await tx.query(`SELECT 1 FROM external_full_sync s
+    JOIN external_full_delta_policy p USING(id)
+    WHERE s.id=1 AND s.enabled AND NOT s.paused AND NOT s.disk_paused AND NOT s.capacity_pending
+      AND p.phase='delta' AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
+      AND s.receive_cursor>=$1::numeric AND isfinite(s.next_delta_at)
+      AND s.next_delta_at>clock_timestamp()+interval '35 seconds'
+      AND NOT EXISTS(SELECT 1 FROM external_full_events e WHERE e.applied_at IS NULL AND (e.operation='withdraw')=true)`,[eventId])).rowCount,
+    'SYNC_PRICE_RECOVERY_NATIVE_YIELD');
+   const basis=await readPriceBasis(tx,request);
+   requireRecovery(basis);
+   if(proof)requireRecovery(proof.eventSha256===basis.payload_hash,'SYNC_PRICE_RECOVERY_EVIDENCE');
+   const {oldPrice,newPrice}=await verifyPriceEvent(tx,request,basis);
+   if(basis.outcome==='effective'){
+    requireRecovery(basis.member_state==='active'&&basis.applied_generation===generation&&basis.source_version_current&&
+     basis.projection_current&&positiveCny(basis.public_price)===newPrice);
+    return {status:'already_effective',generation} as const;
+   }
+   requireRecovery(basis.outcome==='pending'&&basis.member_state==='pending'&&BigInt(basis.applied_generation)<BigInt(generation));
+   // The signed detail mapper round-trips source timestamps through a JavaScript Date.
+   requireRecovery(basis.business_at.slice(-4,-1)==='000','SYNC_PRICE_RECOVERY_TIME_PRECISION');
+   const current=(await tx.query(`SELECT document_refs FROM external_full_work
+    WHERE (source,external_id,kind)=($1,$2,'detail') AND generation=$3 AND attempts=5 AND priority>=100
+      AND due_at<=statement_timestamp() AND last_error_code=$4 AND cardinality(locales)=3 AND locales @> ARRAY['en','ru','zh']
+    FOR UPDATE`,[source,externalId,generation,detailMaterializationTimeout])).rows[0];
+   requireRecovery(current);
+   if(proof)requireRecovery(proof.detailRefsSha256===jsonHash(current.document_refs),'SYNC_PRICE_RECOVERY_EVIDENCE');
+   requireRecovery(positiveCny(basis.public_price)===oldPrice);
+   const verified=await verifyPriceDetailArchives(tx,request,basis,current.document_refs,newPrice);
+   await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[['chinacarapi',source,externalId].join(':')]);
+   await verifyPriceDetailHeads(tx,request,verified,basis.business_at,false);
+   const inspection=await readPriceRecoveryInspection(tx,request.listingId);
+   await proof?.assertAuthority();
+   const committed=await this.materializeDetail(tx,{source,external_id:externalId,generation},false,undefined,
+    verified.map(item=>item.document));
+   requireRecovery(committed);
+   await verifyPriceDetailHeads(tx,request,verified,basis.business_at,true);
+   requireRecovery(await readPriceRecoveryInspection(tx,request.listingId)===inspection,'SYNC_PRICE_RECOVERY_INSPECTION_CONFLICT');
+   const final=await readPriceBasis(tx,request);
+   requireRecovery(final?.outcome==='effective'&&final.member_state==='active'&&final.applied_generation===generation&&
+    final.source_version_current&&final.projection_current&&final.canonical_id===basis.canonical_id&&positiveCny(final.public_price)===newPrice,
+    'SYNC_PRICE_RECOVERY_POSTCONDITION');
+   await recordAudit(tx,{...actor,requestId:`full-sync:archived-price:${eventId}:${generation}`},
+    'external.sync.price.recoverArchived',null,null,null,[{path:'sync.archivedPriceRecovery',
+     before:null,after:{source,externalId,eventId,generation,listingId:request.listingId,evidence:request.evidence,
+      eventSha256:basis.payload_hash,detailRefsSha256:jsonHash(current.document_refs)},
+     beforePresent:false,afterPresent:true}]);
+   await tx.query('SET CONSTRAINTS ALL IMMEDIATE');
+   const latest=await this.verifyRuPilotLease();
+   requireRecovery(latest.pid===lease.pid&&latest.fence===lease.fence,'SYNC_LEASE_LOST');
+   await proof?.assertAuthority();
+   return {status:'applied',generation} as const;
+  });
+ }
+
+ private async materializeDetail(tx:PoolClient,job:DetailJobKey,restrictToSample:boolean,
+  attempt?:ReturnType<ReturnType<typeof observeMaterialization>['begin']>,archived?:SourceDocument[]){
+  await tx.query('SELECT pg_advisory_xact_lock(78291332)');
+  const current=(await tx.query("SELECT * FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail' FOR UPDATE",[job.source,job.external_id])).rows[0];
+  if(!current||String(current.generation)!==String(job.generation)||(!archived&&current.attempts>=5)||current.locales.length!==3)return;
+  const member=(await tx.query('SELECT * FROM external_full_members WHERE source=$1 AND external_id=$2 FOR UPDATE',[job.source,job.external_id])).rows[0]!;
+  if(String(current.generation)!==String(member.desired_generation)||member.state==='withdrawn'&&!job.replay_id){
+   await releaseSourceReferences(tx,'pending',workRef(job.source,job.external_id,'detail'));await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail'",[job.source,job.external_id]);return;}
+  const replay=job.replay_id?await checkScheduledReplayDetail(tx,job.source,job.external_id,String(current.generation)):undefined;
+  if(replay&&!replay.stillCurrent){
+   await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation));
+   return;
+  }
+  if(job.replay_id&&(!replay?.canApply||!await physicalCleanupAllowed(tx)))return;
+  attempt?.enter('load_pending_refs');
+  const docs=archived??await loadSourceDocumentRefs(tx,current.document_refs),detail=docs.find(d=>d.kind==='detail'&&d.locale==='en')?.payload as Record<string,unknown>|undefined;
+  attempt?.enter('prepare_member');
+  // Explicit active/removed evidence is different from HTTP notFound, which remains unresolved.
+  const removed=(status:unknown)=>status==='removed'||status==='withdrawn';
+  const replayDetails=replay?docs.filter(d=>d.kind==='detail'):[];
+  const replayStatuses=replayDetails.map(d=>(d.payload as Record<string,unknown>)?.status);
+  const withdrawn=replay?replayStatuses.every(removed):removed(detail?.status);
+  if(replay){
+   const sourceTimes=replayDetails.map(doc=>new Date(doc.sourceUpdatedAt??doc.observedAt));
+   if(replayStatuses.length!==3||(!withdrawn&&replayStatuses.some(status=>status!=='active'))||
+      sourceTimes.some((at,index)=>!(at>=replay.business_at&&at<=new Date(replayDetails[index]!.observedAt))))
+    throw new FullSyncError('SYNC_REPLAY_STATUS_UNVERIFIED');
+   if(withdrawn){
+    const removedAt=new Date(Math.max(...sourceTimes.map(at=>at.getTime())));
+    for(const doc of replayDetails)await persistSourceDocument(tx,doc);
+    await rememberFormalWithdrawal(tx,job.source,job.external_id,replay.event_id,removedAt);
+    await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation),'verified_withdrawn');
+    return;
+   }
+   await permitFullSyncAdmission(tx,{basis:'replay',eventId:replay.event_id,replayId:replay.replay_id});
+   await tx.query("SELECT set_config('hd.external_full_admission_replay',$1,true)",[replay.replay_id]);
+   if(!await admitFormalListing(tx,job.source,job.external_id))return;
+   if(replay.operation==='relist')await clearFormalWithdrawal(tx,job.source,job.external_id,replay.business_at,replay.event_id);
+   await tx.query('UPDATE external_full_members SET event_order=$3,business_at=$4 WHERE source=$1 AND external_id=$2',
+    [job.source,job.external_id,replay.event_id,replay.business_at]);
+  }
+  if(!archived&&Array.isArray(detail?.alsoListedOn))for(const entry of detail.alsoListedOn){if(entry&&typeof entry==='object'&&'source' in entry&&'id' in entry&&['che168','dongchedi'].includes(String(entry.source))&&/^\d{1,100}$/.test(String(entry.id)))await bindAlias(tx,job.source,job.external_id,{source:entry.source as Source,id:String(entry.id)},new Date().toISOString(),!restrictToSample&&!replay);}
+  const canonical=(await tx.query('SELECT canonical_id FROM external_full_members WHERE source=$1 AND external_id=$2',[job.source,job.external_id])).rows[0]!.canonical_id;
+  const at=new Date().toISOString();
+  const hasReport=detail?.hasInspectionReport===true||detail?.inspectionAvailable===true;
+  const noReport=detail?.hasInspectionReport===false&&detail?.inspectionAvailable!==true;
+  // Same-listing refresh keeps the last verified report observation while the recheck is queued.
+  const retainsReport=!withdrawn&&hasReport&&member.has_report===true&&member.canonical_id===canonical&&member.report_checked_at!=null&&
+   (member.report_state==='available'||member.report_state==='unavailable');
+  // A price-only archive recovery does not refresh inspection evidence.
+  const reportState=archived?member.report_state:noReport?'no_report':retainsReport?member.report_state:'pending';
+  const reported=archived?member.has_report:hasReport;
+  await tx.query(`UPDATE external_full_members SET state=$3,locales=$4,applied_generation=desired_generation,last_detail_at=$5,verification_pending=false,
+   sampled=sampled OR (SELECT last_capacity_sample=0 FROM external_full_sync WHERE id=1),has_report=$6,report_state=$7 WHERE source=$1 AND external_id=$2`,[job.source,job.external_id,withdrawn?'withdrawn':'active',current.locales,at,reported,reportState]);
+  if(member.sampled&&withdrawn)await advanceCapacitySampleLifecycle(tx);
+  await this.apply(tx,{source:job.source,externalId:job.external_id,canonicalId:canonical,operation:withdrawn?'withdraw':'upsert',documents:docs,at,batchId:member.last_snapshot??randomUUID(),...(archived?{preserveInspection:true} as const:{}),observe:attempt?.enter});
+  attempt?.enter('finish_job');
+  if(replay){
+   await tx.query("UPDATE external_full_admission_replay_items SET state='verified_active',processed_at=clock_timestamp() WHERE replay_id=$1 AND event_id=$2",
+    [replay.replay_id,replay.event_id]);
+   await finishReplayPlan(tx,replay.replay_id);
+  }
+  await recordDetailTiming(tx,job.source,job.external_id,String(member.desired_generation));
+  await releaseSourceReferences(tx,'pending',workRef(job.source,job.external_id,'detail'));await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail'",[job.source,job.external_id]);
+  await tx.query("UPDATE external_full_members SET photo_expires_at=(SELECT min(e.expires_at) FROM external_media e JOIN external_listings l ON l.id=e.listing_id WHERE l.provider='chinacarapi' AND l.platform_id=$1 AND l.external_id=$2 AND e.active) WHERE source=$1 AND external_id=$2",[job.source,job.external_id]);
+  if(!archived&&!withdrawn&&!noReport)await queue(tx,job.source,job.external_id,'report',member.desired_generation,10);
+  attempt?.enter('commit');
+  return true;
  }
  private async failDetail(job:DetailJobKey,code:string){
   if(!job.replay_id){
