@@ -81,6 +81,101 @@ test('localized configuration cannot mix a different identity, trim or factual v
  assert.equal(adaptSourceDocuments([document(original)],1,observedAt)!.fullConfiguration.ru.at(-1)!.value.text,'Стандарт');
 });
 
+test('equivalent supplier automatic transmission localizes only individually verified configuration fields',async t=>{
+ const original={...detail(),price:{cny:78000},mileageKm:110000,fuel:'Plug-in hybrid',transmission:'Automatic',specs:{
+  ...detail().specs,energyType:'Plug-in Hybrid',transmissionType:'Wet Dual-Clutch Transmission (DCT)',gears:6,driveType:'Front-Wheel Drive (FWD)',doors:4,
+ }};
+ const localized={...original,fuel:'плагин-гибрид',transmission:'автомат',equipment:[{items:[{name:'ABS',value:'Опция'}]}],specs:{...original.specs,energyType:'плагин-гибрид',
+  transmissionType:'робот с двойным мокрым сцеплением (DCT)',gears:'6',driveType:'передний (FWD)',emissionStandard:'Китай VI',doors:2,powerHp:999,
+ }};
+ const english=document(original);
+ const project=(payload:typeof localized)=>adaptSourceDocuments([english,document(payload,'ru')],1,observedAt)!;
+ const beforeHash=sourceDocumentHash(document(localized,'ru'));
+ const result=project(localized);
+ const configuration=(projection:ReturnType<typeof project>,field:string)=>
+  projection.fullConfiguration.ru.find(item=>item.id===`specs.${field}`)!.value;
+ assert.equal(configuration(result,'transmissionType').text,localized.specs.transmissionType);
+ assert.equal(configuration(result,'driveType').text,localized.specs.driveType);
+ assert.equal(configuration(result,'emissionStandard').text,localized.specs.emissionStandard);
+ for (const field of ['transmissionType','driveType','emissionStandard'])
+  assert.equal(configuration(result,field).contentLocale,'ru');
+ const baseline=adaptSourceDocuments([english],1,observedAt)!;
+ const eligibleIds=new Set(['specs.transmissionType','specs.driveType','specs.emissionStandard']);
+ const withoutEligible=(projection:ReturnType<typeof project>)=>projection.fullConfiguration.ru.filter(item=>!eligibleIds.has(item.id));
+ await t.test('unrelated equipment, doors and horsepower stay on the authoritative source',()=>{
+  assert.deepEqual(withoutEligible(result),withoutEligible(baseline));
+ });
+ for (const {field,value,unchanged} of [
+  {field:'driveType',value:'полный (AWD)',unchanged:'emissionStandard'},
+  {field:'driveType',value:'передний (AWD)',unchanged:'emissionStandard'},
+  {field:'emissionStandard',value:'Китай IV',unchanged:'driveType'},
+  {field:'emissionStandard',value:'Euro VI',unchanged:'driveType'},
+  {field:'emissionStandard',value:null,unchanged:'driveType'},
+ ] as const) await t.test([field,value].join(' '),()=>{
+  const projected=adaptSourceDocuments([english,document({...localized,specs:{...localized.specs,[field]:value}},'ru')],1,observedAt)!;
+  assert.deepEqual(configuration(projected,field),configuration(baseline,field));
+  assert.deepEqual(configuration(projected,unchanged),configuration(result,unchanged));
+  assert.deepEqual(configuration(projected,'transmissionType'),configuration(result,'transmissionType'));
+  assert.deepEqual(withoutEligible(projected),withoutEligible(baseline));
+  assert.deepEqual(projected.candidate,result.candidate);
+ });
+ await t.test('existing strict localized detail still uses its equipment and other specs',()=>{
+  const strict=project({...localized,transmission:'Автоматическая'});
+  assert.equal(configuration(strict,'doors').text,'2');
+  assert.equal(strict.fullConfiguration.ru.find(item=>item.id==='equipment.0.0')?.value.text,'Опция');
+ });
+ await t.test('existing same-trim sheet keeps precedence over the short-word overlay',()=>{
+  const sheet=document({trimId:3,summary:{doors:5,emissionStandard:'China VI'}},'ru','specs');
+  const projected=adaptSourceDocuments([english,document(localized,'ru'),sheet],1,observedAt)!;
+  assert.equal(configuration(projected,'doors').text,'5');
+  assert.equal(configuration(projected,'emissionStandard').text,'China VI');
+  assert.deepEqual(configuration(projected,'driveType'),configuration(result,'driveType'));
+ });
+ assert.deepEqual(result.candidate.facts,baseline.candidate.facts);
+ assert.deepEqual(result.candidate.price,baseline.candidate.price);
+ assert.equal(result.candidate.operation,baseline.candidate.operation);
+ assert.equal(sourceDocumentHash(document(localized,'ru')),beforeHash);
+ const {gears:omitted,...specsWithoutGears}=localized.specs;
+ const missing=adaptSourceDocuments([english,document({...localized,specs:specsWithoutGears},'ru')],1,observedAt)!;
+ assert.equal(configuration(missing,'transmissionType').text,localized.specs.transmissionType);
+ assert.equal(configuration(missing,'gears').text,'6');
+ for (const disagreement of [
+  {...localized,transmission:'Механическая'}, {...localized,transmission:'вариатор'},
+  {...localized,price:{cny:77999}}, {...localized,mileageKm:110001},
+  {...localized,trim:{...localized.trim,id:'99'}}, {...localized,updatedAt:'2026-11-13T12:01:00.000Z'},
+ ]) {
+  assert.equal(configuration(project(disagreement),'transmissionType').text,original.specs.transmissionType);
+  assert.equal(configuration(project(disagreement),'transmissionType').contentLocale,'en');
+ }
+});
+
+test('abbreviated automatic alone cannot override a different gearbox subtype or gear count',async t=>{
+ const en={...detail(),transmission:'Automatic',specs:{...detail().specs,
+  transmissionType:'Wet Dual-Clutch Transmission (DCT)',gears:6,driveType:'Front-Wheel Drive (FWD)',
+ }};
+ const ru={...en,transmission:'автомат',specs:{...en.specs,
+  transmissionType:'робот с двойным мокрым сцеплением (DCT)',driveType:'передний (FWD)',
+ }};
+ const cases=[
+  {name:'CVT without Latin acronym',specs:{...ru.specs,transmissionType:'вариатор'}},
+  {name:'CVT with Latin acronym',specs:{...ru.specs,transmissionType:'вариатор (CVT)'}},
+  {name:'different gear count with the same DCT',specs:{...ru.specs,gears:7}},
+  {name:'explicit dry and wet DCT',specs:{...ru.specs,transmissionType:'робот с двойным сухим сцеплением (DCT)'}},
+  {name:'manual label with a Cyrillic acronym',specs:{...ru.specs,transmissionType:'Механическая коробка передач (МКПП)'}},
+  {name:'gear count with whitespace',specs:{...ru.specs,gears:' 7 '}},
+  {name:'gear count with a unit',specs:{...ru.specs,gears:'7 передач'}},
+  {name:'ambiguous claim with a known acronym',specs:{...ru.specs,transmissionType:'не мокрый робот с двойным сцеплением (DCT)'}},
+ ];
+ for (const {name,specs} of cases) await t.test(name,()=>{
+  const projection=adaptSourceDocuments([document(en),document({...ru,specs},'ru')],1,observedAt)!;
+  const field=(key:string)=>projection.fullConfiguration.ru.find(item=>item.id==='specs.'+key)!.value;
+  assert.equal(projection.candidate.facts.transmission,'dct');
+  assert.equal(field('transmissionType').text,en.specs.transmissionType);
+  assert.equal(field('gears').text,String(en.specs.gears));
+  assert.equal(field('driveType').text,en.specs.driveType);
+ });
+});
+
 test('a locale-only trim sheet cannot mutate later locale projections',()=>{
  const sheet={trimId:3,equipment:[{items:[{name:'座椅加热',value:'标配'}]}]};
  const result=adaptSourceDocuments([document(detail()),document(sheet,'zh','specs')],1,observedAt)!;
