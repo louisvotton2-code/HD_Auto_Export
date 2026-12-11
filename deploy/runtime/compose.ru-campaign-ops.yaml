@@ -1,0 +1,27 @@
+# Candidate-only overlay. Use only after signed runtime and independent authority restore tests.
+services:
+  full-worker:
+    image: hd-auto-api:${HD_RU_CAMPAIGN_RELEASE:?set the exact signed worker release}
+    environment:
+      HD_RELEASE_ID: ${HD_RU_CAMPAIGN_RELEASE:?set the exact signed worker release}
+      FULL_SYNC_RU_PILOT_ROOT: ''
+      FULL_SYNC_RU_CAMPAIGN_ROOT: /private/full-sync/ru-refresh-campaign
+    volumes:
+      - type: bind
+        source: ${HD_RU_AUTHORITY_HOST_DIR:?set the verified independent control directory}
+        target: /private/ru-campaign-authority
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HD_RU_AUTHORITY_CLAIMS_DIR:?set the verified claims subdirectory}
+        target: /private/ru-campaign-authority/claims
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HD_RU_CAMPAIGN_BROKER_HOST_DIR:?set the verified root broker socket directory}
+        target: /private/ru-campaign-broker
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,13 @@
+[Unit]
+Description=HD Auto Russian detail campaign authority
+After=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B /srv/hd-auto/releases/ru-campaign/campaign_host_entry.py serve --config /etc/hd-auto/ru-campaign-operator.json
+Restart=no
+TimeoutStopSec=45

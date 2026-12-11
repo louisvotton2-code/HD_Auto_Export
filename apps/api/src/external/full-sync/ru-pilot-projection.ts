@@ -62,6 +62,111 @@ function gears(value: unknown) {
 
 const fields = {transmissionType: gearbox, driveType: drive, emissionStandard: emission};
 
+type Projection = NonNullable<ReturnType<typeof adaptSourceDocuments>>;
+type CoverageCounts = {verified: number; localized: number; retained: number; unmatchedSource: number};
+const configurationState = new Map([
+  ['标配', 'standard'], ['standard', 'standard'], ['стандарт', 'standard'],
+  ['选配', 'optional'], ['optional', 'optional'], ['опция', 'optional'],
+  ['是', 'yes'], ['yes', 'yes'], ['да', 'yes'],
+  ['否', 'no'], ['no', 'no'], ['нет', 'no'],
+]);
+
+function configurationKey(item: SourceConfigurationItem) {
+  // The supplier may reorder whole sections. The mapper has already reduced
+  // their labels to the public dictionary, where a unique name identifies a row.
+  const section = item.id.split('.')[0];
+  return section === 'sheet' || section === 'equipment'
+    ? `${section}:${normalized(item.name.text)}` : item.id;
+}
+
+function uniqueConfiguration(items: readonly SourceConfigurationItem[]) {
+  const byKey = new Map<string, SourceConfigurationItem | null>();
+  for (const item of items) {
+    const key = configurationKey(item);
+    byKey.set(key, byKey.has(key) ? null : item);
+  }
+  return byKey;
+}
+
+function measurement(value: string) {
+  const match = /^(\d+)(?:[.,](\d+))?(?: ([a-z0-9/]+))?$/u.exec(value);
+  if (!match) return null;
+  return `${match[1]!.replace(/^0+(?=\d)/u, '')}:${(match[2] ?? '').replace(/0+$/u, '')}:${match[3] ?? ''}`;
+}
+
+function equivalentConfiguration(a: SourceConfigurationItem, b: SourceConfigurationItem) {
+  if (a.name.status !== 'ready' || b.name.status !== 'ready' ||
+      normalized(a.name.text) !== normalized(b.name.text) ||
+      a.value.status !== 'ready' || b.value.status !== 'ready') return false;
+  const left = normalized(a.value.text);
+  const right = normalized(b.value.text);
+  if (!left || !right || /^(?:unknown|unspecified|other|not available|n\/?a|нет данных|неизвестно|не указано|未知|暂无|其他|[-—]+)$/u.test(left)) return false;
+  if (left === right) return true;
+  const numeric = measurement(left);
+  if (numeric !== null) return numeric === measurement(right);
+  const key = a.id.slice('specs.'.length);
+  const canonical = Object.hasOwn(fields, key) ? fields[key as keyof typeof fields] : null;
+  if (canonical) {
+    const expected = canonical(left);
+    return expected !== null && expected !== 'other' && expected === canonical(right);
+  }
+  if (a.id === 'specs.bodyType' || a.id === 'specs.energyType') {
+    const category = a.id === 'specs.bodyType' ? 'bodyType' : 'energyType';
+    const known = (value: string) => supplierTechnicalEnum(category, value, 'en')
+      ?? supplierTechnicalEnum(category, value, 'ru') ?? supplierTechnicalEnum(category, value, 'zh');
+    const expected = known(left);
+    return expected !== null && expected !== 'other' && expected === known(right);
+  }
+  if (!a.id.startsWith('equipment.') && !a.id.startsWith('sheet.')) return false;
+  const state = configurationState.get(left);
+  return state !== undefined && state === configurationState.get(right);
+}
+
+function completeConfiguration(
+  current: readonly SourceConfigurationItem[],
+  authoritative: Projection,
+  withRussianSheet: Projection,
+  incoming: Projection,
+  gearboxVerified: boolean,
+) {
+  const authority = uniqueConfiguration(authoritative.fullConfiguration.ru);
+  const sheet = uniqueConfiguration(withRussianSheet.fullConfiguration.ru);
+  const raw = uniqueConfiguration(incoming.fullConfiguration.ru);
+  const positions = uniqueConfiguration(current);
+  const counts: CoverageCounts = {verified: 0, localized: 0, retained: 0, unmatchedSource: 0};
+  for (const row of incoming.fullConfiguration.ru) {
+    const key = configurationKey(row);
+    if (!raw.get(key) || !positions.get(key)) counts.unmatchedSource++;
+  }
+  const items = current.map(item => {
+    const key = configurationKey(item);
+    const base = authority.get(key);
+    const expected = sheet.get(key);
+    const next = raw.get(key);
+    if (!positions.get(key) || !base || !expected || !next ||
+        (item.id === 'specs.transmissionType' && !gearboxVerified) ||
+        !equivalentConfiguration(base, next) || !equivalentConfiguration(expected, next)) {
+      counts.retained++;
+      return item;
+    }
+    const localized = next.value.contentLocale === 'ru';
+    if (!localized && (!equivalentConfiguration(item, next) || item.value.contentLocale !== 'und')) {
+      counts.retained++;
+      return item;
+    }
+    counts.verified++;
+    if (!localized || jsonHash(item.value) === jsonHash(next.value)) return item;
+    counts.localized++;
+    return {...item, value: next.value};
+  });
+  return {items, counts};
+}
+
+const otherPublicProjection = (projection: Projection) => ({
+  candidate: projection.candidate, photos: projection.fullPhotos, evidence: projection.evidence,
+  zh: projection.fullConfiguration.zh, en: projection.fullConfiguration.en,
+});
+
 /** The caller must read current under the native transaction fences and write only the returned RU configuration. */
 export function planRussianRefresh(input: {
   beforeRequest: Snapshot;
@@ -71,6 +176,7 @@ export function planRussianRefresh(input: {
   response: unknown;
   responseSha256: string;
   observedAt: string;
+  scope?: 'complete';
 }) {
   const {beforeRequest, current, docs, response, responseSha256, observedAt} = input;
   const sameIdentity = beforeRequest.listingId === current.listingId && beforeRequest.source === current.source
@@ -108,7 +214,7 @@ export function planRussianRefresh(input: {
   if (trimId == null || [row, object(zh.payload)].some(data => object(data.trim).id !== trimId))
     return {status: 'trim_unverified'} as const;
   const russianSpecs = object(row.specs);
-  if (Object.keys(fields).some(field => {
+  if (input.scope !== 'complete' && Object.keys(fields).some(field => {
     const value = russianSpecs[field];
     return typeof value !== 'string' || !value.trim();
   })) return {status: 'source_incomplete'} as const;
@@ -118,11 +224,39 @@ export function planRussianRefresh(input: {
     payload: response, rawResponse: {hash: responseSha256},
   };
   const authoritative = object(object(en.payload).specs);
+  const currentDocs = docs.filter(source => source.kind !== 'detail' || source.locale !== 'ru');
+  if (input.scope === 'complete') {
+    if ([en, zh].some(source => {
+      const body = object(source.payload);
+      return body.source !== identity.source || String(body.id) !== identity.externalId;
+    })) return {status: 'archive_only_unverified', doc} as const;
+    const base = adaptSourceDocuments(currentDocs.filter(source => source.kind !== 'specs' || source.locale !== 'ru'), current.revision, observedAt);
+    const sheet = currentDocs.some(source => source.kind === 'specs' && source.locale === 'ru')
+      ? adaptSourceDocuments(currentDocs, current.revision, observedAt) : base;
+    // Draft the incoming display rows from the original, independently of the
+    // strict mapper's whole-object merge and without inheriting old RU fields.
+    const incoming = adaptSourceDocuments([doc], current.revision, observedAt);
+    if (!base || !sheet || !incoming) return {status: 'archive_only_unverified', doc} as const;
+    const oldGears = gears(authoritative.gears);
+    const gearboxVerified = russianSpecs.gears === undefined ||
+      (oldGears !== null && oldGears === gears(russianSpecs.gears));
+    const {items, counts} = completeConfiguration(input.currentConfiguration, base, sheet, incoming, gearboxVerified);
+    if (!counts.verified) return {status: 'archive_only_unverified', doc} as const;
+    const previous = adaptSourceDocuments([...docs], current.revision, observedAt);
+    const merged = {...doc, payload: mergePresent(ru?.payload, response)};
+    const expected = adaptSourceDocuments([...currentDocs, merged], current.revision, observedAt);
+    // Moving the head can expose fields outside this verified overlay on a future
+    // ordinary projection. Require the signed mapper to reproduce it exactly.
+    const canAdvanceHead = previous !== null && expected !== null &&
+      jsonHash(otherPublicProjection(previous)) === jsonHash(otherPublicProjection(expected)) &&
+      jsonHash(expected.fullConfiguration.ru) === jsonHash(items);
+    const coverage = counts.retained || counts.unmatchedSource ? 'partial' : 'complete';
+    return {status: 'projection_ready', doc, items, canAdvanceHead, coverage, coverageCounts: counts} as const;
+  }
   if (russianSpecs.gears !== undefined && (gears(authoritative.gears) === null || gears(authoritative.gears) !== gears(russianSpecs.gears)))
     return {status: 'archive_only_unverified', doc} as const;
   // The ordinary writer must archive the original response member, never the merged working copy.
   const mergedDoc = {...doc, payload: mergePresent(ru?.payload, response)};
-  const currentDocs = docs.filter(source => source.kind !== 'detail' || source.locale !== 'ru');
   const expected = adaptSourceDocuments([...currentDocs, mergedDoc], current.revision, observedAt);
   if (!expected) return {status: 'projection_unverified'} as const;
   const overlay = new Map<string, SourceConfigurationItem>();
@@ -138,11 +272,8 @@ export function planRussianRefresh(input: {
   }
   const items = input.currentConfiguration.map(item => overlay.get(item.id) ?? item);
   const previous = adaptSourceDocuments([...docs], current.revision, observedAt);
-  const rest = (projection: NonNullable<typeof expected>) => ({
-    candidate: projection.candidate, photos: projection.fullPhotos, evidence: projection.evidence,
-    zh: projection.fullConfiguration.zh, en: projection.fullConfiguration.en,
-  });
-  const canAdvanceHead = previous !== null && jsonHash(rest(previous)) === jsonHash(rest(expected))
+  const canAdvanceHead = previous !== null &&
+    jsonHash(otherPublicProjection(previous)) === jsonHash(otherPublicProjection(expected))
     && jsonHash(expected.fullConfiguration.ru) === jsonHash(items);
   return {status: 'projection_ready', doc, items, canAdvanceHead} as const;
 }

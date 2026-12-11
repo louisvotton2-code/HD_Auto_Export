@@ -20,6 +20,8 @@ COVERAGE = Path('/etc/hd-auto/catalog-block-operations.json')
 VOLUME_BINDING = Path('/etc/hd-auto/catalog-block-fence-volume.json')
 ENABLED = Path('/etc/hd-auto/catalog-block-refresh.enabled')
 ENABLE_MARKER = b'catalog-block-refresh-v1\n'
+CAMPAIGN_ENROLLMENT = Path('/etc/hd-auto/ru-campaign-fence.json')
+CAMPAIGN_STATE = Path('/var/lib/hd-auto/ru-campaign/state')
 OWNER_UID = 0
 RELEASE_OPERATIONS = frozenset(('receive', 'migrate', 'prepare', 'switch', 'rollback', 'retire', 'catalog-manual'))
 BACKUP_OPERATIONS = {
@@ -116,9 +118,42 @@ def initialize_volume(uuid, fsroot):
     return True
 
 
+def verify_campaign_enrollment():
+    try:
+        enrollment = parse_unique_json(safe_bytes(CAMPAIGN_ENROLLMENT, private=True))
+    except (FileNotFoundError, ValueError) as error:
+        raise FenceUnavailable('campaign_interlock_registration_invalid') from error
+    require(type(enrollment) is dict and type(enrollment.get('schema')) is int
+            and enrollment['schema'] == 1 and type(enrollment.get('enabled')) is bool,
+            'campaign_interlock_registration_invalid')
+    if not enrollment['enabled']:
+        require(set(enrollment) == {'schema', 'enabled'}, 'campaign_interlock_registration_invalid')
+        return False
+    require(set(enrollment) == {'schema', 'enabled', 'device', 'inode'}
+            and type(enrollment['device']) is int and type(enrollment['inode']) is int,
+            'campaign_interlock_registration_invalid')
+    parent = CAMPAIGN_STATE.lstat()
+    require(CAMPAIGN_STATE.resolve(strict=True) == CAMPAIGN_STATE and stat.S_ISDIR(parent.st_mode)
+            and parent.st_uid == OWNER_UID and stat.S_IMODE(parent.st_mode) == 0o700
+            and (parent.st_dev, parent.st_ino) == (enrollment['device'], enrollment['inode'])
+            and parent.st_dev != DATA.lstat().st_dev, 'campaign_interlock_state_changed')
+    return True
+
+
+def check_campaign_clear():
+    if not verify_campaign_enrollment():
+        return
+    try:
+        (CAMPAIGN_STATE / 'inflight.json').lstat()
+    except FileNotFoundError:
+        return
+    raise FenceUnavailable('campaign_inflight_reconciliation_required')
+
+
 def check_clear(path=None):
     if path is None:
         verify_data_mount()
+        check_campaign_clear()
         path = INFLIGHT
     try:
         path.lstat()
@@ -178,8 +213,8 @@ def before_backup_mutation(operation):
 
 
 @contextmanager
-def release_operation(operation):
-    """Acquire the existing locks for a production operator without its own lock block."""
+def original_release_locks():
+    """Acquire the three original release and backup locks in their established order."""
     require(os.geteuid() == OWNER_UID, 'existing_host_operator_required')
     with ExitStack() as stack:
         for path in LOCKS:
@@ -189,7 +224,24 @@ def release_operation(operation):
             info = os.fstat(fd)
             require((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino), 'catalog_interlock_lock_path_changed')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify_original_locks(LOCKS)
+        yield
+
+
+@contextmanager
+def release_operation(operation):
+    with original_release_locks():
         before_release_mutation(operation)
+        yield
+
+
+@contextmanager
+def reconcile_campaign_reply():
+    """Enter only the reply reconciliation lane while ordinary guards remain closed."""
+    with original_release_locks():
+        verify_data_mount()
+        check_clear(path=INFLIGHT)
+        require(verify_campaign_enrollment(), 'campaign_interlock_disabled')
         yield
 
 
