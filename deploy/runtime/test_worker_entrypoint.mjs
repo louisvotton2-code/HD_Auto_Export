@@ -208,3 +208,47 @@ test('catalog-block maintenance is a fixed program with its own private one-shot
   assert.throws(() => workerInvocation(['catalog-block', 'fx-refresh']));
   assert.throws(() => workerInvocation(['catalog-block', 'dist/main.js']));
 });
+
+test('archived price recovery has one exact command shape and does not broaden the regular worker', () => {
+  const mode = 'recover-archived-price';
+  const plan = '/private/full-sync/price-recovery/allow.json';
+  const args = ['full-sync', 'run', '--mode', mode, '--plan', plan];
+  assert.deepEqual(workerInvocation(args), {argv: ['dist/external/full-sync/cli.js', ...args.slice(1)],
+    formalFx: false, fullSync: true, priceRecovery: true});
+  for (const incorrect of [
+    args.slice(0, -1), [...args, '--max-ticks', '1'], ['full-sync', 'serve', ...args.slice(2)],
+    ['full-sync', 'run', '--plan', plan, '--mode', mode],
+    ['full-sync', 'run', '--mode', mode, '--plan', '/tmp/allow.json'],
+    ['full-sync', 'run', '--mode', 'continuous', '--plan', plan],
+    ['full-sync', 'run', '--mode', 'continuous', '--plan', '/tmp/allow.json'],
+    ['full-sync', 'run', `--mode=${mode}`, `--plan=${plan}`],
+  ]) {
+    assert.throws(() => workerInvocation(incorrect), /exact operation and fixed private permit/);
+  }
+  for (const command of [['run', '--max-ticks', '1'], ['serve']]) {
+    assert.deepEqual(workerInvocation(['full-sync', ...command]), {
+      argv: ['dist/external/full-sync/cli.js', ...command], formalFx: false, fullSync: true,
+    });
+  }
+});
+
+test('archived price recovery requires dedicated profile, exact mounts, and no supplier credentials', () => {
+  const operation = workerInvocation(['full-sync', 'run', '--mode', 'recover-archived-price', '--plan',
+    '/private/full-sync/price-recovery/allow.json']);
+  const profile = {HD_ARCHIVED_PRICE_RECOVERY_OPS: 'true', FULL_SYNC_ARCHIVE_ROOT: '/private/full-sync',
+    FULL_SYNC_CAPACITY_DECISION_FILE: '/private/capacity/decision.json', FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT: '80',
+    FULL_SYNC_PROJECTED_PEAK_PAUSE_PERCENT: '90'};
+  assert.doesNotThrow(() => checkWorkerMode(profile, operation));
+  for (const overrides of [
+    {HD_ARCHIVED_PRICE_RECOVERY_OPS: undefined}, {HD_ARCHIVED_PRICE_RECOVERY_OPS: 'false'},
+    {FULL_SYNC_ARCHIVE_ROOT: '/tmp'}, {FULL_SYNC_CAPACITY_DECISION_FILE: undefined},
+    {FULL_SYNC_CAPACITY_DECISION_FILE: '/private/full-sync/capacity.json'}, {HD_FULL_REPLAY_OPS: 'true'},
+    {HD_CATALOG_BLOCK_OPS: 'true'}, {CHINACARAPI_KEY_FILE: '/run/secrets/provider'},
+    {CHINACARAPI_ACCOUNT_KEY_FILE: '/run/secrets/account'}, {FULL_SYNC_RU_PILOT_ROOT: '/private/pilot'},
+    {FULL_SYNC_RU_CAMPAIGN_ROOT: '/private/campaign'}, {FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT: '81'},
+    {FULL_SYNC_PROJECTED_PEAK_PAUSE_PERCENT: '91'},
+  ]) {
+    assert.throws(() => checkWorkerMode({...profile, ...overrides}, operation));
+  }
+  assert.throws(() => checkWorkerMode(profile, workerInvocation(['full-sync', 'serve'])), /dedicated one-shot service/);
+});

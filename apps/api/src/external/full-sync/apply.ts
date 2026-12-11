@@ -1,4 +1,5 @@
 import type {PoolClient} from 'pg';
+import type {ExternalUpsertCandidate} from '@hd/contracts/admin';
 import {admitFormalListing,formalWithdrawal,isFormalListingAdmitted} from '../formal-admission.js';
 import {applyFormalCandidate,reprojectFormalListing} from '../store.js';
 import {adaptSourceDocuments,loadSourceDocuments,persistSourceDocument,refreshSourceSegments} from '../sources/index.js';
@@ -59,7 +60,9 @@ export const applyFullSource:FullApply=async(tx,input)=>{
  input.observe?.('source_heads');
  await tx.query('SELECT pg_advisory_xact_lock(78291332)');
  for(const doc of input.documents)await persistSourceDocument(tx,doc);
- const existing=(await tx.query("SELECT source_revision,formal_primary FROM external_listings WHERE provider='chinacarapi' AND platform_id=$1 AND external_id=$2",[input.source,input.externalId])).rows[0];
+ const existing=(await tx.query<{source_revision:string;formal_primary:boolean;source_data?:ExternalUpsertCandidate|null}>(
+  `SELECT source_revision,formal_primary${input.preserveInspection?',source_data':''}
+   FROM external_listings WHERE provider='chinacarapi' AND platform_id=$1 AND external_id=$2`,[input.source,input.externalId])).rows[0];
  const revision=Number(existing?.source_revision??0)+1;if(!Number.isSafeInteger(revision))throw new FullSyncError('SYNC_REVISION_LIMIT');
  const actor={id:SERVICE_ACTOR,requestId:`full:${input.batchId}`};
  if(input.operation==='withdraw'){
@@ -68,9 +71,16 @@ export const applyFullSource:FullApply=async(tx,input)=>{
   input.observe?.('load_source_documents');
   const projection=adaptSourceDocuments(await loadSourceDocuments(tx,{provider:'chinacarapi',source:input.source,externalId:input.externalId}),revision,input.at);
   if(!projection)throw new FullSyncError('SYNC_DETAILS_INCOMPLETE');
+  if(input.preserveInspection){
+   if(!existing?.source_data)throw new FullSyncError('SYNC_PRICE_RECOVERY_INSPECTION_CONFLICT');
+   projection.candidate.inspection=existing.source_data.inspection;
+   // Staff copies resolve their report through the published source listing URL.
+   projection.candidate.listingUrl=existing.source_data.listingUrl;
+  }
   const result=await applyFormalCandidate(tx,projection.candidate,actor,input.batchId,{id:input.canonicalId,primary:existing?.formal_primary??false},{deferMedia:true,observe:input.observe});
   input.observe?.('media_and_segments');
-  const segments=await refreshSourceSegments(tx,result.listingId,projection,input.at);if(segments.changed)await tx.query('UPDATE external_catalog_state SET revision=revision+1 WHERE id=1');
+  const segments=await refreshSourceSegments(tx,result.listingId,projection,input.at,input.preserveInspection);
+  if(segments.changed)await tx.query('UPDATE external_catalog_state SET revision=revision+1 WHERE id=1');
  }
  input.observe?.('representative');
  await chooseRepresentative(tx,input.canonicalId);

@@ -9,7 +9,7 @@ export type Change={id:number;source:Source;vehicleId:string;type:'new'|'price'|
 export type Changes={cursor:number;nextCursor:number;hasMore:boolean;changes:Change[];rawResponse:Raw};
 export type Bulk={results:Array<Record<string,unknown>&{id:string;source:Source}>;notFound:string[];rawResponse:Raw};
 export type ApplyInput={source:Source;externalId:string;canonicalId:string;operation:'upsert'|'withdraw';documents:SourceDocument[];at:string;batchId:string;
- observe?:(stage:DetailWriteStage)=>void};
+ preserveInspection?:true;observe?:(stage:DetailWriteStage)=>void};
 export type FullApply=(tx:PoolClient,input:ApplyInput)=>Promise<void>;
 export class FullSyncError extends Error{affectedIds?:string[];constructor(readonly code:string,readonly retryAfterMs=0){super(code);}}
 export const LIMITS={bulk:500,events:2000,dbBatch:100,pool:2,rps:2,bodyBytes:16*1024*1024,rotationDays:7,deltaMs:300_000} as const;

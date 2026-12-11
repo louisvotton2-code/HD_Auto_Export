@@ -1,10 +1,12 @@
 import path from 'node:path';
+import {createHash} from 'node:crypto';
 import {mkdir} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {classifyCapacityFailure,createDatabase} from '../../db/index.js';
 import {readDatabaseEnvironment,readLocalSecret} from '../../local-secrets.js';
 import {protectSourceBackup,releaseSourceReferences} from '../sources/index.js';
 import {FullSyncError} from './types.js';
+import {priceRecoveryArchive,priceRecoveryPermit,priceRecoveryPermitPath,readPriceRecoveryPermit,requireRecovery} from './archived-price-recovery.js';
 import {reserveBulkQuota} from './quota.js';
 import {FullSyncClient} from './client.js';
 import {FullSyncWorker,configureFullSync} from './engine.js';
@@ -78,6 +80,36 @@ async function main(){
      catch{throw new FullSyncError('SYNC_ADMISSION_CAPACITY_APPROVAL_INVALID');}
     }).catch(admissionOperationError):await inspectAdmissionChange(db,request.data).catch(admissionOperationError);
     console.log(JSON.stringify(result));
+   }
+   return;
+  }
+  if(command==='run'&&(flags.has('--plan')||flags.get('--mode')==='recover-archived-price')){
+   requireRecovery(flags.size===2&&flags.get('--mode')==='recover-archived-price'&&
+    flags.get('--plan')===priceRecoveryPermitPath&&env.FULL_SYNC_ARCHIVE_ROOT===priceRecoveryArchive,'SYNC_USAGE');
+   const sealed=await readPriceRecoveryPermit();
+   const digest=createHash('sha256').update(sealed).digest('hex');
+   let data:unknown;
+   try{data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(sealed));}catch{throw new FullSyncError('SYNC_PRICE_RECOVERY_AUTHORITY');}
+   const parsed=priceRecoveryPermit.safeParse(data);
+   requireRecovery(parsed.success,'SYNC_PRICE_RECOVERY_AUTHORITY');
+   const {schemaVersion,release,actorId,issuedAt,expiresAt,eventSha256,detailRefsSha256,...request}=parsed.data;
+   const assertAuthority=async()=>{
+    const current=createHash('sha256').update(await readPriceRecoveryPermit()).digest('hex');
+    const now=Date.now(),issued=Date.parse(issuedAt),expires=Date.parse(expiresAt);
+    requireRecovery(release===env.HD_RELEASE_ID&&issued<=now&&expires>now&&expires-issued<=120_000&&
+     current===digest,'SYNC_PRICE_RECOVERY_AUTHORITY');
+   };
+   await assertAuthority();
+   const noNetworkClient=new FullSyncClient('archive-only',{fetch:async()=>{throw new FullSyncError('SYNC_PRICE_RECOVERY_NETWORK_DISABLED');}});
+   worker=new FullSyncWorker(db,noNetworkClient,priceRecoveryArchive,undefined,undefined,heavyWorkPausePercent,projectedPeakPausePercent);
+   if(!await worker.acquire()){process.exitCode=75;return;}
+   try{
+    const result=await worker.recoverArchivedPrice(request,{id:actorId,requestId:'full-sync:archived-price'},
+     {eventSha256,detailRefsSha256,assertAuthority});
+    console.log(JSON.stringify(result));
+   }catch(error){
+    if(classifyCapacityFailure(error).code==='SQL_STATEMENT_CANCELLED')throw new FullSyncError('SYNC_DETAIL_SQL_TIMEOUT');
+    throw error;
    }
    return;
   }

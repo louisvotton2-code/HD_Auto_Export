@@ -79,13 +79,23 @@ export async function refreshInspectionEvidence(tx:PoolClient,listingId:string,l
   SELECT $1,$2,'inspection',$3+ordinality-1,value FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS p(value,ordinality)`,[listingId,locale,offset,JSON.stringify(items.slice(offset,offset+100))]);
  return true;
 }
-export async function refreshVehicleEvidence(tx:PoolClient,listingId:string,projection:VehicleEvidenceProjection){
+export async function refreshVehicleEvidence(tx:PoolClient,listingId:string,projection:VehicleEvidenceProjection,preserveInspection=false){
+ const savedStatus=preserveInspection?await tx.query<{locale:Locale;status:Status}>(`
+  SELECT q.locale,coalesce(history.status,inspection.status,'unknown') AS status FROM unnest($2::text[]) AS q(locale)
+  LEFT JOIN external_vehicle_evidence_sets history ON (history.listing_id,history.locale,history.kind)=($1,q.locale,'price-history')
+  LEFT JOIN external_vehicle_evidence_sets inspection ON (inspection.listing_id,inspection.locale,inspection.kind)=($1,q.locale,'inspection')`,
+ [listingId,locales]):null;
+ const statusByLocale=new Map(savedStatus?.rows.map(row=>[row.locale,row.status]));
  let changed=false;
  for(const locale of locales){const {extras,inspection,history}=projection[locale];
   const result=await tx.query(`INSERT INTO external_vehicle_extras(listing_id,locale,data,export_status) VALUES($1,$2,$3,$4) ON CONFLICT(listing_id,locale) DO UPDATE SET data=excluded.data,export_status=excluded.export_status WHERE external_vehicle_extras.data IS DISTINCT FROM excluded.data RETURNING listing_id`,[listingId,locale,JSON.stringify(extras),extras.exportStatus]);changed||=!!result.rowCount;
-  const inspectionChanged=await refreshInspectionEvidence(tx,listingId,locale,inspection);changed=changed||inspectionChanged;
-  for(const kind of ['price-history'] as const){const items=history,revision=jsonHash([locale,kind,items,inspection.status]);
-   const updated=await tx.query(`INSERT INTO external_vehicle_evidence_sets(listing_id,locale,kind,source_revision,total,status) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(listing_id,locale,kind) DO UPDATE SET source_revision=excluded.source_revision,total=excluded.total,status=excluded.status WHERE external_vehicle_evidence_sets.source_revision<>excluded.source_revision RETURNING listing_id`,[listingId,locale,kind,revision,items.length,inspection.status]);
+  if(!preserveInspection){
+   const inspectionChanged=await refreshInspectionEvidence(tx,listingId,locale,inspection);
+   changed=changed||inspectionChanged;
+  }
+  const historyStatus=statusByLocale.get(locale)??inspection.status;
+  for(const kind of ['price-history'] as const){const items=history,revision=jsonHash([locale,kind,items,historyStatus]);
+   const updated=await tx.query(`INSERT INTO external_vehicle_evidence_sets(listing_id,locale,kind,source_revision,total,status) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(listing_id,locale,kind) DO UPDATE SET source_revision=excluded.source_revision,total=excluded.total,status=excluded.status WHERE external_vehicle_evidence_sets.source_revision<>excluded.source_revision RETURNING listing_id`,[listingId,locale,kind,revision,items.length,historyStatus]);
    if(!updated.rowCount)continue;changed=true;await tx.query('DELETE FROM external_vehicle_evidence WHERE listing_id=$1 AND locale=$2 AND kind=$3',[listingId,locale,kind]);
    for(let offset=0;offset<items.length;offset+=100)await tx.query(`INSERT INTO external_vehicle_evidence(listing_id,locale,kind,position,data) SELECT $1,$2,$3,$4+ordinality-1,value FROM jsonb_array_elements($5::jsonb) WITH ORDINALITY AS p(value,ordinality)`,[listingId,locale,kind,offset,JSON.stringify(items.slice(offset,offset+100))]);
   }
