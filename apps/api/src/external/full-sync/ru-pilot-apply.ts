@@ -4,10 +4,10 @@ import { physicalCleanupAllowed } from '../../backup-lease.js';
 import type { Database } from '../../db/index.js';
 import { canonicalJson, jsonHash, sha256 } from '../normalize.js';
 import {
-  archiveSourceDocuments, loadSourceDocuments, persistSourceBlob, persistSourceDocument, protectSourceBlob,
+  archiveSourceDocuments, decodeSourceBlob, loadSourceDocuments, persistSourceBlob, persistSourceDocument, protectSourceBlob,
   sourceDocumentHash, type SourceConfigurationItem, type SourceDocument,
 } from '../sources/index.js';
-import { planRussianRefresh } from './ru-pilot-projection.js';
+import { planRussianRefresh, projectArchivedRussianFields } from './ru-pilot-projection.js';
 import { LIMITS, type Bulk, type Source } from './types.js';
 
 export type RuPilotTarget = Parameters<typeof planRussianRefresh>[0]['beforeRequest'] & {
@@ -185,9 +185,10 @@ export async function readRuRefreshTargets(db: Database, ids: readonly RuRefresh
   });
 }
 
-async function config(tx: PoolClient, listingId: string, complete: boolean) {
+async function config(tx: PoolClient, listingId: string, complete: boolean, lock = true) {
   const limit = complete ? maxCompleteItems : 100;
-  const row = (await tx.query<Config>(configSql, [listingId,limit,complete ? maxCompleteConfigurationBytes : null])).rows[0];
+  const query = lock ? configSql : configSql.replace(' FOR UPDATE OF s NOWAIT', '');
+  const row = (await tx.query<Config>(query, [listingId,limit,complete ? maxCompleteConfigurationBytes : null])).rows[0];
   if (!row || row.total < (complete ? 0 : 3) || row.total > limit || row.entries.length !== row.total ||
     row.entries.some((entry, index) => entry.position !== index || typeof entry.data?.id !== 'string') ||
     new Set(row.entries.map(entry => entry.data.id)).size !== row.total) return;
@@ -329,6 +330,179 @@ async function writeConfiguration(tx: PoolClient, listingId: string, initial: No
 }
 
 class Yield extends Error {}
+
+type ArchivedRussianResponse = {
+  row: Bulk['results'][number];
+  observedAt: string;
+  responseSha256: string;
+  reference: string;
+};
+type ArchiveOverlayOptions = {
+  ordinal: number;
+  operationSha256: string;
+  expected?: string;
+  apply: boolean;
+  deadline?: number;
+  assertAuthority?: () => Promise<void>;
+};
+type ArchiveOverlayResult = {
+  status: string;
+  proof?: string;
+  changedFields?: readonly string[];
+  beforeRevision?: string;
+  afterRevision?: string;
+};
+
+async function lockArchiveOverlay(tx: PoolClient, source: Source, externalId: string, listingId: string) {
+  const lease = (await tx.query<NativeLease>(`
+    SELECT l.pid,s.worker_fence::text AS fence FROM public.external_full_sync s
+    JOIN pg_locks l ON l.locktype='advisory' AND l.objid=78291333 AND l.classid=0 AND l.objsubid=1
+      AND l.mode='ExclusiveLock' AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+    WHERE s.id=1 FOR SHARE OF s NOWAIT`)).rows[0];
+  if (!lease || !await physicalCleanupAllowed(tx) ||
+      !(await tx.query('SELECT pg_try_advisory_xact_lock(78291332) AS held')).rows[0]?.held ||
+      !(await tx.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS held',
+        [`chinacarapi:${source}:${externalId}`])).rows[0]?.held) return;
+  const state = await nativeState(tx,lease);
+  if (!state?.ready) return;
+  const member = await tx.query(`SELECT 1 FROM public.external_full_members
+    WHERE (source,external_id)=($1,$2) FOR UPDATE NOWAIT`, [source,externalId]);
+  const listing = await tx.query(`SELECT 1 FROM public.external_listings
+    WHERE (id,provider,platform_id,external_id)=($1,'chinacarapi',$2,$3) FOR UPDATE NOWAIT`,
+  [listingId,source,externalId]);
+  if (member.rowCount !== 1 || listing.rowCount !== 1) return;
+  return {lease,state};
+}
+
+type AuthorityBlob = Parameters<typeof decodeSourceBlob>[0] & {
+  kind: 'detail' | 'specs';
+  locale: SourceDocument['locale'];
+  observed_at: string;
+  source_updated_at: string | null;
+  merged_payload: unknown;
+};
+
+async function archiveOverlayAuthorities(tx: PoolClient, current: RuPilotTarget, response: ArchivedRussianResponse) {
+  const rows = (await tx.query<AuthorityBlob>(`
+    WITH times AS MATERIALIZED (
+      SELECT CASE WHEN pg_input_is_valid($4::text,'timestamp with time zone')
+        THEN $4::timestamptz END AS archive_at,$3::timestamptz AS published_at,$5::timestamptz AS observed_at
+    )
+    SELECT h.kind,h.locale,h.observed_at::text AS observed_at,d.source_updated_at::text AS source_updated_at,
+      b.hash,b.payload,b.raw_text,b.compressed,b.raw_exact,h.merged_payload
+    FROM public.external_source_heads h JOIN public.external_source_documents d
+      ON (d.id,d.provider,d.source,d.external_id,d.kind,d.locale)=
+         (h.document_id,h.provider,h.source,h.external_id,h.kind,h.locale)
+    JOIN public.external_source_blobs b ON b.hash=d.hash CROSS JOIN times
+    WHERE (h.provider,h.source,h.external_id)=('chinacarapi',$1,$2)
+      AND (h.kind='specs' OR (h.kind='detail' AND h.locale IN ('en','zh','ru')))
+      AND times.archive_at BETWEEN times.published_at AND times.observed_at
+      AND (h.kind<>'detail' OR h.locale='ru' OR (d.source_updated_at=times.published_at
+        AND CASE WHEN pg_input_is_valid(h.merged_payload->>'updatedAt','timestamp with time zone')
+          THEN (h.merged_payload->>'updatedAt')::timestamptz=times.published_at ELSE false END))
+      AND (h.kind<>'detail' OR h.locale<>'ru' OR
+        (d.source_updated_at<=times.archive_at AND h.observed_at<times.observed_at))
+      AND coalesce(octet_length(b.compressed),octet_length(b.raw_text),octet_length(b.payload::text))<=524288
+    ORDER BY h.kind,h.locale`,
+  [current.source,current.externalId,current.publishedSourceUpdatedAt,response.row.updatedAt,response.observedAt])).rows;
+  // A missing, oversized or mismatched head must never vanish as a potential veto.
+  const count = (await tx.query<{count:number}>(`SELECT count(*)::int FROM public.external_source_heads
+    WHERE (provider,source,external_id)=('chinacarapi',$1,$2)
+      AND (kind='specs' OR (kind='detail' AND locale IN ('en','zh','ru')))`,
+  [current.source,current.externalId])).rows[0]?.count;
+  if (rows.length !== count || !['en','zh'].every(locale => rows.some(row => row.kind === 'detail' && row.locale === locale))) return;
+  const identity = {provider:'chinacarapi',source:current.source,externalId:current.externalId} as const;
+  const authorities: SourceDocument[] = [];
+  const effectiveAuthorities: SourceDocument[] = [];
+  for (const row of rows) {
+    const decoded = decodeSourceBlob(row);
+    if ((decoded.rawText === null ? jsonHash(decoded.payload) : sha256(decoded.rawText)) !== row.hash) return;
+    if (decoded.payload === null || typeof decoded.payload !== 'object' || Array.isArray(decoded.payload)) return;
+    const metadata = {identity,kind:row.kind,locale:row.locale,observedAt:row.observed_at,sourceUpdatedAt:row.source_updated_at};
+    authorities.push({...metadata,payload:decoded.payload});
+    effectiveAuthorities.push({...metadata,payload:row.merged_payload});
+  }
+  const authorityTimes = authorities.filter(doc => doc.kind === 'detail' && doc.locale !== 'ru').map(doc =>
+    (doc.payload as {updatedAt?:unknown}).updatedAt);
+  if (authorityTimes.some(time => typeof time !== 'string' || !exactTime.test(time))) return;
+  const exact = (await tx.query<{matched:boolean}>(`SELECT bool_and(CASE
+    WHEN pg_input_is_valid(value,'timestamp with time zone') THEN value::timestamptz=$2::timestamptz ELSE false END) AS matched
+    FROM unnest($1::text[]) value`, [authorityTimes,current.publishedSourceUpdatedAt])).rows[0]?.matched;
+  return exact ? {identity,authorities,effectiveAuthorities,hashes:rows.map(row=>row.hash)} : undefined;
+}
+
+/** No supplier client, source-head updates or native job changes are reachable from this operation. */
+export async function applyRuArchiveOverlay(db: Database, targetFromArchive: RuPilotTarget,
+  response: ArchivedRussianResponse, options: ArchiveOverlayOptions): Promise<ArchiveOverlayResult> {
+  const {source,externalId,listingId,canonicalId} = targetFromArchive;
+  const {row,observedAt,responseSha256,reference} = response;
+  const {apply,expected,operationSha256,ordinal,deadline,assertAuthority} = options;
+  if (!uuid.test(listingId) || !idPattern.test(externalId) || !['che168','dongchedi'].includes(source) ||
+      row.id !== externalId || row.source !== source || !digest.test(responseSha256) || !digest.test(operationSha256) ||
+      !/^ru-pilot:(?:ru-pilot-[a-f0-9]{32}|[a-z0-9][a-z0-9-]{7,43}-batch-[0-9]{6})$/u.test(reference) ||
+      !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > 16 ||
+      !exactTime.test(observedAt) || !Number.isFinite(Date.parse(observedAt)) ||
+      (!apply && expected !== undefined) ||
+      (apply && (!expected || !digest.test(expected) || !Number.isFinite(deadline) || !assertAuthority)))
+    throw new Error('RU_ARCHIVE_OVERLAY_INPUT');
+  const sourceUpdatedAt = row.updatedAt;
+  if (typeof sourceUpdatedAt !== 'string' || !exactTime.test(sourceUpdatedAt) || row.status !== 'active')
+    return {status:'source_unverified'};
+  try {
+    return await db.transaction(async tx => {
+      await tx.query(apply ? 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED' :
+        'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await tx.query(settings);
+      if (apply && deadline! <= Date.now()) return {status:'yield_to_native'};
+      const native = apply ? await lockArchiveOverlay(tx,source,externalId,listingId) : undefined;
+      if (apply && !native) return {status:'yield_to_native'};
+      const pinned = await tx.query(`SELECT 1 FROM public.external_source_blob_refs r
+        JOIN public.external_source_blobs b USING(hash)
+        WHERE (r.hash,r.kind,r.reference)=($1,'pending',$2) AND b.raw_exact`, [responseSha256,reference]);
+      if (pinned.rowCount !== 1) return {status:'archive_unverified'};
+      const current = target((await targetRows(tx,[{source,externalId}]))[0]);
+      if (!eligible(current) || current.listingId !== listingId || current.canonicalId !== canonicalId)
+        return {status:'yield_to_native'};
+      const initial = await config(tx,listingId,true,apply);
+      if (!initial || initial.revision !== current.configurationRevision) return {status:'configuration_unverified'};
+      const raw = await archiveOverlayAuthorities(tx,current,response);
+      if (!raw) return {status:'source_unverified'};
+      const proposal = projectArchivedRussianFields({current,authorities:raw.authorities,
+        effectiveAuthorities:raw.effectiveAuthorities,currentConfiguration:initial.items,
+        response:{identity:raw.identity,kind:'detail',locale:'ru',observedAt,sourceUpdatedAt,payload:row}});
+      if (!proposal) return {status:'facts_unverified'};
+      const changes = initial.entries.flatMap((entry,index) => {
+        const next = proposal[index]!;
+        return canonicalJson(next) === canonicalJson(entry.data) ? [] : [{position:entry.position,previous:entry.data,next}];
+      });
+      if (!changes.length) return {status:'unchanged'};
+      const changedFields = changes.map(change=>change.previous.id);
+      const afterRevision = jsonHash([listingId,'ru','configuration',proposal]);
+      const proof = jsonHash([operationSha256,ordinal,reference,responseSha256,observedAt,current,raw.hashes,changes]);
+      const result = {proof,changedFields,beforeRevision:initial.revision,afterRevision};
+      if (!apply) return {status:'ready',...result};
+      if (proof !== expected) return {status:'snapshot_changed'};
+      const revision = await writeConfiguration(tx,listingId,initial,proposal,true);
+      if (revision !== afterRevision) throw new Error('RU_ARCHIVE_OVERLAY_PUBLICATION');
+      const record = {schemaVersion:1,operationSha256,ordinal,reference,responseSha256,observedAt,listingId,
+        detailHeads:current.detailHeads,authorityHashes:raw.hashes,...result,changes};
+      const recordSha256 = jsonHash(record);
+      await persistSourceBlob(tx,recordSha256,record);
+      await protectSourceBlob(tx,recordSha256,
+        {kind:'audit',reference:`ru-archive-overlay:${operationSha256}:${reference}:${ordinal}:${proof}`});
+      await assertAuthority!();
+      const end = await nativeState(tx,native!.lease);
+      if (!end?.ready || end.binding !== native!.state.binding || deadline! <= Date.now()) throw new Yield();
+      await assertAuthority!();
+      if (deadline! <= Date.now()) throw new Yield();
+      return {status:'published',...result};
+    });
+  } catch (error) {
+    const code = (error as {code?:unknown})?.code;
+    if (error instanceof Yield || code === '55P03' || code === '57014' || code === '25P04') return {status:'yield_to_native'};
+    throw error;
+  }
+}
 
 async function applyOne(db: Database, beforeRequest: RuPilotTarget, row: Bulk['results'][number],
   response: Response, reference: string, expiresAt: number, scope: 'complete' | undefined,

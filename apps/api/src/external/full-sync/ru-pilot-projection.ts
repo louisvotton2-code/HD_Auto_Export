@@ -64,6 +64,78 @@ const fields = {transmissionType: gearbox, driveType: drive, emissionStandard: e
 
 type Projection = NonNullable<ReturnType<typeof adaptSourceDocuments>>;
 type CoverageCounts = {verified: number; localized: number; retained: number; unmatchedSource: number};
+
+/** Reuse the same technical dictionary, but require positive equivalence even for identical raw labels. */
+export function projectArchivedRussianFields(input: {
+  current: Snapshot;
+  currentConfiguration: readonly SourceConfigurationItem[];
+  authorities: readonly SourceDocument[];
+  effectiveAuthorities: readonly SourceDocument[];
+  response: SourceDocument;
+}): readonly SourceConfigurationItem[] | null {
+  const {current, currentConfiguration, authorities, effectiveAuthorities, response} = input;
+  const english = authorities.find(doc => doc.kind === 'detail' && doc.locale === 'en');
+  const chinese = authorities.find(doc => doc.kind === 'detail' && doc.locale === 'zh');
+  if (!english || !chinese || response.kind !== 'detail' || response.locale !== 'ru' ||
+      [english, chinese, response].some(doc => doc.identity.provider !== 'chinacarapi' ||
+        doc.identity.source !== current.source || doc.identity.externalId !== current.externalId)) return null;
+  const en = object(english.payload);
+  const zh = object(chinese.payload);
+  const ru = object(response.payload);
+  const effective = effectiveAuthorities.filter(doc => doc.kind === 'detail' && doc.locale !== 'ru')
+    .map(doc => object(doc.payload));
+  const detail = [en, zh, ru, ...effective];
+  const allAuthority = [...authorities, ...effectiveAuthorities];
+  const storedModelIds = allAuthority.filter(doc => doc.kind === 'detail').map(doc => object(object(doc.payload).model).id);
+  const expectedModelId = object(en.model).id;
+  const modelMissingThroughout = storedModelIds.every(id => id == null) && detail.every(row => object(row.model).id == null);
+  const sameVehicle = detail.every(row => row.status === 'active' && row.source === current.source &&
+    row.id === current.externalId && ['make', 'model', 'trim'].every(key => {
+      // Some legitimate source rows have a stable trim and make but omit model ID in every language.
+      if (key === 'model' && modelMissingThroughout) return true;
+      const id = object(row[key]).id;
+      return ((typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isSafeInteger(id))) &&
+        id === object(en[key]).id;
+    })) && storedModelIds.every(id => id == null || id === expectedModelId);
+  const expectedPrice = amount(current.publishedCny);
+  if (!sameVehicle || expectedPrice === null || expectedPrice <= 0n ||
+      detail.some(row => amount(object(row.price).cny) !== expectedPrice)) return null;
+
+  const sheets = allAuthority.filter(doc => doc.kind === 'specs');
+  if (sheets.some(sheet => String(object(sheet.payload).trimId ?? '') !== String(object(en.trim).id))) return null;
+  const russian = adaptSourceDocuments([response], current.revision, response.observedAt);
+  if (!russian) return null;
+  const rendered = uniqueConfiguration(russian.fullConfiguration.ru);
+  const currentRows = uniqueConfiguration(currentConfiguration);
+  const englishSpecs = object(en.specs);
+  const russianSpecs = object(ru.specs);
+  const otherSpecs = [...allAuthority.filter(doc => doc.kind === 'detail').map(doc => object(object(doc.payload).specs)),
+    ...sheets.map(doc => {
+      const payload = object(doc.payload);
+      return object(payload.summary ?? payload.specs ?? payload);
+    })];
+  return currentConfiguration.map(item => {
+    if (item.value.status !== 'ready' || !['en', 'zh'].includes(item.value.contentLocale)) return item;
+    const field = item.id.startsWith('specs.') ? item.id.slice('specs.'.length) : '';
+    if (!Object.hasOwn(fields, field) || !currentRows.get(item.id)) return item;
+    const canonical = fields[field as keyof typeof fields];
+    const fact = canonical(englishSpecs[field]);
+    if (fact === null || fact === 'other' || canonical(russianSpecs[field]) !== fact ||
+        canonical(item.value.text) !== fact ||
+        otherSpecs.some(specs => normalized(specs[field]) && canonical(specs[field]) !== fact)) return item;
+    if (field === 'transmissionType') {
+      const count = gears(englishSpecs.gears);
+      const publishedGears = currentRows.get('specs.gears');
+      if (count === null || gears(russianSpecs.gears) !== count ||
+          (publishedGears && gears(publishedGears.value.text) !== count) ||
+          otherSpecs.some(specs => specs.gears != null && specs.gears !== '' && gears(specs.gears) !== count)) return item;
+    }
+    const next = rendered.get(item.id);
+    if (!next || next.value.status !== 'ready' || next.value.contentLocale !== 'ru' ||
+        canonical(next.value.text) !== fact || normalized(next.name.text) !== normalized(item.name.text)) return item;
+    return {...item, value: next.value};
+  });
+}
 const configurationState = new Map([
   ['标配', 'standard'], ['standard', 'standard'], ['стандарт', 'standard'],
   ['选配', 'optional'], ['optional', 'optional'], ['опция', 'optional'],
