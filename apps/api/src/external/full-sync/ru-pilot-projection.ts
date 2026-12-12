@@ -61,6 +61,25 @@ function gears(value: unknown) {
 }
 
 const fields = {transmissionType: gearbox, driveType: drive, emissionStandard: emission};
+type ExtendedField = 'bodyType' | 'energyType';
+export type ArchivedRussianFieldStatus = 'ready' | 'already_russian' | 'unchanged' | 'conflict' | 'unverified';
+export type ArchivedRussianFieldReview = Record<string, ArchivedRussianFieldStatus>;
+type ExtraReview = {
+  body: string | null;
+  powertrain: string | null;
+  statuses: ArchivedRussianFieldReview;
+};
+
+function localizedEnum(field: ExtendedField, input: unknown) {
+  const value = normalized(input);
+  return supplierTechnicalEnum(field,value,'en') ?? supplierTechnicalEnum(field,value,'ru') ??
+    supplierTechnicalEnum(field,value,'zh');
+}
+
+// Only generated, stable slot keys enter the diagnostic receipt. Sheet IDs can contain provider text.
+function extraReviewKey(id: string) {
+  return /^specs\.[A-Za-z]+(?:\.[A-Za-z0-9]+)?$/u.test(id) || /^equipment\.\d+\.\d+$/u.test(id);
+}
 
 type Projection = NonNullable<ReturnType<typeof adaptSourceDocuments>>;
 type CoverageCounts = {verified: number; localized: number; retained: number; unmatchedSource: number};
@@ -72,8 +91,9 @@ export function projectArchivedRussianFields(input: {
   authorities: readonly SourceDocument[];
   effectiveAuthorities: readonly SourceDocument[];
   response: SourceDocument;
+  extra?: ExtraReview;
 }): readonly SourceConfigurationItem[] | null {
-  const {current, currentConfiguration, authorities, effectiveAuthorities, response} = input;
+  const {current, currentConfiguration, authorities, effectiveAuthorities, response, extra} = input;
   const english = authorities.find(doc => doc.kind === 'detail' && doc.locale === 'en');
   const chinese = authorities.find(doc => doc.kind === 'detail' && doc.locale === 'zh');
   if (!english || !chinese || response.kind !== 'detail' || response.locale !== 'ru' ||
@@ -114,6 +134,19 @@ export function projectArchivedRussianFields(input: {
       const payload = object(doc.payload);
       return object(payload.summary ?? payload.specs ?? payload);
     })];
+  if (extra) {
+    // Native mapping can fall back to a spec when it does not recognize top-level fuel.
+    // Use both independent raw facts here, including nonempty values in stored or merged details.
+    const storedFuel = allAuthority.filter(doc=>doc.kind==='detail').map(doc=>object(doc.payload).fuel);
+    const fuels = [en.fuel,zh.fuel,ru.fuel,...storedFuel.filter(value=>value!=null && value!=='')];
+    const context = { rendered, currentRows, englishSpecs, russianSpecs, otherSpecs, fuels, extra };
+    const items = currentConfiguration.map(item => projectExtraArchivedValue(item,context));
+    for (const item of russian.fullConfiguration.ru) {
+      if (!currentRows.has(configurationKey(item)) && extraReviewKey(item.id))
+        extra.statuses[item.id] = 'unverified';
+    }
+    return items;
+  }
   return currentConfiguration.map(item => {
     if (item.value.status !== 'ready' || !['en', 'zh'].includes(item.value.contentLocale)) return item;
     const field = item.id.startsWith('specs.') ? item.id.slice('specs.'.length) : '';
@@ -135,6 +168,52 @@ export function projectArchivedRussianFields(input: {
         canonical(next.value.text) !== fact || normalized(next.name.text) !== normalized(item.name.text)) return item;
     return {...item, value: next.value};
   });
+}
+
+function projectExtraArchivedValue(item: SourceConfigurationItem, context: {
+  rendered: ReturnType<typeof uniqueConfiguration>;
+  currentRows: ReturnType<typeof uniqueConfiguration>;
+  englishSpecs: RecordValue;
+  russianSpecs: RecordValue;
+  otherSpecs: readonly RecordValue[];
+  fuels: readonly unknown[];
+  extra: ExtraReview;
+}): SourceConfigurationItem {
+  const {rendered,currentRows,englishSpecs,russianSpecs,otherSpecs,fuels,extra} = context;
+  const key = configurationKey(item);
+  const next = rendered.get(key);
+  const field = item.id === 'specs.bodyType' ? 'bodyType' : item.id === 'specs.energyType' ? 'energyType' : null;
+  const keep = (status: ArchivedRussianFieldStatus) => {
+    extra.statuses[item.id] = status;
+    return item;
+  };
+  if (!field) {
+    if (extraReviewKey(item.id) && !['specs.transmissionType','specs.driveType','specs.emissionStandard'].includes(item.id))
+      return keep(next && item.value.status === 'ready' && next.value.status === 'ready' &&
+        item.value.text === next.value.text ? 'unchanged' : 'unverified');
+    return item;
+  }
+  if (!currentRows.get(key) || !next || next.name.status !== 'ready' || item.name.status !== 'ready' ||
+      item.value.status !== 'ready' || next.value.status !== 'ready' ||
+      normalized(next.name.text) !== normalized(item.name.text)) return keep('unverified');
+  const fact = localizedEnum(field,englishSpecs[field]);
+  if (fact === null || fact === 'other') return keep('unverified');
+  const compared = [russianSpecs[field],item.value.text,next.value.text,
+    ...otherSpecs.map(specs=>specs[field]).filter(value=>normalized(value))].map(value=>localizedEnum(field,value));
+  if (field === 'energyType') compared.push(...fuels.map(value=>localizedEnum('energyType',value)));
+  const published = field === 'bodyType' ? extra.body : extra.powertrain;
+  if (compared.some(value=>value !== null && value !== 'other' && value !== fact) ||
+      (published && !['unknown','other'].includes(published) && published !== fact))
+    return keep('conflict');
+  if (compared.some(value=>value !== fact) ||
+      (field === 'energyType' && published !== fact))
+    return keep('unverified');
+  if (item.value.contentLocale === 'ru') return keep('already_russian');
+  if (next.value.text === item.value.text) return keep('unchanged');
+  if (next.value.contentLocale !== 'ru' || !['en','zh'].includes(item.value.contentLocale))
+    return keep('unverified');
+  extra.statuses[item.id] = 'ready';
+  return {...item,value:next.value};
 }
 const configurationState = new Map([
   ['标配', 'standard'], ['standard', 'standard'], ['стандарт', 'standard'],
@@ -184,10 +263,8 @@ function equivalentConfiguration(a: SourceConfigurationItem, b: SourceConfigurat
   }
   if (a.id === 'specs.bodyType' || a.id === 'specs.energyType') {
     const category = a.id === 'specs.bodyType' ? 'bodyType' : 'energyType';
-    const known = (value: string) => supplierTechnicalEnum(category, value, 'en')
-      ?? supplierTechnicalEnum(category, value, 'ru') ?? supplierTechnicalEnum(category, value, 'zh');
-    const expected = known(left);
-    return expected !== null && expected !== 'other' && expected === known(right);
+    const expected = localizedEnum(category,left);
+    return expected !== null && expected !== 'other' && expected === localizedEnum(category,right);
   }
   if (!a.id.startsWith('equipment.') && !a.id.startsWith('sheet.')) return false;
   const state = configurationState.get(left);

@@ -11,6 +11,7 @@ import { readConfig } from '../src/config.js';
 import { createDatabase, type Database } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
 import { applyFullSource } from '../src/external/full-sync/apply.js';
+import { retryArchiveNativeRow } from '../src/external/full-sync/ru-archive-overlay-cli.js';
 import { applyRuArchiveOverlay, readRuRefreshTargets, type RuPilotTarget } from '../src/external/full-sync/ru-pilot-apply.js';
 import { sha256 } from '../src/external/normalize.js';
 import { persistSourceDocument, persistSourceResponse, protectSourceBlob, type SourceDocument } from '../src/external/sources/index.js';
@@ -39,7 +40,8 @@ function payload(externalId: string) {
 }
 
 async function seed(db: Database, externalId: string,
-  options: { noGears?: boolean; omitChineseDrive?: boolean; modelMissing?: boolean; ruModelOnly?: boolean } = {}) {
+  options: { noGears?: boolean; omitChineseDrive?: boolean; modelMissing?: boolean; ruModelOnly?: boolean;
+    warranty?: string; bodyType?: string; energyType?: string; fuel?: string } = {}) {
   const identity = { provider: 'chinacarapi', source: 'che168', externalId } as const;
   const canonicalId = `chinacarapi:che168:${externalId}`;
   const body = payload(externalId);
@@ -51,8 +53,13 @@ async function seed(db: Database, externalId: string,
     payload: {
       ...authority,
       ...(options.ruModelOnly && locale === 'ru' ? {model:body.model} : {}),
-      specs: options.noGears ? withoutGears : options.omitChineseDrive && locale === 'zh'
-        ? withoutDrive : authority.specs,
+      ...(options.fuel ? {fuel:options.fuel} : {}),
+      specs: {
+        ...(options.noGears ? withoutGears : options.omitChineseDrive && locale === 'zh' ? withoutDrive : authority.specs),
+        ...(options.warranty ? { warranty: options.warranty } : {}),
+        ...(options.bodyType ? { bodyType: options.bodyType } : {}),
+        ...(options.energyType ? {energyType:options.energyType} : {}),
+      },
     },
   }));
   await db.transaction(async tx => {
@@ -131,11 +138,13 @@ test('archived Russian overlay writes only verified public fields through the Po
   const name = `hd_ext_ru_archive_overlay_${randomBytes(8).toString('hex')}`;
   const media = await mkdtemp(path.join(tmpdir(), 'hd-ru-archive-overlay-media-'));
   let created = false;
+  let permissionRole: string | undefined;
   let runtime: Awaited<ReturnType<typeof buildApp>> | undefined;
   t.after(async () => {
     try {
       await runtime?.app.close();
       if (created) await maintenance.pool.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+      if (permissionRole) await maintenance.pool.query(`DROP ROLE "${permissionRole}"`);
     } finally {
       await maintenance.close();
       await rm(media, { recursive: true, force: true });
@@ -332,6 +341,248 @@ test('archived Russian overlay writes only verified public fields through the Po
       assert.equal(next.status, 'ready');
       assert.deepEqual(next.changedFields, ['specs.emissionStandard']);
       assert.deepEqual(await revisions(db, target.listingId), before);
+    });
+    await t.test('additional scope localizes only positively verified body type and keeps original and unsupported fields', async () => {
+      const target = await seed(db, '9901119', { warranty: 'Three years', bodyType: 'SUV' });
+      const original = payload(target.externalId);
+      const response = await archive(db, {
+        ...original, updatedAt: archiveVersion,
+        specs: {
+          ...original.specs, bodyType: 'внедорожник', warranty: '5 лет',
+          transmissionType: localizedTransmission, driveType: 'передний (FWD)', emissionStandard: localizedEmission,
+        },
+      }, 'additional-body');
+      const options = { ordinal: 5, operationSha256, scope: 'additional' as const };
+      const before = await publicFields(target);
+      const beforeStable = await stableRecord(db, target);
+      const beforeRevision = await revisions(db, target.listingId);
+      const beforeItems = before[2]!.config.items;
+      const oldBody = beforeItems.find(item => item.id === 'specs.bodyType');
+      const warranty = beforeItems.find(item => item.id === 'specs.warranty');
+      assert.equal(oldBody?.value.text, 'SUV');
+      assert.equal(warranty?.value.text, 'Three years');
+      assert.equal(beforeStable.catalog.facts.body, 'suv');
+
+      const plan = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(plan.status, 'ready');
+      assert.ok(plan.proof);
+      assert.deepEqual(plan.changedFields, ['specs.bodyType']);
+      assert.equal(plan.fieldReview?.['specs.bodyType'], 'ready');
+      assert.equal(plan.fieldReview?.['specs.warranty'], 'unverified');
+      assert.deepEqual(await revisions(db, target.listingId), beforeRevision);
+      const originalPlan = await applyRuArchiveOverlay(db,target,response,{ordinal:options.ordinal,operationSha256,apply:false});
+      assert.ok(originalPlan.proof);
+      assert.equal((await applyRuArchiveOverlay(db,target,response,{...options,...authorized(originalPlan.proof)})).status,'snapshot_changed');
+      assert.equal((await applyRuArchiveOverlay(db,target,response,{ordinal:options.ordinal,operationSha256,...authorized(plan.proof)})).status,'snapshot_changed');
+      assert.deepEqual(await revisions(db,target.listingId), beforeRevision);
+
+      const applied = await applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(plan.proof) });
+      assert.equal(applied.status, 'published');
+      assert.deepEqual(applied.changedFields, ['specs.bodyType']);
+      const after = await publicFields(target);
+      assert.deepEqual(await stableRecord(db, target), beforeStable);
+      assert.deepEqual(after.map(({ detail }) => detail), before.map(({ detail }) => detail));
+      for (const index of [0, 1]) assert.deepEqual(after[index]!.config.items, before[index]!.config.items);
+      const afterItems = after[2]!.config.items;
+      assert.deepEqual(afterItems.map(item => item.id), beforeItems.map(item => item.id));
+      const body = afterItems.find(item => item.id === 'specs.bodyType');
+      assert.equal(body?.value.text, 'внедорожник');
+      assert.equal(body?.value.contentLocale, 'ru');
+      assert.deepEqual(body?.name, oldBody?.name);
+      assert.deepEqual(afterItems.filter(item => item.id !== 'specs.bodyType'), beforeItems.filter(item => item.id !== 'specs.bodyType'));
+      const afterRevision = await revisions(db, target.listingId);
+      assert.equal(afterRevision.configuration, applied.afterRevision);
+      assert.equal(afterRevision.filters, beforeRevision.filters);
+      assert.ok(afterRevision.auditCount > beforeRevision.auditCount);
+
+      const retained = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(retained.status, 'unchanged');
+      assert.equal(retained.fieldReview?.['specs.bodyType'], 'already_russian');
+      assert.deepEqual(await revisions(db, target.listingId), afterRevision);
+    });
+
+    await t.test('additional scope refuses body localization when the structured public fact disagrees', async () => {
+      const target = await seed(db, '9901120');
+      const original = payload(target.externalId);
+      const response = await archive(db, {
+        ...original, updatedAt: archiveVersion,
+        specs: { ...original.specs, bodyType: 'седан', emissionStandard: localizedEmission },
+      }, 'additional-body-conflict');
+      const options = { ordinal: 6, operationSha256, scope: 'additional' as const };
+      const ready = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(ready.status, 'ready');
+      assert.ok(ready.proof);
+      assert.deepEqual(ready.changedFields, ['specs.bodyType']);
+
+      await db.pool.query(`UPDATE external_catalog SET facts=jsonb_set(facts,'{body}',to_jsonb('hatchback'::text))
+        WHERE listing_id=$1`, [target.listingId]);
+      const before = await publicFields(target);
+      const beforeRevision = await revisions(db, target.listingId);
+      const beforeStable = await stableRecord(db, target);
+      assert.equal(beforeStable.catalog.facts.body, 'hatchback');
+      const conflicting = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(conflicting.status, 'unchanged');
+      assert.equal(conflicting.fieldReview?.['specs.bodyType'], 'conflict');
+      assert.deepEqual(conflicting.changedFields ?? [], []);
+      const refused = await applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(ready.proof) });
+      assert.notEqual(refused.status, 'published');
+      assert.deepEqual(await stableRecord(db, target), beforeStable);
+      assert.deepEqual(await revisions(db, target.listingId), beforeRevision);
+      assert.deepEqual(await publicFields(target), before);
+    });
+    await t.test('additional energy evidence requires direct fuel agreement even when normal mapping falls back', async () => {
+      const target = await seed(db,'9901121',{fuel:'Electric',energyType:'battery electric vehicle'});
+      const base = payload(target.externalId);
+      const localized = {...base,updatedAt:archiveVersion,
+        specs:{...base.specs,energyType:'Электромобиль'}};
+      const options = {ordinal:7,operationSha256,scope:'additional' as const,apply:false};
+      const before = await revisions(db,target.listingId);
+      for (const [fuel,expected] of [
+        ['Electric','ready'],['дизельный','conflict'],['Гибрид','unverified'],[undefined,'unverified'],
+      ] as const) {
+        const row = await archive(db,{...localized,fuel},`extra-energy-${expected}-${String(fuel)}`);
+        const result = await applyRuArchiveOverlay(db,target,row,options);
+        assert.equal(result.fieldReview?.['specs.energyType'],expected);
+        assert.deepEqual(result.changedFields ?? [],expected === 'ready' ? ['specs.energyType'] : []);
+      }
+      assert.deepEqual(await revisions(db,target.listingId),before);
+    });
+    await t.test('only a native state row collision retries in a fresh transaction under the original approval', async () => {
+      const target = await seed(db, '9901122');
+      const original = payload(target.externalId);
+      const response = await archive(db, {
+        ...original, updatedAt: archiveVersion, specs: { ...original.specs, emissionStandard: localizedEmission },
+      }, 'native-row-retry');
+      const options = { ordinal: 8, operationSha256 };
+      const plan = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(plan.status, 'ready');
+      assert.ok(plan.proof);
+      assert.deepEqual(plan.changedFields, ['specs.emissionStandard']);
+      const expected = plan.proof;
+      const initial = await revisions(db, target.listingId);
+      const business = await stableRecord(db, target);
+      const delays = [1, 5];
+
+      const blocker = await db.pool.connect();
+      try {
+        assert.equal((await blocker.query('SELECT pg_try_advisory_lock(78291332) AS held')).rows[0]!.held, true);
+        try {
+          let formalAttempts = 0;
+          const formal = await retryArchiveNativeRow(async () => {
+            formalAttempts++;
+            return applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(expected) });
+          }, async () => assert.fail('Formal advisory contention must not retry'), delays);
+          assert.equal(formal.status, 'yield_to_native');
+          assert.equal(formal.lockStage, 'formal');
+          assert.equal(formal.sqlState, undefined);
+          assert.equal(formalAttempts, 1);
+          assert.deepEqual(delays, [1, 5]);
+          assert.deepEqual(await revisions(db, target.listingId), initial);
+        } finally {
+          await blocker.query('SELECT pg_advisory_unlock(78291332)');
+        }
+
+        await blocker.query('BEGIN');
+        const state = await blocker.query<{ pid: number; fence: string }>(`SELECT pg_backend_pid() AS pid,
+          worker_fence::text AS fence FROM external_full_sync WHERE id=1 FOR UPDATE`);
+        const workerPid = (await lease.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        assert.notEqual(state.rows[0]!.pid, workerPid);
+        assert.equal(state.rows[0]!.fence, '1');
+
+        // A revoked approval must stop after the first attempt even while a retry is available.
+        let revokedAttempts = 0;
+        const revoked = new Error('Synthetic approval revoked before a retry');
+        await assert.rejects(retryArchiveNativeRow(async () => {
+          revokedAttempts++;
+          return applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(expected) });
+        }, async () => { throw revoked; }, [1]), revoked);
+        assert.equal(revokedAttempts, 1);
+        assert.deepEqual(await revisions(db, target.listingId), initial);
+
+        let attempts = 0;
+        let authorityChecks = 0;
+        const applied = await retryArchiveNativeRow(async () => {
+          attempts++;
+          const result = await applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(expected) });
+          if (attempts === 1) {
+            assert.equal(result.status, 'yield_to_native');
+            assert.equal(result.lockStage, 'native_state');
+            assert.equal(result.sqlState, '55P03');
+            assert.deepEqual(await revisions(db, target.listingId), initial);
+          }
+          return result;
+        }, async () => {
+          authorityChecks++;
+          assert.equal(attempts, 1);
+          assert.deepEqual(await revisions(db, target.listingId), initial);
+          await blocker.query('ROLLBACK');
+        }, delays);
+        assert.equal(attempts, 2);
+        assert.equal(authorityChecks, 1);
+        assert.deepEqual(delays, [5]);
+        assert.equal(applied.status, 'published');
+        assert.deepEqual(applied.changedFields, ['specs.emissionStandard']);
+        assert.deepEqual(await stableRecord(db, target), business);
+        const final = await revisions(db, target.listingId);
+        assert.equal(final.configuration, applied.afterRevision);
+        assert.equal(BigInt(final.catalog), BigInt(initial.catalog) + 1n);
+        assert.equal(final.auditCount, initial.auditCount + 1);
+        const duplicate = await applyRuArchiveOverlay(db, target, response, { ...options, ...authorized(expected) });
+        assert.equal(duplicate.status, 'unchanged');
+        assert.deepEqual(await revisions(db, target.listingId), final);
+      } finally {
+        try {
+          await blocker.query('ROLLBACK');
+        } finally {
+          blocker.release();
+        }
+      }
+    });
+
+    await t.test('a real database permission failure is an immediate denial and consumes no lock retry', async () => {
+      const target = await seed(db, '9901123');
+      const original = payload(target.externalId);
+      const response = await archive(db, {
+        ...original, updatedAt: archiveVersion, specs: { ...original.specs, emissionStandard: localizedEmission },
+      }, 'native-write-permission');
+      const options = { ordinal: 9, operationSha256 };
+      const plan = await applyRuArchiveOverlay(db, target, response, { ...options, apply: false });
+      assert.equal(plan.status, 'ready');
+      assert.ok(plan.proof);
+      const expected = plan.proof;
+
+      const deniedRole = `${name}_read`;
+      await maintenance.pool.query(`CREATE ROLE "${deniedRole}" NOLOGIN`);
+      permissionRole = deniedRole;
+      await db.pool.query(`GRANT USAGE ON SCHEMA public TO "${deniedRole}"`);
+      await db.pool.query(`GRANT SELECT ON public.external_full_sync TO "${deniedRole}"`);
+      const deniedDb: Database = {
+        ...db,
+        transaction: work => db.transaction(async tx => {
+          await tx.query(`SET LOCAL ROLE "${deniedRole}"`);
+          return work(tx);
+        }),
+      };
+      const permissions = await deniedDb.transaction(async tx => (await tx.query(
+        `SELECT current_user AS role,has_table_privilege('public.external_full_sync','SELECT') AS readable,
+           has_table_privilege('public.external_full_sync','UPDATE') AS writable`,
+      )).rows[0]);
+      assert.deepEqual(permissions, { role: deniedRole, readable: true, writable: false });
+
+      const initial = await revisions(db, target.listingId);
+      const delays = [1];
+      let deniedAttempts = 0;
+      const denied = await retryArchiveNativeRow(async () => {
+        deniedAttempts++;
+        return applyRuArchiveOverlay(deniedDb, target, response, { ...options, ...authorized(expected) });
+      }, async () => assert.fail('A denied writer must not retry'), delays);
+      assert.equal(denied.status, 'write_denied');
+      assert.equal(denied.sqlState, '42501');
+      assert.equal(denied.lockStage, 'native_state');
+      assert.equal(deniedAttempts, 1);
+      assert.deepEqual(delays, [1]);
+      assert.deepEqual(await revisions(db, target.listingId), initial);
+      assert.deepEqual(await applyRuArchiveOverlay(db, target, response, { ...options, apply: false }), plan);
     });
   } finally {
     await lease.query('SELECT pg_advisory_unlock(78291333)');
