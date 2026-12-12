@@ -50,6 +50,7 @@ const permitSchema = z.strictObject({
   database, issuedAt: utc, expiresAt: utc, bootId: z.uuid().optional(), responseSha256: digest.optional(), reviewSha256: digest.optional(),
 });
 const ordinal = z.number().int().min(1).max(LIMITS.bulk);
+const archiveProjectionLimit = 32;
 const rowProof = z.strictObject({
   ordinal, status: z.string().regex(/^[a-z][a-z_0-9]{0,63}$/u), proof: digest.optional(),
   changedFields: z.array(z.string()).max(512).optional(),
@@ -61,7 +62,9 @@ const rowProof = z.strictObject({
 });
 const reviewSchema = z.strictObject({
   schemaVersion: z.literal(1), planSha256: digest, responseSha256: digest,
-  scope: z.enum(['established', 'additional']), first: ordinal, rows: z.array(rowProof).min(1).max(32),
+  scope: z.enum(['established', 'additional']), first: ordinal,
+  ordinals: z.array(ordinal).min(1).max(archiveProjectionLimit).optional(),
+  rows: z.array(rowProof).min(1).max(archiveProjectionLimit),
 });
 const historySchema = z.strictObject({ schemaVersion: z.literal(1), excluded: z.array(identity).min(100).max(4096) });
 const tailExcludedSchema = z.strictObject({ schemaVersion: z.literal(1), excluded: z.array(identity).max(2048) });
@@ -277,6 +280,36 @@ async function pinned(db: Database, hash: string, reference: string) {
   });
 }
 
+function validArchiveOrdinals(ordinals: readonly number[], total: number) {
+  return ordinals.length > 0 && ordinals.length <= archiveProjectionLimit &&
+    ordinals.every((ordinal, i) => Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= total &&
+      (i === 0 || ordinal > ordinals[i - 1]!));
+}
+
+function contiguousArchiveOrdinals(first: number, count: number, total: number) {
+  requirePhase(Number.isSafeInteger(first) && Number.isSafeInteger(count) && first >= 1 &&
+    count >= 1 && count <= archiveProjectionLimit && first + count - 1 <= total, 'REVIEW_SCOPE');
+  return Array.from({ length: count }, (_, i) => first + i);
+}
+
+/** A sparse list is an exact approved set. Gap rows have no approval or evaluation. */
+export function readRuBulk500ReviewOrdinals(first: string | undefined, count: string | undefined, total: number) {
+  if (first !== 'ordinals') return contiguousArchiveOrdinals(Number(first), Number(count), total);
+  requirePhase(count && count.length <= archiveProjectionLimit * 4 - 1 &&
+    /^[1-9][0-9]{0,2}(?:,[1-9][0-9]{0,2})*$/u.test(count), 'REVIEW_SCOPE');
+  const ordinals = count.split(',').map(Number);
+  requirePhase(validArchiveOrdinals(ordinals, total), 'REVIEW_SCOPE');
+  return ordinals;
+}
+
+export function ruBulk500ApprovedOrdinals(review: Pick<z.infer<typeof reviewSchema>, 'first' | 'ordinals' | 'rows'>, total: number) {
+  const ordinals = review.ordinals ?? contiguousArchiveOrdinals(review.first, review.rows.length, total);
+  requirePhase(validArchiveOrdinals(ordinals, total) && ordinals[0] === review.first &&
+    ordinals.length === review.rows.length &&
+    review.rows.every((row, i) => row.ordinal === ordinals[i] && (row.status === 'ready') === !!row.proof), 'REVIEW_BINDING');
+  return ordinals;
+}
+
 async function archiveProjection(db: Database, files: Files, plan: Plan, planSha256: string,
   mode: 'pin' | 'review' | 'publish', args: string[]) {
   const response = await readArchive(files, plan, planSha256);
@@ -299,20 +332,19 @@ async function archiveProjection(db: Database, files: Files, plan: Plan, planSha
     return { ...summary, status: 'pinned' };
   }
   requirePhase(await pinned(db, responseSha256, reference), 'ARCHIVE_NOT_PINNED');
-  const [reviewFile, auth, reviewSha256] = mode === 'publish' ? await (async () => {
+  const [reviewFile, approvedOrdinals, auth, reviewSha256] = mode === 'publish' ? await (async () => {
     const bytes = await files.readPrivate('review.json', 256 * 1024, { hostOwned: true });
     const review = decode(reviewSchema, bytes);
-    requirePhase(review.planSha256 === planSha256 && review.responseSha256 === responseSha256 &&
-      review.first + review.rows.length - 1 <= plan.targets.length &&
-      review.rows.every((row, i) => row.ordinal === review.first + i && (row.status === 'ready') === !!row.proof), 'REVIEW_BINDING');
+    requirePhase(review.planSha256 === planSha256 && review.responseSha256 === responseSha256, 'REVIEW_BINDING');
+    const approved = ruBulk500ApprovedOrdinals(review, plan.targets.length);
     const hash = sha(bytes!);
-    return [review, await writablePermit(files, plan, planSha256, 'publish', 1000, responseSha256, hash), hash] as const;
-  })() : [null, null, undefined] as const;
+    return [review, approved, await writablePermit(files, plan, planSha256, 'publish', 1000, responseSha256, hash), hash] as const;
+  })() : [null, null, null, undefined] as const;
   const scope = reviewFile?.scope ?? args[0];
-  const first = reviewFile?.first ?? Number(args[1]);
-  const count = reviewFile?.rows.length ?? Number(args[2]);
-  requirePhase((scope === 'established' || scope === 'additional') && Number.isInteger(first) &&
-    Number.isInteger(count) && first > 0 && count > 0 && count <= 32 && first + count - 1 <= plan.targets.length, 'REVIEW_SCOPE');
+  requirePhase(scope === 'established' || scope === 'additional', 'REVIEW_SCOPE');
+  const ordinals = approvedOrdinals ?? readRuBulk500ReviewOrdinals(args[1], args[2], plan.targets.length);
+  const first = ordinals[0]!;
+  const selection = { first, ...((reviewFile ? !!reviewFile.ordinals : args[1] === 'ordinals') ? { ordinals } : {}) };
   if (auth) await assertDatabase(db.pool, auth.database);
   const returned = new Map(response.results.map(row => [row.id, row]));
   const results = [];
@@ -322,8 +354,8 @@ async function archiveProjection(db: Database, files: Files, plan: Plan, planSha
     const current = await writablePermit(files, plan, planSha256, 'publish', 400, responseSha256, reviewSha256);
     requirePhase(auth?.sha256 === current.sha256 && Date.now() < deadline, 'PERMIT_CHANGED');
   }
-  for (let i = 0; i < count; i++) {
-    const ordinal = first + i, target = plan.targets[ordinal - 1]!, row = returned.get(target.externalId);
+  for (const [i, ordinal] of ordinals.entries()) {
+    const target = plan.targets[ordinal - 1]!, row = returned.get(target.externalId);
     const approved = reviewFile?.rows[i];
     if (!row || (approved && approved.status !== 'ready') || Date.now() >= deadline) {
       results.push({ ordinal, status: !row ? 'not_found' : approved && approved.status !== 'ready' ? 'not_approved' : 'window_yield' });
@@ -352,13 +384,13 @@ async function archiveProjection(db: Database, files: Files, plan: Plan, planSha
       break;
     }
   }
-  const review = { schemaVersion: 1, planSha256, responseSha256, scope, first, rows: results };
+  const review = { schemaVersion: 1, planSha256, responseSha256, scope, ...selection, rows: results };
   if (mode === 'review') {
     const bytes = Buffer.from(JSON.stringify(review) + '\n'), hash = sha(bytes);
     await saveHashedFile(files, `review-${hash}.json`, bytes);
-    return { ...summary, scope, first, count: results.length, reviewSha256: hash };
+    return { ...summary, scope, ...selection, count: results.length, reviewSha256: hash };
   }
-  return { ...summary, scope, first, rows: results };
+  return { ...summary, scope, ...selection, rows: results };
 }
 
 export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = process.env) {
