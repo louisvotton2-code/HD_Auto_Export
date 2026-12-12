@@ -19,7 +19,7 @@ type CandidatePage = { targets: RuBulk500Identity[]; next: string | null; exhaus
 export type RuBulk500Database = { database: string; databaseOid: string; postmasterStartedAt: string };
 type ScannedRow = { scannedId: string; source: Source | null; externalId: string | null; listingId: string | null; canonicalId: string | null };
 
-const maxPage = 512;
+export const ruBulk500MaxPageSize = 512;
 const maxExclusions = 4_096;
 const idPattern = /^\d{1,100}$/u;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -119,11 +119,11 @@ export async function readRuBulk500Database(queryable: Pick<PoolClient, 'query'>
 /** `after` is exclusive and `before` is inclusive, in the source-member primary key's native ordering. */
 export async function readRuBulk500Candidates(db: Database, input: ReadCandidates): Promise<CandidatePage> {
   const { source, after, before, freshRuSince, excluded, excludedExact = [] } = input;
-  const limit = input.limit ?? maxPage, pages = input.pages ?? 1;
+  const limit = input.limit ?? ruBulk500MaxPageSize, pages = input.pages ?? 1;
   if (!isSource(source) || !validCursor(after) || before !== undefined && !validCursor(before) || !validCutoff(freshRuSince) ||
       (before !== undefined && after > before) || !Number.isSafeInteger(pages) || pages < 1 || pages > 4 ||
-    (pages > 1 && before === undefined) || !Number.isSafeInteger(limit) || limit < 1 || limit > maxPage || excluded.length > maxExclusions ||
-      excluded.some(value => !validIdentity(value)) || excludedExact.length > (pages > 1 ? maxPage * pages : 0) ||
+    (pages > 1 && before === undefined) || !Number.isSafeInteger(limit) || limit < 1 || limit > ruBulk500MaxPageSize || excluded.length > maxExclusions ||
+      excluded.some(value => !validIdentity(value)) || excludedExact.length > (pages > 1 ? ruBulk500MaxPageSize * pages : 0) ||
       excludedExact.some(value => !validIdentity(value) || value.source !== source)) throw new FullSyncError('RU_BULK500_SELECTION_INPUT');
 
   const recordedIds = new Set(excluded.map(identifier));
