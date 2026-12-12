@@ -120,7 +120,7 @@ const configSql = `
   FROM public.external_source_segment_sets s
   WHERE (s.listing_id,s.locale,s.kind)=($1,'ru','configuration') FOR UPDATE OF s NOWAIT`;
 
-async function nativeState(tx: PoolClient, lease: NativeLease) {
+export async function nativeState(tx: PoolClient, lease: NativeLease) {
   return (await tx.query<State>(nativeSql,[lease.pid,lease.fence])).rows[0];
 }
 
@@ -344,6 +344,7 @@ type ArchiveOverlayOptions = {
   apply: boolean;
   deadline?: number;
   assertAuthority?: () => Promise<void>;
+  assertTransaction?: (tx: PoolClient) => Promise<void>;
   scope?: 'additional';
 };
 export type ArchiveOverlayLockStage = 'native_state' | 'backup' | 'formal' | 'identity' | 'native_window' |
@@ -448,17 +449,18 @@ async function archiveOverlayAuthorities(tx: PoolClient, current: RuPilotTarget,
 }
 
 /** No supplier client, source-head updates or native job changes are reachable from this operation. */
-export async function applyRuArchiveOverlay(db: Database, targetFromArchive: RuPilotTarget,
+export async function applyRuArchiveOverlay(db: Database, targetFromArchive: Required<RuRefreshIdentity>,
   response: ArchivedRussianResponse, options: ArchiveOverlayOptions): Promise<ArchiveOverlayResult> {
   const {source,externalId,listingId,canonicalId} = targetFromArchive;
   const {row,observedAt,responseSha256,reference} = response;
-  const {apply,expected,operationSha256,ordinal,deadline,assertAuthority,scope} = options;
+  const {apply,expected,operationSha256,ordinal,deadline,assertAuthority,assertTransaction,scope} = options;
+  const bulk500 = /^ru-bulk500:[a-f0-9]{64}$/u.test(reference);
   if (!uuid.test(listingId) || !idPattern.test(externalId) || !['che168','dongchedi'].includes(source) ||
       row.id !== externalId || row.source !== source || !digest.test(responseSha256) || !digest.test(operationSha256) ||
-      !/^ru-pilot:(?:ru-pilot-[a-f0-9]{32}|[a-z0-9][a-z0-9-]{7,43}-batch-[0-9]{6})$/u.test(reference) ||
-      !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > 16 ||
+      (!bulk500 && !/^ru-pilot:(?:ru-pilot-[a-f0-9]{32}|[a-z0-9][a-z0-9-]{7,43}-batch-[0-9]{6})$/u.test(reference)) ||
+      !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > (bulk500 ? LIMITS.bulk : 16) ||
       !exactTime.test(observedAt) || !Number.isFinite(Date.parse(observedAt)) ||
-      (!apply && expected !== undefined) ||
+      (!apply && expected !== undefined) || (bulk500 && apply && !assertTransaction) ||
       (apply && (!expected || !digest.test(expected) || !Number.isFinite(deadline) || !assertAuthority)))
     throw new Error('RU_ARCHIVE_OVERLAY_INPUT');
   const sourceUpdatedAt = row.updatedAt;
@@ -471,6 +473,7 @@ export async function applyRuArchiveOverlay(db: Database, targetFromArchive: RuP
         'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       await tx.query(settings);
       if (apply && deadline! <= Date.now()) return {status:'yield_to_native'};
+      await assertTransaction?.(tx);
       const native = apply ? await lockArchiveOverlay(tx,source,externalId,listingId,stage=>{lockStage=stage;}) : undefined;
       if (apply && !native) return {status:'yield_to_native',...(lockStage ? {lockStage} : {})};
       lockStage = undefined;
