@@ -14,7 +14,7 @@ import { FullSyncWorker } from './engine.js';
 import { checkBulkQuota, reserveBulkQuota, syncAccount } from './quota.js';
 import { retryArchiveNativeRow } from './ru-archive-overlay-cli.js';
 import { assertRuBulk500Claim, claimRuBulk500Ledger, ruBulk500LedgerPath } from './ru-bulk500-ledger.js';
-import { readRuBulk500Candidates, readRuBulk500Database, recheckRuBulk500Targets } from './ru-bulk500-targets.js';
+import { readRuBulk500Candidates, readRuBulk500Database, recheckRuBulk500Targets, ruBulk500MaxPageSize } from './ru-bulk500-targets.js';
 import { applyRuArchiveOverlay, nativeState } from './ru-pilot-apply.js';
 import { archiveRoot, captureRuBulkArchive, ruPrivateFiles, verifyRuBulkArchive } from './ru-pilot-hook.js';
 import { FullSyncError, LIMITS } from './types.js';
@@ -41,6 +41,7 @@ const planSchema = z.strictObject({
 const selectionSchema = z.strictObject({
   schemaVersion: z.literal(1), release, source, freshRuSince: utc, historyEvidenceSha256: digest,
   after: cursor, before: sourceId.optional(), previousCheckpoint: digest.optional(),
+  pageLimit: z.number().int().min(1).max(ruBulk500MaxPageSize).optional(),
 });
 const witnessSchema = z.strictObject({ schemaVersion: z.literal(1), release, checkpoint: digest });
 const materialSchema = z.strictObject({ schemaVersion: z.literal(1), release, targets: z.array(identity).min(1).max(32) });
@@ -406,10 +407,12 @@ export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = proc
       const bytes = await files.readPrivate('selection.json', 2 * 1024 * 1024, { hostOwned: true });
       const select = decode(selectionSchema, bytes);
       requirePhase(select.release === env.HD_RELEASE_ID, 'PLAN_BINDING');
-      const page = await readRuBulk500Candidates(db, { ...select, excluded: await readHistory(files, select.historyEvidenceSha256) });
+      const pageLimit = select.pageLimit ?? ruBulk500MaxPageSize;
+      const page = await readRuBulk500Candidates(db, { ...select, limit:pageLimit,
+        excluded: await readHistory(files, select.historyEvidenceSha256) });
       const hash = sha(bytes!);
       const bytesOut = Buffer.from(JSON.stringify({ schemaVersion: 1, selectionSha256: hash, ...page,
-        source:select.source, after:select.after, before:select.before ?? null,
+        source:select.source, after:select.after, before:select.before ?? null, pageLimit,
         ...(select.previousCheckpoint ? { previousCheckpoint:select.previousCheckpoint } : {}),
         historyEvidenceSha256: select.historyEvidenceSha256, freshRuSince: select.freshRuSince }) + '\n');
       const resultSha = sha(bytesOut);

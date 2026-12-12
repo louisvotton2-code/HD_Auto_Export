@@ -76,3 +76,35 @@ test('a scoped alias exclusion keeps the selected row that shares its canonical 
   assert.equal(selected.exhausted, true);
   assert.deepEqual(selected.targets, [eligible[0]]);
 });
+
+test('full small pages do not exhaust a fixed source range when all raw members are ineligible', async () => {
+  const fixture = scanFixture(130, [makeIdentity('0129')]);
+  const input = {
+    source:'dongchedi' as const, before:'0130', freshRuSince:'2025-12-10T00:00:00.000Z', excluded:[], limit:64,
+  };
+  const first = await readRuBulk500Candidates(fixture.db, { ...input, after:'' });
+  assert.equal(first.rowsScanned, 64);
+  assert.equal(first.exhausted, false);
+  assert.equal(first.next, '0064');
+  assert.deepEqual(first.targets, []);
+  const second = await readRuBulk500Candidates(fixture.db, { ...input, after:first.next! });
+  assert.equal(second.rowsScanned, 64);
+  assert.equal(second.exhausted, false);
+  assert.equal(second.next, '0128');
+  const final = await readRuBulk500Candidates(fixture.db, { ...input, after:second.next! });
+  assert.equal(final.rowsScanned, 2);
+  assert.equal(final.next, '0130');
+  assert.equal(final.exhausted, true);
+  assert.deepEqual(final.targets, [makeIdentity('0129')]);
+  assert.deepEqual(fixture.phases().reads, ['', '0064', '0128']);
+});
+
+test('a full page can end only when it actually reaches the fixed ceiling', async () => {
+  const fixture = scanFixture(130, [makeIdentity('0128')]);
+  const page = await readRuBulk500Candidates(fixture.db, { source:'dongchedi', after:'0064', before:'0128',
+    freshRuSince:'2025-12-10T00:00:00.000Z', excluded:[], limit:64 });
+  assert.equal(page.rowsScanned, 64);
+  assert.equal(page.exhausted, true);
+  assert.equal(page.next, '0128');
+  assert.deepEqual(page.targets, [makeIdentity('0128')]);
+});

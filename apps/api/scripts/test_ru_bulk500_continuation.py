@@ -71,18 +71,25 @@ class ContinuationTest(unittest.TestCase):
                                          'database': database or self.database, 'observedAt': self.stamp(seconds)})
 
     def selection(self, name, previous, source, after, before, rows, following, exhausted, first=False,
-                  append_to=None, embedded_checkpoint=None, seconds=0):
+                  append_to=None, embedded_checkpoint=None, seconds=0, page_limit=None, rows_scanned=None,
+                  receipt_limit=None):
+        historical = first and page_limit is None
         request = {'schemaVersion': 1, 'release': self.first_release if first else self.release, 'source': source,
                    'freshRuSince': self.fresh, 'historyEvidenceSha256': self.history, 'after': after, 'before': before}
-        if not first:
+        if not historical:
             request['previousCheckpoint'] = embedded_checkpoint or previous
+        if page_limit is not None:
+            request['pageLimit'] = page_limit
         frozen = MODULE.encode(request)
         result = {'schemaVersion': 1, 'selectionSha256': MODULE.sha(frozen), 'targets': rows, 'next': following,
                   'exhausted': exhausted, 'historyEvidenceSha256': self.history, 'freshRuSince': self.fresh}
-        if not first:
+        if not historical:
             result.update({'source': source, 'after': after, 'before': before, 'database': self.database,
                            'selectedAt': self.stamp(seconds), 'previousCheckpoint': embedded_checkpoint or previous,
-                           'rowsScanned': len(rows) if exhausted else 512})
+                           'rowsScanned': rows_scanned if rows_scanned is not None else
+                               len(rows) if exhausted else page_limit or 512})
+        if receipt_limit is not None:
+            result['pageLimit'] = receipt_limit
         selection = json.loads(append_to.read_bytes()) if append_to else {'schemaVersion': 1, 'previousCheckpoint': previous, 'pages': []}
         selection['pages'].append({
             'inputBase64': base64.b64encode(frozen).decode(), 'resultBase64': base64.b64encode(MODULE.encode(result)).decode(),
@@ -133,19 +140,34 @@ class ContinuationTest(unittest.TestCase):
         terminal = self.put(name + '.receipt', receipt | {'databaseReadbackSha256': MODULE.sha(readback.read_bytes())})
         return ('--receipt', terminal, '--readback', readback)
 
-    def setup_initial(self):
-        members = [self.identity(external) for external in range(100000, 100501)]
+    def setup_initial(self, with_selection=True, new_page_limit=None, after='', ceiling='999999'):
+        member_count = 512 if new_page_limit is not None else 501
+        members = [self.identity(external) for external in range(100000, 100000 + member_count)]
         plan_path, plan = self.write_plan('first', 'dongchedi', members[:500], True)
         digest = MODULE.sha(plan_path.read_bytes())
         freeze = self.put('freeze.json', {'schemaVersion': 1, 'release': self.release, 'firstRelease': self.first_release,
                                         'firstPlanSha256': digest, 'freshRuSince': self.fresh, 'sources': [
-            {'source': 'dongchedi', 'after': '', 'ceiling': '999999'},
+            {'source': 'dongchedi', 'after': after, 'ceiling': ceiling},
             {'source': 'che168', 'after': '', 'ceiling': '999999'},
         ]})
-        selection = self.selection('first', MODULE.sha(freeze.read_bytes()), 'dongchedi', '', '999999', members, '100500', False, True)
+        selected_args = ()
+        if with_selection:
+            checkpoint = MODULE.sha(freeze.read_bytes())
+            if new_page_limit is None:
+                selection = self.selection('first', checkpoint, 'dongchedi', after, ceiling, members, '100500', False, True)
+            else:
+                selection = None
+                for start in range(0, len(members), new_page_limit):
+                    page = members[start:start+new_page_limit]
+                    next_key = page[-1]['externalId']
+                    selection = self.selection('first-page-' + str(start), checkpoint, 'dongchedi', after, ceiling,
+                                               page, next_key, False, True, append_to=selection, seconds=-1800,
+                                               page_limit=new_page_limit, receipt_limit=new_page_limit)
+                    after = next_key
+            selected_args = ('--selection', selection)
         ledger, stamp = self.one_shot_ledger('first', plan, digest)
         archive, receipt = self.response('first', plan, digest, stamp)
-        return ('init', '--freeze', freeze, '--selection', selection, '--plan', plan_path,
+        return ('init', '--freeze', freeze, *selected_args, '--plan', plan_path,
                 '--ledger', ledger, '--archive', archive, '--history', self.history_path,
                 *self.terminal('first', receipt, MODULE.sha(freeze.read_bytes())))
 
@@ -307,6 +329,135 @@ class ContinuationTest(unittest.TestCase):
         alias = self.identity(800001, canonical='fixture-600000')
         overlap = self.put('history-overlap', {'schemaVersion': 1, 'source': 'dongchedi', 'targets': [alias]})
         self.assertEqual(self.run_tool('filter', '--targets', overlap)['excluded'], [alias])
+
+    def test_small_pages_retain_unused_candidates_for_next_full_batch(self):
+        first = self.run_tool(*self.setup_initial(new_page_limit=128))
+        self.assertEqual((first['bootstrapMode'], first['after'], first['archivedMembers']),
+                         ('selection_verified', '100499', 500))
+        candidates = [self.identity(external) for external in range(100500, 101012)]
+        selection, after = None, first['after']
+        for start in range(0, len(candidates), 128):
+            page = candidates[start:start+128]
+            next_key = page[-1]['externalId']
+            selection = self.selection('continue-' + str(start), first['checkpoint'], first['source'], after,
+                                       first['before'], page, next_key, False, append_to=selection,
+                                       page_limit=128, receipt_limit=128)
+            after = next_key
+        plan_path, plan = self.write_plan('second-full', first['source'], candidates[:500])
+        sealed = self.run_tool('seal', '--expect', first['checkpoint'], '--plan', plan_path, '--selection', selection,
+                               '--live-db', self.live(first))
+        self.assertEqual((sealed['phase'], sealed['after'], sealed['requestedCount']), ('sealed', '100499', 500))
+        digest = MODULE.sha(plan_path.read_bytes())
+        ledger, _ = self.one_shot_ledger('second-full', plan, digest, False)
+        authorized = self.run_tool('authorize', '--expect', sealed['checkpoint'], '--permit', self.permit(plan, digest),
+                                   '--ledger', ledger)
+        stamp = self.consume(ledger, plan, digest)
+        archive, receipt = self.response('second-full', plan, digest, stamp)
+        done = self.run_tool('reconcile', '--expect', authorized['checkpoint'], '--ledger', ledger, '--archive', archive,
+                             *self.terminal('second-full', receipt, authorized['checkpoint']))
+        self.assertEqual((done['after'], done['bootstrapMode'], done['archivedMembers']),
+                         ('100999', 'selection_verified', 1000))
+        memberships = self.put('leftovers', {'schemaVersion': 1, 'source': first['source'], 'targets': candidates[499:]})
+        self.assertEqual(self.run_tool('filter', '--targets', memberships)['targets'], candidates[500:])
+
+    def test_limit_and_raw_cursor_are_bound_even_for_empty_candidate_pages(self):
+        first = self.run_tool(*self.setup_initial())
+        checkpoint, source, after, before = (first[name] for name in ('checkpoint', 'source', 'after', 'before'))
+        args = ('scan', '--expect', checkpoint)
+        for name, limit, result_limit, scanned, exhausted, error in (
+            ('mismatch', 3, 4, 3, False, 'selector_page_limit_binding'),
+            ('omitted-result', 3, None, 3, False, 'selector_page_limit_binding'),
+            ('oversized-limit', 513, 513, 3, False, 'selector_page_limit_binding'),
+            ('zero-limit', 0, 0, 3, False, 'selector_page_limit_binding'),
+            ('boolean-limit', True, 1, 1, False, 'selector_page_limit_binding'),
+            ('float-limit', 3.0, 3, 3, False, 'selector_page_limit_binding'),
+            ('oversized-read', 3, 3, 4, False, 'selector_live_snapshot'),
+            ('false-exhaustion', 3, 3, 3, True, 'selector_live_snapshot'),
+            ('false-progress', 3, 3, 2, False, 'selector_live_snapshot'),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(MODULE.Refused, error):
+                evidence = self.selection(name, checkpoint, source, after, before, [], '100501', exhausted,
+                                          page_limit=limit, receipt_limit=result_limit, rows_scanned=scanned)
+                self.run_tool(*args, '--selection', evidence, '--live-db', self.live(first))
+        page_one = self.selection('page-one', checkpoint, source, after, before, [], '100501', False, page_limit=2, receipt_limit=2)
+        page_two = self.selection('page-two', checkpoint, source, '100501', before, [], '100503', False,
+                                  append_to=page_one, page_limit=2, receipt_limit=2)
+        scanned = self.run_tool(*args, '--selection', page_two, '--live-db', self.live(first))
+        self.assertEqual((scanned['after'], scanned['phase'], scanned['archivedMembers']), ('100503', 'ready', 500))
+        # A scan can exhaust on a full page only at the frozen inclusive ceiling.
+        last_page = self.selection('ceiling', scanned['checkpoint'], source, scanned['after'], before, [], before, True,
+                                   page_limit=1, receipt_limit=1, rows_scanned=1)
+        advanced = self.run_tool('exhaust', '--expect', scanned['checkpoint'], '--selection', last_page, '--live-db', self.live(scanned))
+        self.assertEqual((advanced['source'], advanced['after']), ('che168', ''))
+
+    def test_signed_default_512_result_works_with_no_input_limit(self):
+        first = self.run_tool(*self.setup_initial())
+        selection = self.selection('default-limit', first['checkpoint'], first['source'], first['after'], first['before'],
+                                   [], '100501', False, receipt_limit=512)
+        scanned = self.run_tool('scan', '--expect', first['checkpoint'], '--selection', selection, '--live-db', self.live(first))
+        self.assertEqual(scanned['after'], '100501')
+
+    def test_tail_proof_can_use_more_than_four_short_pages_without_extending_send_budget(self):
+        first = self.run_tool(*self.setup_initial())
+        checkpoint, source, after, before = (first[name] for name in ('checkpoint', 'source', 'after', 'before'))
+        selection = None
+        picked = self.identity(100500)
+        for external in range(100500, 100505):
+            selection = self.selection('tiny-' + str(external), checkpoint, source, after, before,
+                                       [picked] if external == 100500 else [], str(external), False,
+                                       append_to=selection, page_limit=1, receipt_limit=1)
+            after = str(external)
+        proof = self.selection('last-tiny', checkpoint, source, after, before, [], None, True, append_to=selection,
+                               page_limit=1, receipt_limit=1)
+        args = ('--expect', checkpoint, '--live-db', self.live(first))
+        skipped = self.run_tool('tail-excluded', *args, '--selection', proof)
+        self.assertEqual(skipped, {'schemaVersion': 1, 'excluded': []})
+        plan, _ = self.write_plan('tiny-tail', source, [picked], tail={
+            'selectionSha256': MODULE.sha(proof.read_bytes()), 'after': first['after'], 'before': before,
+            'excludedSha256': MODULE.sha(MODULE.encode(skipped)),
+        })
+
+        repeated = json.loads(proof.read_bytes())
+        repeated['pages'] *= 6
+        oversized = self.put('too-many-pages', repeated)
+        with self.assertRaisesRegex(MODULE.Refused, 'tail_selector_page_limit'):
+            self.run_tool('tail-excluded', *args, '--selection', oversized)
+
+        full, after = None, first['after']
+        for external in (100999, 101999, 102999, 103999):
+            full = self.selection('full-' + str(external), checkpoint, source, after, before, [picked] if full is None else [],
+                                  str(external), False, append_to=full)
+            after = str(external)
+        past_budget = self.selection('fifth-full', checkpoint, source, after, before, [], None, True, append_to=full)
+        with self.assertRaisesRegex(MODULE.Refused, 'tail_selector_raw_budget'):
+            self.run_tool('tail-excluded', *args, '--selection', past_budget)
+        sealed = self.run_tool('seal', *args, '--selection', proof, '--plan', plan)
+        self.assertEqual((sealed['phase'], sealed['requestedCount']), ('sealed', 1))
+
+    def test_bootstrap_without_selection_revisits_prefix_after_recording_all_500(self):
+        init = self.setup_initial(with_selection=False, after='090000')
+        invalid = self.put('invalid-selection', {'schemaVersion': 1, 'previousCheckpoint': '1' * 64, 'pages': [{}]})
+        with self.assertRaisesRegex(MODULE.Refused, 'selection_checkpoint'):
+            self.run_tool(*init, '--selection', invalid)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.anchor.exists())
+        imported = self.run_tool(*init)
+        self.assertEqual((imported['bootstrapMode'], imported['after'], imported['before'], imported['phase'],
+                          imported['reservedMembers'], imported['archivedMembers'], imported['completedBatches']),
+                         ('revisit_frozen_prefix', '090000', '999999', 'ready', 500, 500, 1))
+        self.assertEqual(self.run_tool('status'), imported)
+        consumed = [self.identity(external) for external in range(100000, 100500)]
+        fresh = self.identity(99999) | {'externalId': '099999'}
+        memberships = self.put('first-walk', {'schemaVersion': 1, 'source': imported['source'], 'targets': [fresh, *consumed]})
+        filtered = self.run_tool('filter', '--targets', memberships)
+        self.assertEqual(filtered['targets'], [fresh])
+        self.assertEqual(filtered['excluded'], consumed)
+
+    def test_bootstrap_without_selection_rejects_a_first_member_outside_frozen_range(self):
+        with self.assertRaisesRegex(MODULE.Refused, 'first_batch_outside_frozen_range'):
+            self.run_tool(*self.setup_initial(with_selection=False, ceiling='100498'))
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.anchor.exists())
 
     def test_linux_root_cannot_share_state_and_anchor_device(self):
         with patch.object(MODULE.sys, 'platform', 'linux'), patch.object(MODULE.os, 'geteuid', return_value=0):

@@ -7,6 +7,8 @@ Put both SQLite ledgers on storage independent of the archive. Only enroll once 
 500 response and its still-authoritative independent ledger. A missing/mismatched
 anchor or an interrupted checkpoint write stops work for manual reconciliation.
 Capture authority reserves a batch. Only a verified archive proves a send count.
+Without the original selection proof, enrollment revisits the frozen prefix while
+the verified archived identities stay excluded.
 This tool never contacts a supplier or a production database and never installs a permit.
 """
 
@@ -26,6 +28,10 @@ from contextlib import closing
 
 
 BULK = 500
+SELECTOR_PAGE_LIMIT = 512
+TAIL_PROOF_PAGES = 32
+TAIL_MAX_ROWS = 4 * SELECTOR_PAGE_LIMIT
+TAIL_EVIDENCE_BYTES = 4 * 1024 * 1024
 RAW_BYTES = 16 * 1024 * 1024
 SOURCES = ('che168', 'dongchedi')
 DIGEST = re.compile(r'[a-f0-9]{64}')
@@ -39,6 +45,7 @@ SCAN_FIELDS = {'schemaVersion', 'selectionSha256', 'targets', 'next', 'exhausted
                'historyEvidenceSha256', 'freshRuSince'}
 CURRENT_SCAN_FIELDS = SCAN_FIELDS | {'rowsScanned', 'source', 'after', 'before', 'database', 'selectedAt',
                                     'previousCheckpoint'}
+LIMITED_SCAN_FIELDS = CURRENT_SCAN_FIELDS | {'pageLimit'}
 LIVE_FIELDS = {'schemaVersion', 'checkpoint', 'database', 'observedAt'}
 READBACK_FIELDS = LIVE_FIELDS | {'planSha256', 'archiveSha256', 'responseSha256', 'pinnedReference',
                                 'publishedCount', 'unchangedCount', 'unverifiedCount'}
@@ -354,11 +361,13 @@ def select_range(db, frozen, scope, start, checkpoint, evidence, plan=None, init
          1 <= len(selection['pages']) <= 1024, 'selection_checkpoint')
     tail = derive_tail or plan is not None and 'tail' in plan
     if tail:
-        need(len(selection['pages']) <= 4, 'tail_selector_page_limit')
+        need(len(selection['pages']) <= TAIL_PROOF_PAGES and len(evidence) <= TAIL_EVIDENCE_BYTES,
+             'tail_selector_page_limit')
     source, maximum = scope['source'], scope['ceiling']
     current, done, selected, skipped = start, False, [], []
     per_batch = [set() for _ in range(3)]
     prior_database, prior_time, history = None, None, None
+    tail_rows_scanned = 0
     now = datetime.now(timezone.utc)
     for entry in selection['pages']:
         need(not done and len(selected) < BULK and exact(entry, {'inputBase64', 'resultBase64'}), 'selection_extra_page')
@@ -366,7 +375,9 @@ def select_range(db, frozen, scope, start, checkpoint, evidence, plan=None, init
         req = parse(req_raw)
         allowed_fields = {'schemaVersion', 'release', 'source', 'freshRuSince', 'historyEvidenceSha256', 'after'}
         legacy = initial and isinstance(req, dict) and set(req) in (allowed_fields, allowed_fields | {'before'})
-        current_request = exact(req, allowed_fields | {'before', 'previousCheckpoint'}) and req['previousCheckpoint'] == checkpoint
+        continuing_fields = allowed_fields | {'before', 'previousCheckpoint'}
+        current_request = ((exact(req, continuing_fields) or exact(req, continuing_fields | {'pageLimit'})) and
+                           req['previousCheckpoint'] == checkpoint)
         need((legacy or current_request) and
              req['schemaVersion'] == 1 and req['release'] == frozen['firstRelease' if initial else 'release'] and
              req['source'] == source and req['freshRuSince'] == frozen['freshRuSince'] and req['after'] == current and
@@ -374,28 +385,39 @@ def select_range(db, frozen, scope, start, checkpoint, evidence, plan=None, init
              req['historyEvidenceSha256'] == history_sha and
              (plan is None or req['historyEvidenceSha256'] == plan['historyEvidenceSha256']) and
              (history is None or req['historyEvidenceSha256'] == history), 'selector_range_binding')
+        page_limit = req.get('pageLimit', SELECTOR_PAGE_LIMIT)
+        need(integer(page_limit, 1, SELECTOR_PAGE_LIMIT), 'selector_page_limit_binding')
         history = req['historyEvidenceSha256']
         page = parse(encoded(entry['resultBase64'], 512 * 1024))
-        current_page = exact(page, CURRENT_SCAN_FIELDS) and page['previousCheckpoint'] == checkpoint
+        current_page = ((exact(page, CURRENT_SCAN_FIELDS) or exact(page, LIMITED_SCAN_FIELDS)) and
+                        page['previousCheckpoint'] == checkpoint)
         need((current_request and current_page or legacy and exact(page, SCAN_FIELDS)) and
              page['schemaVersion'] == 1 and page['selectionSha256'] == sha(req_raw) and
              page['freshRuSince'] == req['freshRuSince'] and page['historyEvidenceSha256'] == req['historyEvidenceSha256'] and
-             isinstance(page['targets'], list) and len(page['targets']) <= 512 and type(page['exhausted']) is bool and
+             isinstance(page['targets'], list) and len(page['targets']) <= page_limit and type(page['exhausted']) is bool and
              (page['next'] is not None and matches(SOURCE_ID, page['next']) and current < page['next'] <= maximum or
               page['next'] is None and page['exhausted'] and not page['targets']) and
              (page['next'] != maximum or page['exhausted']), 'selector_result_binding')
         if current_page:
+            # Prior signed receipts have no limit field. Their requests must also use the implicit legacy limit.
+            need(('pageLimit' in page and integer(page['pageLimit'], 1, SELECTOR_PAGE_LIMIT) and page['pageLimit'] == page_limit) or
+                 ('pageLimit' not in page and 'pageLimit' not in req), 'selector_page_limit_binding')
             checked_database(page['database'])
             selected_at = utc(page['selectedAt'])
             need(page['source'] == source and page['after'] == current and page['before'] == req.get('before') and
-                 integer(page['rowsScanned'], len(page['targets']), 512) and
+                 integer(page['rowsScanned'], len(page['targets']), page_limit) and
                  (page['rowsScanned'] == 0) == (page['next'] is None) and
-                 page['exhausted'] == (page['rowsScanned'] < 512 or page['next'] == maximum) and
+                 page['exhausted'] == (page['rowsScanned'] < page_limit or page['next'] == maximum) and
                  utc(frozen['freshRuSince']) <= selected_at <= now and
                  (initial or (now - selected_at).total_seconds() <= 900 and page['database'] == live['database']) and
                  (prior_time is None or (prior_time <= selected_at and prior_database == page['database'])) and
                  (plan is None or page['database'] == plan['database']), 'selector_live_snapshot')
             prior_time, prior_database = selected_at, page['database']
+            if tail:
+                tail_rows_scanned += page['rowsScanned']
+                # At the exact limit only the frozen ceiling proves closure in the send-side four reads.
+                need(tail_rows_scanned < TAIL_MAX_ROWS or
+                     (tail_rows_scanned == TAIL_MAX_ROWS and page['next'] == maximum), 'tail_selector_raw_budget')
         # Verify all emitted candidates, even when filling a batch in the middle of the page.
         prior = current
         parsed = []
@@ -526,15 +548,15 @@ def outstanding(db):
     return db.execute("SELECT * FROM batches WHERE phase <> 'complete'").fetchone()
 
 
-def save_batch(db, seq, source, start, end, done, plan, plan_raw, evidence):
+def save_batch(db, seq, source, start, end, done, plan, plan_raw, selection_sha):
     db.execute('''INSERT INTO batches (sequence,phase,source,start_cursor,end_cursor,exhausted,quantity,plan_sha,
                   binding,plan,selection_sha) VALUES (?,'sealed',?,?,?,?,?,?,?,?,?)''',
-               (seq, source, start, end, int(done), len(plan['targets']), sha(plan_raw), plan['ledgerBinding'], plan_raw, sha(evidence)))
+               (seq, source, start, end, int(done), len(plan['targets']), sha(plan_raw), plan['ledgerBinding'], plan_raw, selection_sha))
     for item in plan['targets']:
         db.execute('INSERT INTO members VALUES (?,?,?,?,?,?)', (seq, *identity(item, source)))
 
 
-def complete(db, batch, claim_at, archive, terminal, readback):
+def complete(db, batch, claim_at, archive, terminal, readback, bootstrap_mode=None):
     row, frozen, scope = current(db)
     need(scope is not None and scope['source'] == batch['source'] and row['cursor'] == batch['start_cursor'],
          'checkpoint_batch_drift')
@@ -545,8 +567,12 @@ def complete(db, batch, claim_at, archive, terminal, readback):
     db.execute("""UPDATE batches SET phase='complete',claim_at=?,archive_sha=?,response_sha=?,terminal=?,
                   terminal_readback=? WHERE sequence=?""",
                (claim_at, archive['archiveSha256'], archive['responseSha256'], terminal, readback, batch['sequence']))
-    record(db, 'complete', {'sequence': batch['sequence'], 'planSha256': batch['plan_sha'],
-                            'receiptSha256': sha(terminal), **archive}, index, next_cursor)
+    details = {'sequence': batch['sequence'], 'planSha256': batch['plan_sha'], 'receiptSha256': sha(terminal), **archive}
+    if bootstrap_mode is not None:
+        details['bootstrapMode'] = bootstrap_mode
+        if bootstrap_mode == 'selection_verified':
+            details['selectionSha256'] = batch['selection_sha']
+    record(db, 'complete', details, index, next_cursor)
 
 
 def init(db_path, anchor_path, args, state_device, anchor_device):
@@ -558,6 +584,7 @@ def init(db_path, anchor_path, args, state_device, anchor_device):
     plan_sha = sha(plan_raw)
     plan = checked_plan(plan_raw, frozen['firstRelease'], frozen['freshRuSince'], scope['source'])
     need(plan_sha == frozen['firstPlanSha256'] and len(plan['targets']) == BULK, 'original_full_500_required')
+    need(all(scope['after'] < item['externalId'] <= scope['ceiling'] for item in plan['targets']), 'first_batch_outside_frozen_range')
     exact_ledger, claim_at = ledger_claim(args.ledger, plan, plan_sha)
     archive_device = archive_location(args.archive, anchor_path.parent)
     independent_storage(state_device, anchor_device, archive_device, int(exact_ledger.split(':')[0]))
@@ -566,14 +593,23 @@ def init(db_path, anchor_path, args, state_device, anchor_device):
     readback = read(args.readback, 32 * 1024)
     genesis = sha(freeze_raw)
     checked_terminal(terminal, readback, plan_sha, archive, genesis, claim_at)
-    evidence = read(args.selection, 32 * 1024 * 1024)
     history = read(args.history, 2 * 1024 * 1024)
     history_sha = plan['historyEvidenceSha256']
     seed = history_keys(history, history_sha)
-    with closing(sqlite3.connect(':memory:')) as empty:
-        empty.executescript(SCHEMA)
-        empty.executemany('INSERT INTO prior_keys VALUES(?,?)', seed)
-        end, done, _ = select_range(empty, frozen, scope, scope['after'], genesis, evidence, plan, True, history_sha=history_sha)
+    if args.selection is not None:
+        evidence = read(args.selection, 32 * 1024 * 1024)
+        with closing(sqlite3.connect(':memory:')) as empty:
+            empty.executescript(SCHEMA)
+            empty.executemany('INSERT INTO prior_keys VALUES(?,?)', seed)
+            end, done, _ = select_range(empty, frozen, scope, scope['after'], genesis, evidence, plan, True, history_sha=history_sha)
+        bootstrap_mode, selection_sha = 'selection_verified', sha(evidence)
+    else:
+        # Without the original prefix proof, closed archive members may be excluded on a fresh scan,
+        # but they cannot establish which other identities were previously considered in that prefix.
+        end, done = scope['after'], False
+        bootstrap_mode = 'revisit_frozen_prefix'
+        selection_sha = sha(encode({'bootstrapMode': bootstrap_mode, 'planSha256': plan_sha,
+                                    'archiveSha256': archive['archiveSha256'], 'frozenScopeSha256': genesis}))
     # Claim the anchor name first. An interrupted enrollment deliberately leaves a stop marker.
     fd = os.open(anchor_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
@@ -590,9 +626,9 @@ def init(db_path, anchor_path, args, state_device, anchor_device):
         db.execute('INSERT INTO head VALUES(1,?,?,0,?,0,?,?,?,?)',
                    (uuid.uuid4().hex, freeze_raw, genesis, scope['after'], str(archive_device), history_sha, history))
         db.executemany('INSERT INTO prior_keys VALUES(?,?)', seed)
-        save_batch(db, 1, scope['source'], scope['after'], end, done, plan, plan_raw, evidence)
+        save_batch(db, 1, scope['source'], scope['after'], end, done, plan, plan_raw, selection_sha)
         db.execute('UPDATE batches SET ledger_identity=? WHERE sequence=1', (exact_ledger,))
-        complete(db, outstanding(db), claim_at, archive, terminal, readback)
+        complete(db, outstanding(db), claim_at, archive, terminal, readback, bootstrap_mode)
         db.execute('COMMIT')
         directory_sync(db_path.parent)
         write_anchor(anchor_path, state_witness(db_path, control(db)))
@@ -602,7 +638,11 @@ def init(db_path, anchor_path, args, state_device, anchor_device):
 def describe(db):
     row, _, scope = current(db)
     batch = outstanding(db)
+    initial = db.execute('SELECT details FROM transitions WHERE version=1').fetchone()
+    need(initial is not None, 'state_unenrolled')
+    bootstrap_mode = parse(initial['details']).get('bootstrapMode', 'selection_verified')
     return {'schemaVersion': 1, 'checkpoint': row['checkpoint'], 'version': row['version'],
+            'bootstrapMode': bootstrap_mode,
             'source': scope['source'] if scope else None, 'after': row['cursor'], 'before': scope['ceiling'] if scope else None,
             'phase': batch['phase'] if batch else 'ready' if scope else 'complete',
             'batch': batch['sequence'] if batch else None, 'requestedCount': batch['quantity'] if batch else None,
@@ -643,7 +683,7 @@ def mutate(db, args, state_device, anchor_directory, anchor_device):
             end, done, _ = select_range(db, frozen, scope, row['cursor'], row['checkpoint'], evidence, plan,
                                         live=live, history_sha=row['history_sha'])
             sequence = db.execute('SELECT coalesce(max(sequence),0)+1 FROM batches').fetchone()[0]
-            save_batch(db, sequence, scope['source'], row['cursor'], end, done, plan, plan_raw, evidence)
+            save_batch(db, sequence, scope['source'], row['cursor'], end, done, plan, plan_raw, receipt['selectionSha256'])
             record(db, 'seal', {'sequence': sequence, 'planSha256': sha(plan_raw), 'next': end, 'exhausted': done, **receipt})
         elif command == 'scan':
             end, _, _ = select_range(db, frozen, scope, row['cursor'], row['checkpoint'], evidence, partial_scan=True,
@@ -764,8 +804,9 @@ def arguments(argv):
     parser.add_argument('--anchor', required=True)
     commands = parser.add_subparsers(dest='command', required=True)
     init_command = commands.add_parser('init')
-    for field in ('freeze', 'plan', 'ledger', 'selection', 'archive', 'receipt', 'readback', 'history'):
+    for field in ('freeze', 'plan', 'ledger', 'archive', 'receipt', 'readback', 'history'):
         init_command.add_argument('--' + field, required=True)
+    init_command.add_argument('--selection', help='Original exact selection proof. If omitted, revisit the frozen prefix.')
     commands.add_parser('status')
     commands.add_parser('filter').add_argument('--targets', required=True)
     for operation, fields in {'seal': ('selection', 'plan', 'live-db'), 'scan': ('selection', 'live-db'),
