@@ -85,17 +85,22 @@ export function projectArchivedRussianFields(input: {
   const effective = effectiveAuthorities.filter(doc => doc.kind === 'detail' && doc.locale !== 'ru')
     .map(doc => object(doc.payload));
   const detail = [en, zh, ru, ...effective];
+  const allAuthority = [...authorities, ...effectiveAuthorities];
+  const storedModelIds = allAuthority.filter(doc => doc.kind === 'detail').map(doc => object(object(doc.payload).model).id);
+  const expectedModelId = object(en.model).id;
+  const modelMissingThroughout = storedModelIds.every(id => id == null) && detail.every(row => object(row.model).id == null);
   const sameVehicle = detail.every(row => row.status === 'active' && row.source === current.source &&
     row.id === current.externalId && ['make', 'model', 'trim'].every(key => {
+      // Some legitimate source rows have a stable trim and make but omit model ID in every language.
+      if (key === 'model' && modelMissingThroughout) return true;
       const id = object(row[key]).id;
       return ((typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isSafeInteger(id))) &&
         id === object(en[key]).id;
-    }));
+    })) && storedModelIds.every(id => id == null || id === expectedModelId);
   const expectedPrice = amount(current.publishedCny);
   if (!sameVehicle || expectedPrice === null || expectedPrice <= 0n ||
       detail.some(row => amount(object(row.price).cny) !== expectedPrice)) return null;
 
-  const allAuthority = [...authorities, ...effectiveAuthorities];
   const sheets = allAuthority.filter(doc => doc.kind === 'specs');
   if (sheets.some(sheet => String(object(sheet.payload).trimId ?? '') !== String(object(en.trim).id))) return null;
   const russian = adaptSourceDocuments([response], current.revision, response.observedAt);

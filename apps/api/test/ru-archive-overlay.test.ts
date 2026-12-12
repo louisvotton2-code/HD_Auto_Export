@@ -38,16 +38,19 @@ function payload(externalId: string) {
   };
 }
 
-async function seed(db: Database, externalId: string, options: { noGears?: boolean; omitChineseDrive?: boolean } = {}) {
+async function seed(db: Database, externalId: string,
+  options: { noGears?: boolean; omitChineseDrive?: boolean; modelMissing?: boolean; ruModelOnly?: boolean } = {}) {
   const identity = { provider: 'chinacarapi', source: 'che168', externalId } as const;
   const canonicalId = `chinacarapi:che168:${externalId}`;
-  const authority = payload(externalId);
+  const body = payload(externalId);
+  const authority = options.modelMissing ? {...body, model:{name:body.model.name}} : body;
   const { gears: _gears, ...withoutGears } = authority.specs;
   const { driveType: _drive, ...withoutDrive } = authority.specs;
   const documents: SourceDocument[] = locales.map(locale => ({
     identity, kind: 'detail', locale, observedAt: originalObservation, sourceUpdatedAt: originalVersion,
     payload: {
       ...authority,
+      ...(options.ruModelOnly && locale === 'ru' ? {model:body.model} : {}),
       specs: options.noGears ? withoutGears : options.omitChineseDrive && locale === 'zh'
         ? withoutDrive : authority.specs,
     },
@@ -158,7 +161,7 @@ test('archived Russian overlay writes only verified public fields through the Po
     next_delta_at=clock_timestamp()+interval '5 minutes' WHERE id=1`);
 
   const first = await seed(db, '9901104', { omitChineseDrive: true });
-  const second = await seed(db, '9901115', { noGears: true });
+  const second = await seed(db, '9901115', { noGears: true, modelMissing: true });
   const firstBaseline = payload(first.externalId);
   const secondBaseline = payload(second.externalId);
   const firstArchive = await archive(db, {
@@ -169,13 +172,18 @@ test('archived Russian overlay writes only verified public fields through the Po
     },
   }, 'first');
   const secondArchive = await archive(db, {
-    ...secondBaseline, updatedAt: archiveVersion,
+    ...secondBaseline, model:{name:secondBaseline.model.name}, updatedAt: archiveVersion,
     specs: {
       ...secondBaseline.specs, transmissionType: localizedTransmission, emissionStandard: localizedEmission,
       driveType: 'полный (AWD)', gears: null,
     },
   }, 'second');
   const operationSha256 = sha256('synthetic archived overlay operation');
+  const changedModel = await archive(db, {...secondArchive.row,model:{id:'99999',name:'Fixture mismatch'}},'changed-model');
+  assert.equal((await applyRuArchiveOverlay(db,second,changedModel,{ordinal:2,operationSha256,apply:false})).status,'facts_unverified');
+  const ruModelOnly = await seed(db,'9901118',{modelMissing:true,ruModelOnly:true});
+  const stillMissing = await archive(db,{...secondArchive.row,id:ruModelOnly.externalId},'stored-ru-model');
+  assert.equal((await applyRuArchiveOverlay(db,ruModelOnly,stillMissing,{ordinal:2,operationSha256,apply:false})).status,'facts_unverified');
   const authorized = (expected: string) => ({
     apply: true,
     expected,
