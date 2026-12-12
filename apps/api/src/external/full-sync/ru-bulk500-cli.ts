@@ -15,7 +15,6 @@ import { checkBulkQuota, reserveBulkQuota, syncAccount } from './quota.js';
 import { retryArchiveNativeRow } from './ru-archive-overlay-cli.js';
 import { assertRuBulk500Claim, claimRuBulk500Ledger, ruBulk500LedgerPath } from './ru-bulk500-ledger.js';
 import { readRuBulk500Candidates, readRuBulk500Database, recheckRuBulk500Targets } from './ru-bulk500-targets.js';
-import { readRuBulk500NativeMaterial } from './ru-bulk500-native-material.js';
 import { applyRuArchiveOverlay, nativeState } from './ru-pilot-apply.js';
 import { archiveRoot, captureRuBulkArchive, ruPrivateFiles, verifyRuBulkArchive } from './ru-pilot-hook.js';
 import { FullSyncError, LIMITS } from './types.js';
@@ -400,6 +399,7 @@ export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = proc
     if (mode === 'material') {
       const request = decode(materialSchema, await files.readPrivate('material.json', 32 * 1024, { hostOwned: true }));
       requirePhase(request.release === env.HD_RELEASE_ID, 'PLAN_BINDING');
+      const { readRuBulk500NativeMaterial } = await import('./ru-bulk500-native-material.js');
       return { schemaVersion:1, requestSha256:jsonHash(request), rows:await readRuBulk500NativeMaterial(db, request.targets) };
     }
     if (mode === 'select') {

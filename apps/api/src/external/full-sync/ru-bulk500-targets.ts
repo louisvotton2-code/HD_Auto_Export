@@ -165,11 +165,19 @@ export async function recheckRuBulk500Targets(db: Database, targets: readonly Ru
   return db.transaction(async tx => {
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await tx.query(readSettings);
-    const { rows } = await tx.query<RuBulk500Identity>(recheckSql, [freshRuSince, targets[0]!.source, targets.map(row => row.externalId)]);
-    return rows.length === targets.length && rows.every((row, index) => {
-      const expected = targets[index]!;
-      return row.source === expected.source && row.externalId === expected.externalId && row.listingId === expected.listingId &&
-        row.canonicalId === expected.canonicalId;
-    });
+    const batchSize = 125;
+    for (let start = 0; start < targets.length; start += batchSize) {
+      const batch = targets.slice(start, start + batchSize);
+      const { rows } = await tx.query<RuBulk500Identity>(recheckSql, [
+        freshRuSince, targets[0]!.source, batch.map(row => row.externalId),
+      ]);
+      const matched = rows.length === batch.length && rows.every((row, index) => {
+        const expected = batch[index]!;
+        return row.source === expected.source && row.externalId === expected.externalId &&
+          row.listingId === expected.listingId && row.canonicalId === expected.canonicalId;
+      });
+      if (!matched) return false;
+    }
+    return true;
   });
 }
