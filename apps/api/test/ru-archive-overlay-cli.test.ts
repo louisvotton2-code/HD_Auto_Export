@@ -5,6 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { jsonHash } from '../src/external/normalize.js';
 import {
   parseRuArchiveOverlayManifest,
+  retryArchiveNativeRow,
   validateRuArchiveOverlayMembership,
   validateRuArchiveOverlayResponse,
 } from '../src/external/full-sync/ru-archive-overlay-cli.js';
@@ -22,6 +23,22 @@ const target = (id: number) => ({
 });
 
 const saved = (value: unknown) => Buffer.from(`${JSON.stringify(value)}\n`);
+
+test('native row retry budget is shared, bounded and never extends an expired approval', async () => {
+  const conflict = {status:'yield_to_native',sqlState:'55P03',lockStage:'native_state'} as const;
+  let attempts = 0;
+  let checks = 0;
+  const attempt = async () => { attempts++; return conflict; };
+  const authority = async () => { checks++; };
+  const budget = [1,1];
+  assert.deepEqual(await retryArchiveNativeRow(attempt,authority,budget),conflict);
+  assert.deepEqual([attempts,checks,budget.length],[3,2,0]);
+  assert.deepEqual(await retryArchiveNativeRow(attempt,authority,budget),conflict);
+  assert.deepEqual([attempts,checks,budget.length],[4,2,0]);
+  const expired = [1];
+  assert.deepEqual(await retryArchiveNativeRow(attempt,authority,expired,Date.now()),conflict);
+  assert.deepEqual([attempts,checks,expired.length],[5,2,1]);
+});
 function fixture(batch = 1, ids = [1, 2], ordinals = [2], options: {
   statuses?: string[]; response?: Buffer; release?: string; runId?: string;
 } = {}) {

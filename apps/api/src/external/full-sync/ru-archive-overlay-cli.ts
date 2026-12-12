@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { createDatabase, type Database } from '../../db/index.js';
 import { readDatabaseEnvironment } from '../../local-secrets.js';
 import { jsonHash, sha256 } from '../normalize.js';
 import { decodeSourceBlob } from '../sources/index.js';
-import type { RuPilotTarget } from './ru-pilot-apply.js';
+import type { applyRuArchiveOverlay, RuPilotTarget } from './ru-pilot-apply.js';
 import { LIMITS, type Bulk } from './types.js';
 
 const privateRoot = '/private/ru-archive-overlay';
@@ -99,6 +100,12 @@ const resultSchema = z.strictObject({
   status: z.string().regex(/^[a-z][a-z_0-9]{0,63}$/), proof: digest.optional(),
   changedFields: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9._:-]{0,149}$/)).max(512).optional(),
   beforeRevision: digest.optional(), afterRevision: digest.optional(),
+  fieldReview: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9._:-]{0,149}$/),
+    z.enum(['ready','already_russian','unchanged','conflict','unverified'])).optional(),
+  lockStage: z.enum(['native_state','backup','formal','identity','native_window','member','listing',
+    'configuration','metadata','final_fence']).optional(),
+  sqlState: z.enum(['55P03','42501','25006','57014','25P04']).optional(),
+  nativeRowRetries: z.number().int().min(1).max(5).optional(),
 });
 const approvalSchema = z.strictObject({
   schemaVersion: z.literal(1), manifestSha256: digest, issuedAt: utcTime, expiresAt: utcTime,
@@ -120,7 +127,26 @@ type LoadedTarget = {
   target: RuPilotTarget;
   response: { row: Bulk['results'][number]; observedAt: string; responseSha256: string; reference: string } | null;
 };
-type Operation = { mode: 'plan' | 'apply'; manifestSha256: string; planDigest?: string };
+type Operation = { mode: 'plan' | 'apply' | 'plan-extra' | 'apply-extra'; manifestSha256: string; planDigest?: string };
+type ApplyOutcome = Awaited<ReturnType<typeof applyRuArchiveOverlay>>;
+
+const isNativeRowConflict = (result: ApplyOutcome) =>
+  result.status === 'yield_to_native' && result.sqlState === '55P03' && result.lockStage === 'native_state';
+
+/** The failed attempt has already rolled back. Share a small wait budget across the whole invocation. */
+export async function retryArchiveNativeRow(attempt:()=>Promise<ApplyOutcome>,assertAuthority:()=>Promise<void>,
+  retryDelaysMs:number[],deadline=Infinity) {
+  let result = await attempt();
+  while (isNativeRowConflict(result)) {
+    const wait = retryDelaysMs[0];
+    if (wait === undefined || Date.now()+wait+commitSlackMs >= deadline) break;
+    retryDelaysMs.shift();
+    await delay(wait);
+    await assertAuthority();
+    result = await attempt();
+  }
+  return result;
+}
 
 class OverlayError extends Error {}
 function ensure(condition: unknown, code: string): asserts condition {
@@ -319,8 +345,9 @@ async function loadBatch(db: Database, batch: Batch, position: number): Promise<
   });
 }
 
-function planPayload(manifestSha256: string, results: Result[]) {
-  return { schemaVersion: 1, manifestSha256, results } as const;
+function planPayload(operation: Operation, results: Result[]) {
+  return { schemaVersion: 1, manifestSha256: operation.manifestSha256, results,
+    ...(operation.mode.endsWith('-extra') ? {scope:'additional'} : {}) } as const;
 }
 
 function resultFor(entry: LoadedTarget, value: Omit<Result, 'batch' | 'ordinal' | 'changedFields'> & { changedFields?: readonly string[] }): Result {
@@ -329,6 +356,10 @@ function resultFor(entry: LoadedTarget, value: Omit<Result, 'batch' | 'ordinal' 
     ...(value.changedFields === undefined ? {} : { changedFields: value.changedFields }),
     ...(value.beforeRevision === undefined ? {} : { beforeRevision: value.beforeRevision }),
     ...(value.afterRevision === undefined ? {} : { afterRevision: value.afterRevision }),
+    ...(value.fieldReview === undefined ? {} : { fieldReview: value.fieldReview }),
+    ...(value.lockStage === undefined ? {} : { lockStage: value.lockStage }),
+    ...(value.sqlState === undefined ? {} : { sqlState: value.sqlState }),
+    ...(value.nativeRowRetries === undefined ? {} : { nativeRowRetries: value.nativeRowRetries }),
   });
   ensure(checked.success && (checked.data.status !== 'ready' || !!checked.data.proof), 'result_shape');
   return checked.data;
@@ -344,7 +375,7 @@ async function readApproval(operation: Operation, targets: LoadedTarget[]) {
   const now = Date.now();
   ensure(issuedAt <= now && expiresAt > now + commitSlackMs && expiresAt - issuedAt <= maxApprovalAgeMs,
     'approval_expired_or_not_yet_valid');
-  ensure(jsonHash(planPayload(operation.manifestSha256, approval.results)) === operation.planDigest,
+  ensure(jsonHash(planPayload(operation, approval.results)) === operation.planDigest,
     'approval_plan_checksum');
   ensure(approval.results.length === targets.length && approval.results.every((row, index) => {
     const target = targets[index]!;
@@ -356,9 +387,10 @@ async function readApproval(operation: Operation, targets: LoadedTarget[]) {
 
 export async function runRuArchiveOverlay(args: string[], environment: NodeJS.ProcessEnv = process.env): Promise<void> {
   const [mode, manifestFlag, path, shaFlag, manifestSha256, proofFlag, planDigest] = args;
-  ensure((mode === 'plan' || mode === 'apply') && manifestFlag === '--manifest' && path === manifestPath &&
+  const apply = mode === 'apply' || mode === 'apply-extra';
+  ensure((mode === 'plan' || mode === 'plan-extra' || apply) && manifestFlag === '--manifest' && path === manifestPath &&
     shaFlag === '--sha256' && digest.safeParse(manifestSha256).success &&
-    (mode === 'plan' ? args.length === 5 : args.length === 7 && proofFlag === '--proof' && digest.safeParse(planDigest).success),
+    (apply ? args.length === 7 && proofFlag === '--proof' && digest.safeParse(planDigest).success : args.length === 5),
   'invalid_command');
   const operation: Operation = { mode, manifestSha256: manifestSha256!, ...(planDigest ? { planDigest } : {}) };
   ensure(environment.HD_RU_ARCHIVE_OVERLAY === 'true' && !Object.keys(environment).some(key =>
@@ -375,7 +407,7 @@ export async function runRuArchiveOverlay(args: string[], environment: NodeJS.Pr
   try {
     const targets: LoadedTarget[] = [];
     for (const [index, batch] of batches.entries()) targets.push(...await loadBatch(db, batch, index + 1));
-    const approval = mode === 'apply' ? await readApproval(operation, targets) : null;
+    const approval = apply ? await readApproval(operation, targets) : null;
     const results: Result[] = [];
     const deadline = Math.min(Date.now() + applyBudgetMs, approval?.expiresAt ?? Infinity);
     async function assertAuthority() {
@@ -383,25 +415,33 @@ export async function runRuArchiveOverlay(args: string[], environment: NodeJS.Pr
       ensure(current.sha256 === approval?.sha256 && Date.now() < deadline - commitSlackMs, 'approval_changed_or_expired');
     }
     let interrupted = false;
+    let nativeRowUnavailable = false;
+    const nativeRowRetryDelays = [100,200,350,600,900];
     for (const [index, entry] of targets.entries()) {
       const authorized = approval?.results[index];
       if (authorized && authorized.status !== 'ready') {
         results.push(resultFor(entry, { status: 'not_approved' }));
       } else if (!entry.response) {
         results.push(resultFor(entry, { status: 'not_found' }));
-      } else if (approval && (interrupted || Date.now() + commitSlackMs >= deadline)) {
+      } else if (approval && (interrupted || nativeRowUnavailable || Date.now() + commitSlackMs >= deadline)) {
         results.push(resultFor(entry, { status: 'window_yield' }));
       } else {
         let invoked = false;
         try {
           if (approval) await assertAuthority();
           invoked = true;
-          const value = await applyRuArchiveOverlay(db, entry.target, entry.response, {
+          const attempt = () => applyRuArchiveOverlay(db, entry.target, entry.response!, {
             ordinal: entry.ordinal, operationSha256: jsonHash(['ru-archive-overlay-v1', operation.manifestSha256, entry.batch, entry.ordinal]),
-            apply: mode === 'apply', ...(authorized?.proof ? { expected: authorized.proof } : {}),
+            apply, ...(authorized?.proof ? { expected: authorized.proof } : {}),
+            ...(mode.endsWith('-extra') ? {scope:'additional'} : {}),
             ...(approval ? { deadline: deadline - commitSlackMs, assertAuthority } : {}),
           });
-          results.push(resultFor(entry, value));
+          const availableRetries = nativeRowRetryDelays.length;
+          const value = approval ? await retryArchiveNativeRow(attempt,assertAuthority,nativeRowRetryDelays,deadline) : await attempt();
+          const nativeRowRetries = availableRetries-nativeRowRetryDelays.length;
+          results.push(resultFor(entry, {...value,...(nativeRowRetries ? {nativeRowRetries} : {})}));
+          if (approval && isNativeRowConflict(value)) nativeRowUnavailable=true;
+          if (approval && value.status==='write_denied') interrupted=true;
         } catch (error) {
           if (!approval) throw error;
           interrupted = true;
@@ -409,7 +449,7 @@ export async function runRuArchiveOverlay(args: string[], environment: NodeJS.Pr
         }
       }
     }
-    const output = planPayload(operation.manifestSha256, results);
+    const output = planPayload(operation, results);
     console.log(JSON.stringify({ ...output, mode, planDigest: operation.planDigest ?? jsonHash(output) }));
     if (interrupted) process.exitCode = 1;
   } finally {
