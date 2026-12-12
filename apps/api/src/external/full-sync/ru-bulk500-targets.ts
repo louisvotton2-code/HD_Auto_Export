@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import type { Database } from '../../db/index.js';
 import { FullSyncError, LIMITS, type Source } from './types.js';
 
@@ -9,9 +10,13 @@ type ReadCandidates = {
   before?: string;
   freshRuSince: string;
   excluded: readonly RuBulk500Identity[];
+  excludedExact?: readonly RuBulk500Identity[];
   limit?: number;
+  pages?: number;
 };
-type CandidatePage = { targets: RuBulk500Identity[]; next: string | null; exhausted: boolean };
+type CandidatePage = { targets: RuBulk500Identity[]; next: string | null; exhausted: boolean; rowsScanned: number;
+  database: RuBulk500Database; selectedAt: string };
+export type RuBulk500Database = { database: string; databaseOid: string; postmasterStartedAt: string };
 type ScannedRow = { scannedId: string; source: Source | null; externalId: string | null; listingId: string | null; canonicalId: string | null };
 
 const maxPage = 512;
@@ -38,7 +43,9 @@ function validCutoff(value: string) {
 }
 
 const identifier = (entry: Pick<RuBulk500Identity, 'source' | 'externalId'>) => `${entry.source}:${entry.externalId}`;
-const validCursor = (value: unknown): value is string => typeof value === 'string' && value.length <= 256 && !value.includes('\0');
+const exactIdentity = (item: RuBulk500Identity) =>
+  JSON.stringify([item.source, item.externalId, item.listingId, item.canonicalId]);
+const validCursor = (value: unknown): value is string => typeof value === 'string' && (value === '' || idPattern.test(value));
 
 // Both callers materialize a bounded requested set. Keyed lateral lookups keep that set as the driver.
 // Recent evidence is a conservative skip. A missing row cannot prove that no older request was sent.
@@ -99,31 +106,52 @@ SELECT e.source,e."externalId",e."listingId",e."canonicalId"
 FROM requested q JOIN eligible e ON (e.source,e."externalId")=(q.source,q.external_id)
 ORDER BY q.ordinal`;
 
+export async function readRuBulk500Database(queryable: Pick<PoolClient, 'query'>) {
+  const { rows: [value] } = await queryable.query<RuBulk500Database & { selectedAt: Date }>(`SELECT
+    current_database() AS database,(SELECT oid::text FROM pg_database WHERE datname=current_database()) AS "databaseOid",
+    to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "postmasterStartedAt",
+    transaction_timestamp() AS "selectedAt"`);
+  if (!value) throw new FullSyncError('RU_BULK500_DATABASE_CHANGED');
+  const { selectedAt, ...database } = value;
+  return { database, selectedAt: selectedAt.toISOString() };
+}
+
 /** `after` is exclusive and `before` is inclusive, in the source-member primary key's native ordering. */
 export async function readRuBulk500Candidates(db: Database, input: ReadCandidates): Promise<CandidatePage> {
-  const { source, after, before, freshRuSince, excluded } = input;
-  const limit = input.limit ?? maxPage;
+  const { source, after, before, freshRuSince, excluded, excludedExact = [] } = input;
+  const limit = input.limit ?? maxPage, pages = input.pages ?? 1;
   if (!isSource(source) || !validCursor(after) || before !== undefined && !validCursor(before) || !validCutoff(freshRuSince) ||
-      !Number.isSafeInteger(limit) || limit < 1 || limit > maxPage || excluded.length > maxExclusions ||
-      excluded.some(value => !validIdentity(value))) throw new FullSyncError('RU_BULK500_SELECTION_INPUT');
+      (before !== undefined && after > before) || !Number.isSafeInteger(pages) || pages < 1 || pages > 4 ||
+    (pages > 1 && before === undefined) || !Number.isSafeInteger(limit) || limit < 1 || limit > maxPage || excluded.length > maxExclusions ||
+      excluded.some(value => !validIdentity(value)) || excludedExact.length > (pages > 1 ? maxPage * pages : 0) ||
+      excludedExact.some(value => !validIdentity(value) || value.source !== source)) throw new FullSyncError('RU_BULK500_SELECTION_INPUT');
 
   const recordedIds = new Set(excluded.map(identifier));
   const recordedListings = new Set(excluded.map(value => value.listingId));
   const recordedCanonicals = new Set(excluded.map(value => value.canonicalId));
+  const exactExclusions = new Set(excludedExact.map(exactIdentity));
   return db.transaction(async tx => {
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await tx.query(readSettings);
-    const { rows } = await tx.query<ScannedRow>(pageSql, [freshRuSince, source, after, before ?? null, limit]);
+    const witness = await readRuBulk500Database(tx);
     const targets: RuBulk500Identity[] = [];
-    for (const row of rows) {
-      if (row.source === null || row.externalId === null || row.listingId === null || row.canonicalId === null) continue;
-      const identity = { source: row.source, externalId: row.externalId, listingId: row.listingId, canonicalId: row.canonicalId };
-      if (!validIdentity(identity) || recordedIds.has(identifier(identity)) || recordedListings.has(identity.listingId) ||
-          recordedCanonicals.has(identity.canonicalId)) continue;
-      targets.push(identity);
+    let next: string | null = null, rowsScanned = 0, exhausted = false;
+    for (let page = 0; page < pages && !exhausted; page++) {
+      const { rows }: { rows: ScannedRow[] } = await tx.query<ScannedRow>(pageSql, [freshRuSince, source, next ?? after, before ?? null, limit]);
+      for (const row of rows) {
+        if (row.source === null || row.externalId === null || row.listingId === null || row.canonicalId === null) continue;
+        const identity = { source: row.source, externalId: row.externalId, listingId: row.listingId, canonicalId: row.canonicalId };
+        if (!validIdentity(identity) || recordedIds.has(identifier(identity)) || recordedListings.has(identity.listingId) ||
+            recordedCanonicals.has(identity.canonicalId) || exactExclusions.has(exactIdentity(identity))) continue;
+        targets.push(identity);
+      }
+      next = rows.at(-1)?.scannedId ?? next;
+      rowsScanned += rows.length;
+      exhausted = rows.length < limit || next === before;
+      // A closed tail must have fewer than 500 eligible identities.
+      if (pages > 1 && targets.length >= LIMITS.bulk) break;
     }
-    const next = rows.at(-1)?.scannedId ?? null;
-    return { targets, next, exhausted: rows.length < limit || next === before };
+    return { targets, next, exhausted, rowsScanned, ...witness };
   });
 }
 
@@ -137,11 +165,19 @@ export async function recheckRuBulk500Targets(db: Database, targets: readonly Ru
   return db.transaction(async tx => {
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await tx.query(readSettings);
-    const { rows } = await tx.query<RuBulk500Identity>(recheckSql, [freshRuSince, targets[0]!.source, targets.map(row => row.externalId)]);
-    return rows.length === targets.length && rows.every((row, index) => {
-      const expected = targets[index]!;
-      return row.source === expected.source && row.externalId === expected.externalId && row.listingId === expected.listingId &&
-        row.canonicalId === expected.canonicalId;
-    });
+    const batchSize = 125;
+    for (let start = 0; start < targets.length; start += batchSize) {
+      const batch = targets.slice(start, start + batchSize);
+      const { rows } = await tx.query<RuBulk500Identity>(recheckSql, [
+        freshRuSince, targets[0]!.source, batch.map(row => row.externalId),
+      ]);
+      const matched = rows.length === batch.length && rows.every((row, index) => {
+        const expected = batch[index]!;
+        return row.source === expected.source && row.externalId === expected.externalId &&
+          row.listingId === expected.listingId && row.canonicalId === expected.canonicalId;
+      });
+      if (!matched) return false;
+    }
+    return true;
   });
 }
