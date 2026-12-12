@@ -14,7 +14,8 @@ import { FullSyncWorker } from './engine.js';
 import { checkBulkQuota, reserveBulkQuota, syncAccount } from './quota.js';
 import { retryArchiveNativeRow } from './ru-archive-overlay-cli.js';
 import { assertRuBulk500Claim, claimRuBulk500Ledger, ruBulk500LedgerPath } from './ru-bulk500-ledger.js';
-import { readRuBulk500Candidates, recheckRuBulk500Targets } from './ru-bulk500-targets.js';
+import { readRuBulk500Candidates, readRuBulk500Database, recheckRuBulk500Targets } from './ru-bulk500-targets.js';
+import { readRuBulk500NativeMaterial } from './ru-bulk500-native-material.js';
 import { applyRuArchiveOverlay, nativeState } from './ru-pilot-apply.js';
 import { archiveRoot, captureRuBulkArchive, ruPrivateFiles, verifyRuBulkArchive } from './ru-pilot-hook.js';
 import { FullSyncError, LIMITS } from './types.js';
@@ -24,8 +25,10 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const release = z.string().regex(/^[a-f0-9]{40}$/u);
 const utc = z.iso.datetime({ precision: 3 });
 const source = z.enum(['che168', 'dongchedi']);
+const sourceId = z.string().regex(/^\d{1,100}$/u);
+const cursor = z.string().regex(/^\d{0,100}$/u);
 const identity = z.strictObject({
-  source, externalId: z.string().regex(/^\d{1,100}$/u), listingId: z.uuid(), canonicalId: z.string().min(1).max(256),
+  source, externalId: sourceId, listingId: z.uuid(), canonicalId: z.string().min(1).max(256),
 });
 const database = z.strictObject({
   database: z.string().min(1).max(63), databaseOid: z.string().regex(/^[1-9][0-9]{0,9}$/u),
@@ -34,11 +37,14 @@ const database = z.strictObject({
 const planSchema = z.strictObject({
   schemaVersion: z.literal(1), release, source, ledgerBinding: digest, historyEvidenceSha256: digest,
   database, freshRuSince: utc, targets: z.array(identity).min(1).max(LIMITS.bulk),
+  tail: z.strictObject({ selectionSha256: digest, excludedSha256: digest, after: cursor, before: sourceId }).optional(),
 });
 const selectionSchema = z.strictObject({
   schemaVersion: z.literal(1), release, source, freshRuSince: utc, historyEvidenceSha256: digest,
-  after: z.string().max(100), before: z.string().max(100).optional(),
+  after: cursor, before: sourceId.optional(), previousCheckpoint: digest.optional(),
 });
+const witnessSchema = z.strictObject({ schemaVersion: z.literal(1), release, checkpoint: digest });
+const materialSchema = z.strictObject({ schemaVersion: z.literal(1), release, targets: z.array(identity).min(1).max(32) });
 const permitSchema = z.strictObject({
   schemaVersion: z.literal(1), release, planSha256: digest, mode: z.enum(['capture', 'pin', 'publish']),
   database, issuedAt: utc, expiresAt: utc, bootId: z.uuid().optional(), responseSha256: digest.optional(), reviewSha256: digest.optional(),
@@ -58,6 +64,7 @@ const reviewSchema = z.strictObject({
   scope: z.enum(['established', 'additional']), first: ordinal, rows: z.array(rowProof).min(1).max(32),
 });
 const historySchema = z.strictObject({ schemaVersion: z.literal(1), excluded: z.array(identity).min(100).max(4096) });
+const tailExcludedSchema = z.strictObject({ schemaVersion: z.literal(1), excluded: z.array(identity).max(2048) });
 const markerRoot = '/private/ru-bulk500-boot-fence';
 const sendSlackMs = 35_000;
 const settings = "SET LOCAL lock_timeout='150ms'; SET LOCAL statement_timeout='1200ms'; SET LOCAL transaction_timeout='3s'; SET LOCAL jit=off; SET LOCAL max_parallel_workers_per_gather=0";
@@ -81,9 +88,7 @@ function decode<T>(schema: z.ZodType<T>, bytes: Buffer | null): T {
 }
 
 async function assertDatabase(queryable: Pick<Database['pool'], 'query'>, expected: z.infer<typeof database>) {
-  const { rows: [value] } = await queryable.query(`SELECT current_database() AS database,
-    (SELECT oid::text FROM pg_database WHERE datname=current_database()) AS "databaseOid",
-    to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "postmasterStartedAt"`);
+  const { database: value } = await readRuBulk500Database(queryable);
   requirePhase(value?.database === expected.database && value.databaseOid === expected.databaseOid &&
     value.postmasterStartedAt === expected.postmasterStartedAt, 'DATABASE_CHANGED');
 }
@@ -145,14 +150,44 @@ async function readHistory(files: Files, expectedSha: string) {
 
 function sourceIds(plan: Plan) { return plan.targets.map(target => target.externalId); }
 
+export function validateRuBulk500Tail(plan: Pick<Plan, 'targets' | 'tail'>) {
+  if (!plan.tail) {
+    requirePhase(plan.targets.length === LIMITS.bulk, 'CAPTURE_SCOPE');
+    return;
+  }
+  const { after, before } = plan.tail;
+  requirePhase(plan.targets.length > 0 && plan.targets.length < LIMITS.bulk && after < before && plan.targets.every(
+    target => target.externalId > after && target.externalId <= before), 'TAIL_SCOPE');
+}
+
 async function capture(db: Database, files: Files, plan: Plan, planSha256: string, env: NodeJS.ProcessEnv) {
-  requirePhase(plan.targets.length === LIMITS.bulk, 'CAPTURE_SCOPE');
+  validateRuBulk500Tail(plan);
   const excluded = await readHistory(files, plan.historyEvidenceSha256);
   const keys = new Set(excluded.map(row => row.source + ':' + row.externalId));
   const listings = new Set(excluded.map(row => row.listingId));
   const canonicals = new Set(excluded.map(row => row.canonicalId));
   requirePhase(plan.targets.every(target => !keys.has(target.source + ':' + target.externalId) &&
     !listings.has(target.listingId) && !canonicals.has(target.canonicalId)), 'HISTORY_DUPLICATE');
+  const tail = plan.tail;
+  let tailExcluded: z.infer<typeof identity>[] = [];
+  if (tail) {
+    const approvedEvidence = await files.readPrivate('tail-evidence.json', 4 * 1024 * 1024, { hostOwned: true });
+    requirePhase(approvedEvidence && sha(approvedEvidence) === tail.selectionSha256, 'TAIL_AUTHORITY');
+    const exclusionBytes = await files.readPrivate('tail-excluded.json', 2 * 1024 * 1024, { hostOwned: true });
+    requirePhase(exclusionBytes && sha(exclusionBytes) === tail.excludedSha256, 'TAIL_AUTHORITY');
+    tailExcluded = decode(tailExcludedSchema, exclusionBytes).excluded;
+    requirePhase(tailExcluded.every(item => item.source === plan.source && item.externalId > tail.after &&
+      item.externalId <= tail.before), 'TAIL_AUTHORITY');
+  }
+  const assertTargets = async () => {
+    requirePhase(await recheckRuBulk500Targets(db, plan.targets, plan.freshRuSince), 'TARGETS_CHANGED');
+    if (!tail) return;
+    // Local one-shot callers cannot shorten a request with a speculative ending cursor.
+    const ending = await readRuBulk500Candidates(db, { source: plan.source, after: tail.after, before: tail.before,
+      freshRuSince: plan.freshRuSince, excluded, excludedExact: tailExcluded, pages: 4 });
+    requirePhase(ending.exhausted && jsonHash(ending.targets) === jsonHash(plan.targets) &&
+      jsonHash(ending.database) === jsonHash(plan.database), 'TAIL_RECHECK');
+  };
   const keyFile = env.CHINACARAPI_KEY_FILE;
   requirePhase(keyFile && !env.CHINACARAPI_KEY && env.FULL_SYNC_ARCHIVE_ROOT === archiveRoot, 'CAPTURE_PROFILE');
   requirePhase(!await files.readPrivate('response.raw', LIMITS.bodyBytes + 4097, { prefix: 1 }), 'ARCHIVE_ALREADY_SAVED');
@@ -195,7 +230,7 @@ async function capture(db: Database, files: Files, plan: Plan, planSha256: strin
       await reserveBulkQuota(db, count, selectedSource);
     },
     beforeRequest: async () => {
-      requirePhase(await recheckRuBulk500Targets(db, plan.targets, plan.freshRuSince), 'TARGETS_CHANGED');
+      await assertTargets();
       await assertWindow(true);
       await db.pool.query("UPDATE public.external_full_sync SET request_after=clock_timestamp()+interval '500 milliseconds' WHERE id=1");
       await assertPermit();
@@ -210,7 +245,7 @@ async function capture(db: Database, files: Files, plan: Plan, planSha256: strin
   try {
     requirePhase(await worker.acquire(), 'LEASE_BUSY');
     await worker.heavy();
-    requirePhase(await recheckRuBulk500Targets(db, plan.targets, plan.freshRuSince), 'TARGETS_CHANGED');
+    await assertTargets();
     await assertWindow();
     // The independent commit precedes even an attempted reservation. Any later ambiguity burns this permit.
     await burnBootFence(plan, planSha256, initial.bootId!);
@@ -229,7 +264,7 @@ async function readArchive(files: Files, plan: Plan, planSha256: string) {
   const observed = Date.parse(response.observedAt);
   requirePhase(observed >= Date.parse(claimedAt) && observed <= Date.parse(claimedAt) + 60_000 &&
     observed <= Date.now(), 'ARCHIVE_TIME');
-  return response;
+  return { ...response, claimedAt };
 }
 
 async function pinned(db: Database, hash: string, reference: string) {
@@ -248,6 +283,7 @@ async function archiveProjection(db: Database, files: Files, plan: Plan, planSha
   const responseSha256 = response.rawResponse.hash;
   const reference = 'ru-bulk500:' + planSha256;
   const summary = { planSha256, responseSha256, responseBytes: Buffer.byteLength(response.rawResponse.body),
+    requestedCount: plan.targets.length, claimedAt: response.claimedAt, observedAt: response.observedAt,
     returnedCount: response.results.length, notFoundCount: response.notFound.length };
   if (mode === 'pin') {
     const permit = await writablePermit(files, plan, planSha256, 'pin', 3000, responseSha256);
@@ -328,32 +364,44 @@ async function archiveProjection(db: Database, files: Files, plan: Plan, planSha
 export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = process.env) {
   const [mode, ...arguments_] = args;
   requirePhase(mode === 'select' || mode === 'capture' || mode === 'status' || mode === 'pin' ||
-    mode === 'review' || mode === 'publish', 'USAGE');
+    mode === 'review' || mode === 'publish' || mode === 'material' || mode === 'witness', 'USAGE');
   requirePhase(mode === 'review' ? arguments_.length === 3 : arguments_.length === 0, 'USAGE');
   requirePhase(env.HD_RU_BULK500 === mode && !!env.DATABASE_URL_FILE && env.DATABASE_URL === undefined &&
     release.safeParse(env.HD_RELEASE_ID).success && !env.FULL_SYNC_RU_PILOT_ROOT && !env.FULL_SYNC_RU_CAMPAIGN_ROOT &&
     (mode === 'capture' || !Object.keys(env).some(key => key.startsWith('CHINACARAPI_') && !!env[key])), 'ISOLATED_PROFILE');
   const files = ruPrivateFiles(root);
   requirePhase(await files.verifyRoot(), 'PRIVATE_ROOT');
-  if (mode !== 'select') {
+  const needsPlan = mode !== 'select' && mode !== 'material' && mode !== 'witness';
+  if (needsPlan) {
     const [ledger, archive] = await Promise.all([lstat(ruBulk500LedgerPath), lstat(root)]);
     // Enroll on an independent unreverted store, not a sibling under the campaign backup.
     requirePhase(ledger.dev !== archive.dev, 'LEDGER_NOT_INDEPENDENT');
   }
-  const planBytes = mode === 'select' ? null : await files.readPrivate('plan.json', 384 * 1024, { hostOwned: true });
-  const plan = mode === 'select' ? null : decode(planSchema, planBytes);
+  const planBytes = needsPlan ? await files.readPrivate('plan.json', 384 * 1024, { hostOwned: true }) : null;
+  const plan = needsPlan ? decode(planSchema, planBytes) : null;
   requirePhase(!plan || (plan.release === env.HD_RELEASE_ID && plan.targets.every((target, i) =>
     target.source === plan.source && (!i || plan.targets[i - 1]!.externalId < target.externalId))), 'PLAN_BINDING');
   const planSha256 = planBytes ? sha(planBytes) : '';
   if (mode === 'status') {
     const response = await readArchive(files, plan!, planSha256);
     return { status:'archived', planSha256, responseSha256: response.rawResponse.hash,
-      returnedCount:response.results.length, notFoundCount:response.notFound.length, responseBytes:Buffer.byteLength(response.rawResponse.body) };
+      requestedCount:plan!.targets.length, claimedAt:response.claimedAt, observedAt:response.observedAt, returnedCount:response.results.length, notFoundCount:response.notFound.length, responseBytes:Buffer.byteLength(response.rawResponse.body) };
   }
   const dbUrl = readDatabaseEnvironment(env).DATABASE_URL;
   requirePhase(dbUrl, 'DATABASE_REQUIRED');
   const db = createDatabase(dbUrl, mode === 'capture' ? 2 : 1, false, 1200);
   try {
+    if (mode === 'witness') {
+      const request = decode(witnessSchema, await files.readPrivate('witness.json', 4096, { hostOwned: true }));
+      requirePhase(request.release === env.HD_RELEASE_ID, 'PLAN_BINDING');
+      const { database, selectedAt: observedAt } = await readRuBulk500Database(db.pool);
+      return { schemaVersion:1, checkpoint:request.checkpoint, database, observedAt };
+    }
+    if (mode === 'material') {
+      const request = decode(materialSchema, await files.readPrivate('material.json', 32 * 1024, { hostOwned: true }));
+      requirePhase(request.release === env.HD_RELEASE_ID, 'PLAN_BINDING');
+      return { schemaVersion:1, requestSha256:jsonHash(request), rows:await readRuBulk500NativeMaterial(db, request.targets) };
+    }
     if (mode === 'select') {
       const bytes = await files.readPrivate('selection.json', 2 * 1024 * 1024, { hostOwned: true });
       const select = decode(selectionSchema, bytes);
@@ -361,6 +409,8 @@ export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = proc
       const page = await readRuBulk500Candidates(db, { ...select, excluded: await readHistory(files, select.historyEvidenceSha256) });
       const hash = sha(bytes!);
       const bytesOut = Buffer.from(JSON.stringify({ schemaVersion: 1, selectionSha256: hash, ...page,
+        source:select.source, after:select.after, before:select.before ?? null,
+        ...(select.previousCheckpoint ? { previousCheckpoint:select.previousCheckpoint } : {}),
         historyEvidenceSha256: select.historyEvidenceSha256, freshRuSince: select.freshRuSince }) + '\n');
       const resultSha = sha(bytesOut);
       await saveHashedFile(files, `selection-${resultSha}.json`, bytesOut);
@@ -370,7 +420,8 @@ export async function runRuBulk500(args: string[], env: NodeJS.ProcessEnv = proc
       await capture(db, files, plan!, planSha256, env);
       const saved = await readArchive(files, plan!, planSha256);
       return { status:'archived', planSha256, responseSha256:saved.rawResponse.hash,
-        returnedCount:saved.results.length, notFoundCount:saved.notFound.length };
+        requestedCount:plan!.targets.length, claimedAt:saved.claimedAt, observedAt:saved.observedAt,
+        responseBytes:Buffer.byteLength(saved.rawResponse.body), returnedCount:saved.results.length, notFoundCount:saved.notFound.length };
     }
     return await archiveProjection(db, files, plan!, planSha256, mode, arguments_);
   } finally {
