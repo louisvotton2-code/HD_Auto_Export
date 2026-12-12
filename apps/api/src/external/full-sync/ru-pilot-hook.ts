@@ -272,7 +272,7 @@ function responseHeader(bytes:Buffer,intentSha256:string){
   'RU_PILOT_RESPONSE_DRIFT');
   return {header:header as unknown as ResponseHeader,bodyOffset:newline+1};
 }
-function rawResponse(bytes:Buffer,intentSha256:string,ids:string[],source:Source):ArchivedResponse{
+export function verifyRuBulkArchive(bytes:Buffer,intentSha256:string,ids:string[],source:Source):ArchivedResponse{
   const {header,bodyOffset}=responseHeader(bytes,intentSha256);
   const body=bytes.subarray(bodyOffset);
   requirePilot(header.bytes===body.length && header.bodySha256===sha(body),'RU_PILOT_RESPONSE_DRIFT');
@@ -293,8 +293,8 @@ function rawResponse(bytes:Buffer,intentSha256:string,ids:string[],source:Source
   return {results:payload.results as Bulk['results'],notFound:payload.notFound as string[],
     rawResponse:{hash:header.bodySha256,body:body.toString('utf8')},observedAt:header.observedAt};
 }
-async function receive(options:Options,{durableFile}:Files,plan:Plan,ids:string[],intentSha256:string){
-  const pipe=options.client.bulk(plan.source,ids,'ru',{splitOnFailure:false});
+export async function captureRuBulkArchive(client:FullSyncClient,{durableFile}:Pick<Files,'durableFile'>,source:Source,ids:string[],intentSha256:string){
+  const pipe=client.bulk(source,ids,'ru',{splitOnFailure:false});
   try{
     const first=await pipe.next();
     requirePilot(!first.done && first.value,'RU_PILOT_EMPTY_REPLY');
@@ -304,7 +304,7 @@ async function receive(options:Options,{durableFile}:Files,plan:Plan,ids:string[
       bodySha256:first.value.rawResponse.hash,bytes:body.length,
     };
     const combined=Buffer.concat([Buffer.from(JSON.stringify(header)+'\n'),body]);
-    rawResponse(combined,intentSha256,ids,plan.source);
+    verifyRuBulkArchive(combined,intentSha256,ids,source);
     await durableFile('response.raw',combined);
   }finally{
     // This exact native call has one batch and no splits. Advancing it is unnecessary.
@@ -416,7 +416,7 @@ export function createRuPilot(options:Options){
             // preserve uncertainty and never hand out another attempt automatically.
             await requestCheck();
           }
-          await receive(options,files,plan,ids,sha(intent));
+          await captureRuBulkArchive(options.client,files,plan.source,ids,sha(intent));
         }catch(error){
           await durableJson('uncertain.json',{schemaVersion:1,runId:plan.runId,planSha256,
             intendedRequests:1,requestedCount:ids.length,reason:errorCode(error),status:'reconcile-no-resend'});
@@ -490,7 +490,7 @@ export function createRuPilot(options:Options){
       await assertAuthorized(applySlackMs);
       const saved=await readPrivate('response.raw',maximumResponseBytes);
       requirePilot(saved,'RU_PILOT_RESPONSE_DRIFT');
-      const response=rawResponse(saved,intentSha256,ids,plan.source);
+      const response=verifyRuBulkArchive(saved,intentSha256,ids,plan.source);
       requirePilot(response.rawResponse.hash===header.bodySha256 && response.observedAt===header.observedAt,
         'RU_PILOT_RESPONSE_DRIFT');
       const archiveReference='ru-pilot:'+plan.runId;
