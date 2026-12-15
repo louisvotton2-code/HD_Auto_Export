@@ -206,6 +206,8 @@ function vehicle(id, locale, overrides = {}) {
 const resetState = () => ({
   mode: 'normal',
   sectionCount: 1,
+  // Full-catalog counts for the homepage cards are separate from this small listing fixture.
+  homeModelCounts: { alpha_model: 120, beta_model: 110 },
   homeStampSamples: false,
   homeCardLayoutSample: false,
   futurePublished: false,
@@ -771,6 +773,8 @@ export async function startPublicFixtureApi({ port = 3327 } = {}) {
         const validators = {
           mode: (v) => ['normal', 'empty', 'unavailable', 'malformed'].includes(v),
           sectionCount: (v) => [0, 1, 2].includes(v),
+          homeModelCounts: (v) => v && typeof v === 'object' && !Array.isArray(v)
+            && Object.values(v).every(count => Number.isInteger(count) && count >= 0),
           homeStampSamples: (v) => typeof v === 'boolean',
           homeCardLayoutSample: (v) => typeof v === 'boolean',
           futurePublished: (v) => typeof v === 'boolean',
@@ -1246,7 +1250,10 @@ export async function startPublicFixtureApi({ port = 3327 } = {}) {
               ...(overview || homeOverview || (state.importedPublished && localizedFull) ? { total: searched.length } : {}),
               makes: !projection || overview || homeOverview ? [...makes.values()].sort((a,b)=>a.id.localeCompare(b.id)) : [],
               models: !projection || projection === 'overview-models' || projection === 'models' || projection === 'home-models'
-                ? [...models.values()].sort((a,b)=>a.makeId.localeCompare(b.makeId)||a.id.localeCompare(b.id)) : [],
+                ? [...models.values()]
+                    .map(model => projection === 'home-models' && Object.hasOwn(state.homeModelCounts, model.id)
+                      ? {...model,count:state.homeModelCounts[model.id]} : model)
+                    .sort((a,b)=>a.makeId.localeCompare(b.makeId)||a.id.localeCompare(b.id)) : [],
               powertrains: !projection || overview
                 ? [...powertrains].sort(([a],[b])=>a.localeCompare(b)).map(([id,count])=>({id,count})) : [],
               ...(overview ? {
