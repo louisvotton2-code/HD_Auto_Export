@@ -229,7 +229,7 @@ export function HomePage({
     catalogFilters?.makes.filter((make) => make.count > 0).map((make) => make.name) ?? [];
   const featuredVehicles = visibleSections.flatMap((section) => section.vehicles);
   const models: HomeModel[] = catalogModels
-    .filter((model) => model.count > 0)
+    .filter((model) => model.count >= 100)
     .flatMap((model) => {
       const representative = featuredVehicles.find(
         (vehicle) =>

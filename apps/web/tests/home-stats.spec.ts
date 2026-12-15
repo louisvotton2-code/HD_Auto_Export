@@ -19,6 +19,25 @@ const catalogLabels = {
 };
 const partsCatalogTotal = 48_689;
 
+test('home displays model cards only when at least 100 related vehicles exist', async ({ page, request }) => {
+  await setPublicFixtureState(request, { homeModelCounts: { alpha_model: 99, beta_model: 100 } });
+  const initialHtml = await (await request.get('/en/')).text();
+  expect(initialHtml).toContain('href="/en/cars/?make=beta&amp;model=beta_model"');
+  expect(initialHtml).not.toContain('href="/en/cars/?make=alpha&amp;model=alpha_model"');
+
+  expect((await page.goto('/en/'))?.status()).toBe(200);
+  const section = page.locator('[data-home-section="popular-models"]');
+  const cards = section.locator('a[href*="model="]');
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toHaveAttribute('href', '/en/cars/?make=beta&model=beta_model');
+  await expect(cards.getByText('100', { exact: true })).toBeVisible();
+
+  await setPublicFixtureState(request, { homeModelCounts: { alpha_model: 99, beta_model: 99 } });
+  expect((await page.reload())?.status()).toBe(200);
+  await expect(section).toHaveCount(0);
+  await expect(page.locator('[data-home-section="vehicles-featured"] article').first()).toBeVisible();
+});
+
 for (const failedProjection of ['home-overview', 'home-models'] as const) {
   test(`home keeps the other facet data and retries only ${failedProjection}`, async ({ page, request }) => {
     await setPublicFixtureState(request, { filtersUnavailable: failedProjection });
