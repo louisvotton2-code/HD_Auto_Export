@@ -38,6 +38,11 @@ for (const locale of locales) {
     expect(mainHtml).toMatch(/data-testid="shipping-fob"/);
     expect(mainHtml).toMatch(/CIF/);
     expect(mainHtml).toMatch(/FOB/);
+    expect(mainHtml).toContain('Incoterms 2010');
+    for (const code of ['FCA', 'CPT', 'CIP', 'DAP', 'EXW', 'DAT', 'DDP', 'FAS', 'CFR']) {
+      expect(mainHtml).toContain(`>${code}<`);
+    }
+    expect(mainHtml).not.toMatch(/Incoterms®? 2020|风险转移|risk of loss|перехода риска/i);
 
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
@@ -62,12 +67,17 @@ for (const locale of locales) {
     await expect(page.getByTestId('buy-deposit')).toContainText(payment[locale].terms);
     await expect(page.locator('#buy-step-balance')).toContainText(payment[locale].paid);
     await expect(page.locator('#buy-faq-deposit + p')).toContainText(/车型|model|модели/i);
-    for (const term of ['cif', 'fob']) {
+    for (const term of ['cif', 'fob', 'fca', 'cpt', 'cip', 'dap']) {
       const section = page.getByTestId(`shipping-${term}`);
       await expect(section).toContainText(term.toUpperCase());
       // Each option needs its own explanation, rather than only a shipping acronym.
       expect((await section.innerText()).trim().length).toBeGreaterThan(30);
     }
+    const reference = guide.locator('#delivery details');
+    await reference.locator('summary').click();
+    await expect(reference.locator('strong')).toHaveText(['EXW', 'DAT', 'DDP', 'FAS', 'CFR']);
+    await expect(reference.locator('strong').last()).toBeVisible();
+    await expectNoHorizontalOverflow(page);
     await expect(guide).not.toContainText(/BuyingGuide\.|\{\w+\}/);
     await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
       'href',
@@ -127,7 +137,7 @@ test('the overview matches the delivery sequence and jumps to the right instruct
   await expect(page.locator('#buy-step-inspection')).toContainText('检测报告');
   await expect(page.locator('#buy-step-inspection')).toContainText('视频');
   await expect(page.locator('#buy-step-contract')).toContainText(/在线.*交付中心/);
-  await expect(page.locator('#buy-step-notice')).toContainText('到港前');
+  await expect(page.locator('#buy-step-notice')).toContainText('港口或场站前');
   await expect(page.locator('#buy-step-balance')).toContainText('上传付款凭证');
   await expect(page.locator('#buy-step-receive')).toContainText('签收');
   const map = page.locator('#buy-map');

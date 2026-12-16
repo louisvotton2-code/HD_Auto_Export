@@ -14,6 +14,10 @@ const phases = [
 ] as const;
 const steps = phases.flatMap(({ steps }) => [...steps]);
 const questions = ['destinations', 'deposit', 'customs', 'insurance'] as const;
+const otherTerms = [
+  { heading: 'otherModes', codes: ['exw', 'dat', 'ddp'] },
+  { heading: 'otherSea', codes: ['fas', 'cfr'] },
+] as const;
 
 function DeliveryRoute() {
   return (
@@ -127,6 +131,10 @@ export async function BuyingGuidePage({ locale }: { locale: Locale }) {
             <h2 id="delivery-title">{text('termsTitle')}</h2>
             <p>{text('termsDescription')}</p>
           </div>
+          <div className={styles.sectionHeading}>
+            <h3 id="sea-title">{text('seaTitle')}</h3>
+            <p>{text('seaIntro')}</p>
+          </div>
           <div className={styles.termsGrid}>
             {(['cif', 'fob'] as const).map((term) => (
               <section
@@ -140,7 +148,7 @@ export async function BuyingGuidePage({ locale }: { locale: Locale }) {
                   <span>{term.toUpperCase()}</span>
                   <Icon name={term === 'cif' ? 'shield' : 'globe'} size={27} />
                 </div>
-                <h3 id={`${term}-title`}>{text(`${term}Title`)}</h3>
+                <h4 id={`${term}-title`}>{text(`${term}Title`)}</h4>
                 <p>{text(`${term}Body`)}</p>
                 <ul>
                   {(['freight', 'insurance', 'customs'] as const).map((point) => (
@@ -153,10 +161,31 @@ export async function BuyingGuidePage({ locale }: { locale: Locale }) {
               </section>
             ))}
           </div>
-          <p className={styles.riskNote}>
-            <Icon name="info" size={18} />
-            <span>{text('riskNote')}</span>
-          </p>
+
+          <div id="land-delivery" className={styles.sectionHeading}>
+            <h3 id="land-title">{text('landTitle')}</h3>
+            <p>{text('landIntro')}</p>
+          </div>
+          <div className={styles.termsGrid}>
+            {(['fca', 'cpt', 'cip', 'dap'] as const).map((term) => (
+              <section key={term} className={styles.term} data-testid={`shipping-${term}`}>
+                <h4><span className={styles.code}>{term.toUpperCase()}</span>{text(`land.${term}.title`)}</h4>
+                <p>{text(`land.${term}.body`)}</p>
+              </section>
+            ))}
+          </div>
+          <details className={styles.reference}>
+            <summary>{text('moreTerms')}</summary>
+            <p>{text('reference')}</p>
+            {otherTerms.map(({ heading, codes }) => (
+              <section key={heading}>
+                <h3>{text(heading)}</h3>
+                {codes.map((term) => (
+                  <p key={term}><strong>{term.toUpperCase()}</strong> {text(`other.${term}`)}</p>
+                ))}
+              </section>
+            ))}
+          </details>
         </section>
 
         <section

@@ -230,7 +230,7 @@
   width: 22px;
   height: 22px;
 }
-.term h3 {
+.term h4 {
   font-size: 15px;
   font-weight: 700;
   line-height: 1.5;
@@ -257,19 +257,48 @@
 .term li + li {
   margin-top: 8px;
 }
-.term li svg, .riskNote svg {
+.term li svg {
   flex-shrink: 0;
   margin-top: 3px;
   color: var(--guide-bronze);
 }
-.riskNote {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  margin-top: 14px;
-  color: var(--guide-muted);
-  font-size: 12px;
+.sectionHeading h3 {
+  font-size: 19px;
+  line-height: 1.4;
+  font-weight: 700;
+}
+.delivery .sectionHeading + .sectionHeading,
+.termsGrid + .sectionHeading {
+  margin-top: 28px;
+  scroll-margin-top: 96px;
+}
+.code {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--guide-bronze);
+  font-size: 18px;
+}
+.reference {
+  margin-top: 16px;
+  border-block: 1px solid var(--guide-border);
+  font-size: 14px;
   line-height: 1.65;
+}
+.reference summary {
+  padding-block: 14px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.reference summary::marker, .reference strong {
+  color: var(--guide-bronze);
+}
+.reference h3 {
+  margin-top: 18px;
+  font-size: 15px;
+}
+.reference p {
+  margin-block: 6px 12px;
+  color: var(--guide-muted);
 }
 .faq {
   padding-block: 56px;
