@@ -166,8 +166,8 @@ export async function BuyingGuidePage({ locale }: { locale: Locale }) {
             <h3 id="land-title">{text('landTitle')}</h3>
             <p>{text('landIntro')}</p>
           </div>
-          <div className={styles.termsGrid}>
-            {(['fca', 'cpt', 'cip', 'dap'] as const).map((term) => (
+          <div className={styles.landGrid}>
+            {(['fca', 'cpt', 'cip'] as const).map((term) => (
               <section key={term} className={styles.term} data-testid={`shipping-${term}`}>
                 <h4><span className={styles.code}>{term.toUpperCase()}</span>{text(`land.${term}.title`)}</h4>
                 <p>{text(`land.${term}.body`)}</p>

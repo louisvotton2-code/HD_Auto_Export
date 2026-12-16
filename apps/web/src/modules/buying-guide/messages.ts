@@ -68,7 +68,7 @@ const en = {
     },
     customs: {
       title: 'Clear customs',
-      body: 'We provide the agreed export documents to help with clearance. You or your broker handle import clearance and pay the applicable duties, taxes and fees.',
+      body: 'You can handle import clearance yourself or appoint a broker. If you need help, we can put you in touch with an independent customs broker who offers end-to-end clearance services.',
     },
     receive: {
       title: 'Inspect and collect your car',
@@ -87,7 +87,7 @@ const en = {
   cifPoints: {
     freight: 'We pay the sea freight to the agreed destination port.',
     insurance: 'We insure the vehicle in transit. The policy sets out the coverage and limits.',
-    customs: 'We handle export clearance. You handle import clearance and pay duties and taxes. Check other destination port charges separately.',
+    customs: 'We handle export clearance. Under our CIF terms, you handle import clearance and pay all destination port charges, duties and taxes.',
   },
   fobTitle: 'You arrange shipping',
   fobBody:
@@ -98,12 +98,11 @@ const en = {
     customs: 'We handle export clearance. You handle import clearance and pay duties and taxes.',
   },
   landTitle: 'Road, rail and multimodal transport',
-  landIntro: 'If you nominate the carrier, consider FCA. If we arrange transport, compare CPT, CIP and DAP to see who pays for insurance and where delivery takes place.',
+  landIntro: 'If you nominate the carrier, consider FCA. If we arrange transport, choose CPT for freight or CIP for freight and cargo insurance.',
   land: {
     fca: { title: 'Free Carrier', body: 'The seller clears the vehicle for export and hands it over at the agreed point to the carrier you nominate. You arrange and pay for onward transport.' },
     cpt: { title: 'Carriage Paid To', body: 'The seller hands the vehicle to the carrier and pays for transport to the named destination. You arrange any insurance you need.' },
     cip: { title: 'Carriage and Insurance Paid To', body: 'As with CPT, the seller pays for transport to the named destination. The seller also arranges cargo insurance. Check the policy for coverage and limits.' },
-    dap: { title: 'Delivered at Place', body: 'The seller delivers the vehicle to the named destination ready for unloading. You handle unloading, import clearance, duties and taxes.' },
   },
   moreTerms: 'Other Incoterms 2010 rules',
   reference: 'These definitions are for reference. Confirm availability with your sales advisor. Your contract specifies the agreed terms and costs.',
@@ -123,7 +122,7 @@ const en = {
     destinations: {
       question: 'How can I check if you can ship a car to my country?',
       answer:
-        'Send our sales team the vehicle link and your destination. We’ll check the route and local import requirements before you order. You can ask about Russia, Kazakhstan, Uzbekistan, Georgia, Armenia, Kyrgyzstan, Albania or other destinations.',
+        'Send our sales team the vehicle link and your destination. Before you order, we’ll confirm the transport plan and quote. Please check import requirements and the documents you need with local customs or a customs broker.',
     },
     deposit: {
       question: 'How much do I pay after signing?',
@@ -131,9 +130,9 @@ const en = {
         'Depending on the model, you pay a percentage in advance or the full price. We deduct the entire advance from the vehicle price. Your contract specifies the percentage, payment deadlines and terms for cancellations and refunds.',
     },
     customs: {
-      question: 'Who handles import clearance and what costs should I plan for?',
+      question: 'Can you help with import clearance? What documents do you provide?',
       answer:
-        'We provide the agreed export documents. You or your broker handle import clearance. Check duties, taxes, port charges, registration and local delivery costs separately. Our calculator estimates import charges only. Customs determines the final amount due.',
+        'We can connect you with a local customs broker. We provide standard export documents, including the commercial invoice and packing list. If you need additional certificates, please check availability and any extra charges with us before ordering. Confirm service fees directly with the broker.',
     },
     insurance: {
       question: 'Is the vehicle insured in transit?',
@@ -224,7 +223,7 @@ const zh: BuyingGuideMessages = {
     },
     customs: {
       title: '办理进口清关',
-      body: '我们按约定提供出口文件，协助清关。你或受托代理负责办理进口手续并缴纳相关税费。',
+      body: '你可以自行办理进口清关，也可以委托当地清关公司办理。如有需要，我们可以帮你对接第三方清关公司，由其提供一站式清关服务。',
     },
     receive: {
       title: '验车签收',
@@ -242,7 +241,7 @@ const zh: BuyingGuideMessages = {
   cifPoints: {
     freight: '我们支付运至约定目的港的海运费。',
     insurance: '我们为车辆投保货运险，具体保障范围和赔付限额以保单为准。',
-    customs: '我们办理出口手续，你负责进口清关和税费。目的港的其他费用需另行确认。',
+    customs: '我们办理出口手续。你负责进口清关，并承担目的港的全部费用及进口税费。',
   },
   fobTitle: '你安排海运',
   fobBody: '合同中写明装运港，即车辆装船出发的港口。',
@@ -252,12 +251,11 @@ const zh: BuyingGuideMessages = {
     customs: '我们办理出口手续，你负责进口清关和税费。',
   },
   landTitle: '公路、铁路与多式联运',
-  landIntro: '如果你指定承运人，可选择 FCA。如果由我们安排运输，可对比 CPT、CIP 和 DAP，了解各自的运费、保险和交货安排。',
+  landIntro: '如果你指定承运人，可选择 FCA。如果由我们安排运输，可选择 CPT。若还需要我们办理货运保险，可选择 CIP。',
   land: {
     fca: { title: '货交承运人', body: '卖方办理出口手续，在约定地点将车辆交给你指定的承运人。后续运输由你安排并支付运费。' },
     cpt: { title: '运费付至指定目的地', body: '卖方将车辆交给承运人，并支付运至指定目的地的运费。如需货运保险，请自行投保。' },
     cip: { title: '运费和保险费付至指定目的地', body: '与 CPT 相比，卖方除支付运费外，还负责办理货运保险。保障范围和赔付限额以保单为准。' },
-    dap: { title: '目的地交货', body: '卖方将车辆运至约定地点，在运输工具上交货。你负责卸车、办理进口清关并缴纳相关税费。' },
   },
   moreTerms: '其他 Incoterms 2010 贸易术语',
   reference: '以下术语仅供查阅。具体路线可采用哪些条款，请与销售确认。双方的交付责任和费用分工以合同为准。',
@@ -277,7 +275,7 @@ const zh: BuyingGuideMessages = {
     destinations: {
       question: '怎么确认车辆能否运到我所在的国家？',
       answer:
-        '把车辆链接和目的地发给销售，我们会在下单前核实运输路线和当地的车辆进口要求。你可以咨询俄罗斯、哈萨克斯坦、乌兹别克斯坦、格鲁吉亚、亚美尼亚、吉尔吉斯斯坦、阿尔巴尼亚等目的地。',
+        '把车辆链接和目的地发给销售，我们会在下单前与你确认运输方案和报价。请提前向目的地海关或当地清关公司确认车辆进口要求和所需文件。',
     },
     deposit: {
       question: '签约后需要支付多少车款？',
@@ -285,9 +283,9 @@ const zh: BuyingGuideMessages = {
         '根据所选车型，你需要支付一定比例的预付款或一次性付清全款。预付款会全额抵扣车款。预付比例、付款期限、取消订单和退款的条件以合同为准。',
     },
     customs: {
-      question: '谁办理进口清关？还要考虑哪些费用？',
+      question: '可以协助清关吗？会提供哪些文件？',
       answer:
-        '我们提供约定的出口文件，进口清关由你或你委托的代理办理。请另行确认进口税费、港口费、车辆登记费和当地运费。本站计算器仅估算进口费用，实际税费以海关核定为准。',
+        '可以，我们能帮你联系当地清关公司。我们提供商业发票、装箱单等常规出口文件。如需额外证明或认证，请在下单前与销售确认能否提供，办理这些文件可能产生额外费用。清关服务费请与清关公司确认。',
     },
     insurance: {
       question: '运输途中有保险吗？',
@@ -372,7 +370,7 @@ const ru: BuyingGuideMessages = {
     },
     customs: {
       title: 'Пройдите таможенное оформление',
-      body: 'Мы поможем с оформлением и предоставим экспортные документы по договору. Вы или ваш брокер оформляете ввоз и платите пошлины, налоги и сборы.',
+      body: 'Вы можете оформить ввоз самостоятельно или поручить его таможенному брокеру. По вашему запросу мы поможем связаться с независимым брокером, который возьмёт на себя весь процесс таможенного оформления.',
     },
     receive: {
       title: 'Примите автомобиль',
@@ -392,7 +390,7 @@ const ru: BuyingGuideMessages = {
     freight: 'Мы оплачиваем морскую перевозку до согласованного порта назначения.',
     insurance: 'Мы страхуем автомобиль на время перевозки. Условия покрытия и лимиты выплат указаны в полисе.',
     customs:
-      'Мы оформляем экспорт. Вы оформляете импорт и платите пошлины и налоги. Другие расходы в порту назначения уточните отдельно.',
+      'Мы оформляем экспорт. По нашим условиям CIF вы оформляете импорт и оплачиваете все расходы в порту назначения, а также пошлины и налоги.',
   },
   fobTitle: 'Перевозку организуете вы',
   fobBody:
@@ -403,12 +401,11 @@ const ru: BuyingGuideMessages = {
     customs: 'Мы оформляем экспорт. Вы оформляете импорт и платите пошлины и налоги.',
   },
   landTitle: 'Автоперевозки, железная дорога и мультимодальная доставка',
-  landIntro: 'Если вы выбираете перевозчика, рассмотрите FCA. Если перевозку организуем мы, сравните CPT, CIP и DAP по условиям страхования и месту передачи автомобиля.',
+  landIntro: 'Если вы выбираете перевозчика, рассмотрите FCA. Если перевозку организуем мы, выберите CPT. Если нам нужно также застраховать груз, выберите CIP.',
   land: {
     fca: { title: 'Франко-перевозчик', body: 'Продавец оформляет экспорт и передаёт автомобиль выбранному вами перевозчику в согласованном месте. Вы организуете и оплачиваете дальнейшую перевозку.' },
     cpt: { title: 'Перевозка оплачена до пункта назначения', body: 'Продавец передаёт автомобиль перевозчику и оплачивает доставку до указанного пункта. При необходимости вы сами страхуете груз.' },
     cip: { title: 'Перевозка и страхование оплачены', body: 'Как и при CPT, продавец оплачивает перевозку до пункта назначения. Он также страхует груз. Покрытие и лимиты выплат указаны в полисе.' },
-    dap: { title: 'Поставка в месте назначения', body: 'Продавец доставляет автомобиль в согласованное место на транспортном средстве, готовым к выгрузке. Вы отвечаете за выгрузку, оформление импорта и уплату пошлин и налогов.' },
   },
   moreTerms: 'Другие условия Incoterms 2010',
   reference: 'Эти определения приведены для справки. Уточните у менеджера, какие условия доступны для вашего маршрута. Обязанности сторон и расходы определяет договор.',
@@ -428,7 +425,7 @@ const ru: BuyingGuideMessages = {
     destinations: {
       question: 'Как узнать, можно ли доставить автомобиль в мою страну?',
       answer:
-        'Пришлите менеджеру ссылку на автомобиль и укажите место доставки. До оформления заказа мы проверим маршрут и требования к ввозу автомобиля. Можно обсудить доставку в Россию, Казахстан, Узбекистан, Грузию, Армению, Кыргызстан, Албанию и другие страны.',
+        'Пришлите менеджеру ссылку на автомобиль и укажите место доставки. До оформления заказа мы согласуем с вами маршрут и стоимость перевозки. Требования к ввозу и список документов заранее уточните в местной таможне или у таможенного брокера.',
     },
     deposit: {
       question: 'Сколько нужно заплатить после подписания договора?',
@@ -436,9 +433,9 @@ const ru: BuyingGuideMessages = {
         'В зависимости от модели вы платите часть стоимости автомобиля в качестве аванса или всю сумму сразу. Аванс полностью засчитывается в счёт оплаты автомобиля. Размер аванса в процентах, сроки оплаты, условия отмены и возврата средств указаны в договоре.',
     },
     customs: {
-      question: 'Кто оформляет ввоз и какие расходы нужно учесть?',
+      question: 'Поможете ли вы с таможенным оформлением и какие документы предоставите?',
       answer:
-        'Мы предоставляем согласованные документы на экспорт. Ввоз оформляете вы или ваш брокер. Отдельно уточните пошлины, налоги, портовые сборы, стоимость регистрации и доставки по стране. Калькулятор даёт предварительную оценку расходов на ввоз. Сумму таможенных платежей определяет таможня.',
+        'Да, мы поможем связаться с местным таможенным брокером. Мы предоставляем стандартные экспортные документы, включая инвойс и упаковочный лист. Если нужны дополнительные справки или сертификаты, до заказа уточните у менеджера возможность и стоимость их оформления. Стоимость услуг уточните у брокера.',
     },
     insurance: {
       question: 'Застрахован ли автомобиль в пути?',

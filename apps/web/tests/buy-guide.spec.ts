@@ -39,7 +39,10 @@ for (const locale of locales) {
     expect(mainHtml).toMatch(/CIF/);
     expect(mainHtml).toMatch(/FOB/);
     expect(mainHtml).toContain('Incoterms 2010');
-    for (const code of ['FCA', 'CPT', 'CIP', 'DAP', 'EXW', 'DAT', 'DDP', 'FAS', 'CFR']) {
+    expect(mainHtml).not.toMatch(/\bDAP\b|shipping-dap|目的港的其他费用需另行确认/i);
+    expect(mainHtml).toMatch(/第三方清关公司|independent customs broker|независимым брокером/i);
+    expect(mainHtml).toMatch(/装箱单|packing list|упаковочный лист/i);
+    for (const code of ['FCA', 'CPT', 'CIP', 'EXW', 'DAT', 'DDP', 'FAS', 'CFR']) {
       expect(mainHtml).toContain(`>${code}<`);
     }
     expect(mainHtml).not.toMatch(/Incoterms®? 2020|风险转移|risk of loss|перехода риска/i);
@@ -67,7 +70,7 @@ for (const locale of locales) {
     await expect(page.getByTestId('buy-deposit')).toContainText(payment[locale].terms);
     await expect(page.locator('#buy-step-balance')).toContainText(payment[locale].paid);
     await expect(page.locator('#buy-faq-deposit + p')).toContainText(/车型|model|модели/i);
-    for (const term of ['cif', 'fob', 'fca', 'cpt', 'cip', 'dap']) {
+    for (const term of ['cif', 'fob', 'fca', 'cpt', 'cip']) {
       const section = page.getByTestId(`shipping-${term}`);
       await expect(section).toContainText(term.toUpperCase());
       // Each option needs its own explanation, rather than only a shipping acronym.
