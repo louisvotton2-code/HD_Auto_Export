@@ -4,7 +4,6 @@ import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { routing } from '@/i18n/routing';
 import { BuyingGuidePage } from '@/modules/buying-guide/ui/buying-guide-page';
-import { buyingGuideConfig } from '@/modules/buying-guide/config';
 import { pageMetadata, publicPageSchema } from '@/shared/lib/page-seo';
 import { JsonLd } from '@/shared/ui/json-ld';
 
@@ -17,7 +16,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return pageMetadata({
     locale, path: '/buy/',
     title: t('metaTitle'),
-    description: t('metaDescription', { deposit: buyingGuideConfig.depositUsd }),
+    description: t('metaDescription'),
   });
 }
 
@@ -27,8 +26,7 @@ export default async function BuyPage({ params }: Props) {
   setRequestLocale(locale);
   const t = await getTranslations({ locale, namespace: 'BuyingGuide' });
   return <>
-    <JsonLd data={publicPageSchema(locale, '/buy/', t('metaTitle'), 'WebPage',
-      t('metaDescription', { deposit: buyingGuideConfig.depositUsd }))} />
+    <JsonLd data={publicPageSchema(locale, '/buy/', t('metaTitle'), 'WebPage', t('metaDescription'))} />
     <BuyingGuidePage locale={locale} />
   </>;
 }
