@@ -1,6 +1,16 @@
 import { expect, test, type Page } from '@playwright/test';
 
 const locales = ['zh', 'en', 'ru'] as const;
+const payment = {
+  zh: { terms: /车型.*比例.*预付款.*全款/, paid: /已付全款.*无需再付车款/ },
+  en: { terms: /model.*percentage.*advance.*in full/i, paid: /paid in full.*no further vehicle payment/i },
+  ru: { terms: /модели.*аванс.*процента.*всю сумму/i, paid: /оплачен полностью.*доплата за него не нужна/i },
+};
+const phases = ['select', 'contract', 'transport', 'balance', 'handover'];
+const steps = [
+  'choose', 'consult', 'inspection', 'contract', 'deposit', 'export',
+  'shipping', 'notice', 'balance', 'customs', 'receive',
+];
 
 async function expectNoHorizontalOverflow(page: Page) {
   await expect
@@ -9,7 +19,7 @@ async function expectNoHorizontalOverflow(page: Page) {
 }
 
 for (const locale of locales) {
-  test(`${locale}: buying guide is an independent static page with the deposit, both delivery terms and localized SEO`, async ({
+  test(`${locale}: static guide shows model-specific payments, both delivery terms and localized SEO`, async ({
     page,
     request,
   }) => {
@@ -21,10 +31,9 @@ for (const locale of locales) {
     const mainHtml = html.match(/<main\b[^>]*data-testid="buy-guide"[^>]*>[\s\S]*?<\/main>/)?.[0];
     expect(mainHtml).toBeTruthy();
     // Assert the exported document, before any browser hydration or client navigation.
-    expect(mainHtml!.match(/<li\b[^>]*data-testid="buy-step"/g)).toHaveLength(8);
+    expect(mainHtml!.match(/<li\b[^>]*data-testid="buy-step"/g)).toHaveLength(steps.length);
     expect(mainHtml).toMatch(/data-testid="buy-deposit"/);
-    expect(mainHtml).toMatch(/500/);
-    expect(mainHtml).toMatch(locale === 'zh' ? /美元/ : /USD/);
+    expect(mainHtml).not.toMatch(/\b500\b|\{deposit\}/);
     expect(mainHtml).toMatch(/data-testid="shipping-cif"/);
     expect(mainHtml).toMatch(/data-testid="shipping-fob"/);
     expect(mainHtml).toMatch(/CIF/);
@@ -40,9 +49,19 @@ for (const locale of locales) {
       'lang',
       locale === 'zh' ? 'zh-Hans' : locale,
     );
-    await expect(page.getByTestId('buy-step')).toHaveCount(8);
-    await expect(page.getByTestId('buy-deposit')).toContainText('500');
-    await expect(page.getByTestId('buy-deposit')).toContainText(locale === 'zh' ? '美元' : 'USD');
+    expect(await guide.getByTestId('buy-step').evaluateAll(items => items.map(item => item.id)))
+      .toEqual(steps.map(id => `buy-step-${id}`));
+    const links = guide.locator('#buy-map a');
+    expect(await links.evaluateAll(items => items.map(item => item.getAttribute('href'))))
+      .toEqual(phases.map(id => `#buy-phase-${id}`));
+    for (const [index, id] of phases.entries()) {
+      const phase = guide.locator(`#buy-phase-${id}`);
+      await expect(phase.locator('h2')).toHaveText(await links.nth(index).locator('strong').innerText());
+      await expect(phase.getByTestId('buy-step')).toHaveCount(index === 0 ? 3 : 2);
+    }
+    await expect(page.getByTestId('buy-deposit')).toContainText(payment[locale].terms);
+    await expect(page.locator('#buy-step-balance')).toContainText(payment[locale].paid);
+    await expect(page.locator('#buy-faq-deposit + p')).toContainText(/车型|model|модели/i);
     for (const term of ['cif', 'fob']) {
       const section = page.getByTestId(`shipping-${term}`);
       await expect(section).toContainText(term.toUpperCase());
@@ -102,6 +121,27 @@ test('buying navigation stays on this page when switching languages and leads to
   );
 });
 
+test('the overview matches the delivery sequence and jumps to the right instructions', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/zh/buy/');
+  await expect(page.locator('#buy-step-inspection')).toContainText('检测报告');
+  await expect(page.locator('#buy-step-inspection')).toContainText('视频');
+  await expect(page.locator('#buy-step-contract')).toContainText(/在线.*交付中心/);
+  await expect(page.locator('#buy-step-notice')).toContainText('到港前');
+  await expect(page.locator('#buy-step-balance')).toContainText('上传付款凭证');
+  await expect(page.locator('#buy-step-receive')).toContainText('签收');
+  const map = page.locator('#buy-map');
+  const first = page.locator('#buy-phase-select');
+  expect((await map.boundingBox())!.x).toBeGreaterThan((await first.boundingBox())!.x);
+  for (const id of phases) {
+    await map.locator(`a[href="#buy-phase-${id}"]`).press('Enter');
+    const target = page.locator(`#buy-phase-${id}`);
+    await expect(target).toBeFocused();
+    await expect(target.locator('h2')).toBeInViewport({ ratio: 1 });
+    expect((await target.boundingBox())!.y).toBeGreaterThanOrEqual((await page.locator('.site-header').boundingBox())!.height);
+  }
+});
+
 test('buying FAQ keeps all answers visible as in the reference', async ({ page }) => {
   await page.goto('/en/buy/');
   const faq = page.getByTestId('buy-faq');
@@ -115,7 +155,9 @@ test('without JavaScript, buying content, FAQ, language links and catalog links 
   browser,
   baseURL,
 }) => {
-  const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
+  const context = await browser.newContext({
+    javaScriptEnabled: false, baseURL, viewport: { width: 390, height: 844 }, reducedMotion: 'reduce',
+  });
   try {
     const page = await context.newPage();
     await page.goto('/zh/buy/');
@@ -125,8 +167,14 @@ test('without JavaScript, buying content, FAQ, language links and catalog links 
         await page.locator(`.language-switch a[href^="/${locale}/buy"]`).click();
       }
       await expect(page).toHaveURL(new RegExp(`/${locale}/buy/?$`));
-      await expect(page.getByTestId('buy-step')).toHaveCount(8);
-      await expect(page.getByTestId('buy-deposit')).toContainText('500');
+      await expect(page.getByTestId('buy-step')).toHaveCount(steps.length);
+      const map = page.locator('#buy-map');
+      await expect(map.locator('a').last()).toBeInViewport();
+      await map.locator('a[href="#buy-phase-handover"]').click();
+      await expect(page.locator('#buy-step-receive h3')).toBeInViewport();
+      await page.locator('#buy-phase-handover a[href="#buy-map"]').click();
+      await expect(map.locator('h2')).toBeInViewport();
+      await expect(page.getByTestId('buy-deposit')).toContainText(payment[locale].terms);
       const answers = page.getByTestId('buy-faq').locator('section > p');
       await expect(answers).toHaveCount(4);
       for (const answer of await answers.all()) await expect(answer).toBeVisible();
@@ -145,7 +193,7 @@ test('without JavaScript, buying content, FAQ, language links and catalog links 
   }
 });
 
-for (const width of [360, 390, 820]) {
+for (const width of [320, 360, 390, 820]) {
   test(`${width}px Russian buying guide and navigation fit the viewport, including visible FAQ`, async ({
     page,
   }) => {

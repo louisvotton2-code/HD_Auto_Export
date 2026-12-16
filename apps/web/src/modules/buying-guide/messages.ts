@@ -3,62 +3,76 @@ const en = {
   navLabel: 'How to buy',
   metaTitle: 'How to buy a car from China',
   metaDescription:
-    'Explore the HD Auto Export buying process: vehicle selection, condition checks, export preparation, CIF or FOB shipping, and collection at your destination.',
-  eyebrow: 'CHINA TO YOUR DESTINATION',
-  title: 'Your next car.',
-  titleAccent: 'A clear way to get there.',
-  description:
-    'From choosing a vehicle in China to collecting it at your destination. Follow the process, agree the details, and know what comes next.',
-  heroContact: 'Discuss your car',
-  heroSteps: 'Explore the 8 steps',
-  overviewSteps: 'Steps from selection to collection',
-  overviewDeposit: 'Deposit credited toward your car',
-  overviewTerms: 'Ocean shipping options',
-  processLabel: 'THE BUYING PROCESS',
-  processTitle: 'One step at a time.',
-  processDescription:
-    'Vehicle details, payment terms and delivery responsibilities are agreed before you move ahead.',
+    'Learn how to buy a car from China with HD Auto Export, from checking its condition and signing the contract to payment, shipping, customs and pickup.',
+  description: 'From choosing your car online to picking it up at your destination.',
+  processLabel: 'Purchase overview',
   stepLabel: 'Step {number}',
-  steps: {
-    choose: {
-      title: 'Choose your car',
-      body: 'Tell us your preferred model, budget and destination. We will discuss available options and the import requirements that need to be checked before purchase.',
-      note: 'Start with your requirements or send us a vehicle you are considering.',
+  phases: {
+    select: {
+      title: 'Selection and inspection',
+      summary: 'Browse → Ask → Inspect',
     },
-    deposit: {
-      title: 'Confirm the order',
-      body: 'Once the vehicle and order details are agreed, pay a USD {deposit} reservation deposit. This amount is credited toward the vehicle price.',
-      note: 'Reservation, cancellation and refund conditions follow the order or contract confirmed by both parties.',
+    contract: {
+      title: 'Contract and payment',
+      summary: 'Sign → Pay in part or in full',
     },
-    inspection: {
-      title: 'Review the vehicle condition',
-      body: 'Confirm the vehicle details and the agreed inspection items. Review the available photos, videos and condition information before deciding to proceed.',
-      note: 'The inspection scope and how any findings are handled are agreed for your order.',
+    transport: {
+      title: 'Export and shipping',
+      summary: 'Prepare → Ship → Track',
     },
     balance: {
-      title: 'Pay the remaining balance',
-      body: 'After confirming the vehicle condition and final invoice, pay the remaining amount according to the agreed order or contract. The USD {deposit} deposit is deducted from the vehicle price.',
-      note: 'Confirm the payee, amount, currency and payment schedule before transferring funds.',
+      title: 'Arrival and settlement',
+      summary: 'Notice → Check balance → Pay if due',
+    },
+    handover: {
+      title: 'Customs and pickup',
+      summary: 'Clearance → Check → Sign',
+    },
+  },
+  steps: {
+    choose: {
+      title: 'Choose a car online',
+      body: 'Browse the listings and compare prices, mileage and features to find a car that suits you.',
+    },
+    consult: {
+      title: 'Talk to a sales advisor',
+      body: 'Share the listing and your destination. Confirm the vehicle details, price, shipping method and pickup location with your advisor.',
+    },
+    inspection: {
+      title: 'Check the condition',
+      body: 'Review any available inspection report and a detailed video of the car to check its exterior, interior and mileage.',
+    },
+    contract: {
+      title: 'Sign the contract',
+      body: 'Review the vehicle details, payment schedule and delivery terms, then sign online or in person at a delivery center.',
+    },
+    deposit: {
+      title: 'Pay an advance or the full price',
+      body: 'Depending on the model, pay a percentage of the vehicle price in advance or pay in full. Your contract specifies the payment terms.',
     },
     export: {
-      title: 'Prepare for export',
-      body: 'After purchase is confirmed, we coordinate the agreed export preparation in China and check the invoice, export and transport documents required for the shipment.',
-      note: 'Document requirements depend on the vehicle, destination and agreed delivery terms.',
+      title: 'Export and dispatch',
+      body: 'We prepare the car, handle the export paperwork in China and arrange for loading as agreed.',
     },
     shipping: {
-      title: 'Arrange international shipping',
-      body: 'Choose CIF or FOB for a suitable sea shipment. We agree the ports, route, freight and insurance responsibilities before dispatch.',
-      note: 'Rail, road and multimodal routes need separately agreed delivery terms. Transit times depend on the actual route and schedule.',
+      title: 'Track your shipment',
+      body: 'Ask your sales advisor for shipping updates. If they send you a link to your order portal, you can also track the car there.',
+    },
+    notice: {
+      title: 'Review the arrival notice',
+      body: 'Before the car reaches port, you’ll receive an arrival notice. Check the arrival details and any outstanding balance against your contract.',
+    },
+    balance: {
+      title: 'Pay any remaining balance',
+      body: 'If you paid in full, no further vehicle payment is due. Otherwise, check that your advance was credited, pay the balance and upload proof of payment as directed by your advisor.',
     },
     customs: {
-      title: 'Complete import clearance',
-      body: 'At the destination, you or your appointed broker arrange import clearance and the applicable local payments. We provide the export-side documents agreed for the order.',
-      note: 'Use the calculator for a reference estimate; local duties, eligibility and final costs need separate confirmation.',
+      title: 'Clear customs',
+      body: 'We provide the agreed export documents to help with clearance. You or your broker handle import clearance and pay the applicable duties, taxes and fees.',
     },
     receive: {
-      title: 'Collect your car',
-      body: 'Once clearance and release are complete, arrange collection at the agreed location. Check the vehicle, keys and documents during handover.',
-      note: 'Confirm local registration requirements before driving on public roads.',
+      title: 'Inspect and collect your car',
+      body: 'Once customs releases the car, inspect it at the agreed pickup location and check the keys and documents before signing for it.',
     },
   },
   termsEyebrow: 'YOUR SHIPPING OPTIONS',
@@ -94,9 +108,9 @@ const en = {
         'Ask us about Russia, Kazakhstan, Uzbekistan, Georgia, Armenia, Kyrgyzstan or Albania. For these and other destinations, we confirm the route and vehicle import requirements for your order before proceeding.',
     },
     deposit: {
-      question: 'How is the reservation deposit used?',
+      question: 'How much do I pay when I sign?',
       answer:
-        'It is credited toward the vehicle price, rather than charged as an additional service fee. Reservation periods, payment deadlines, cancellation and refund conditions are set out in the order or contract agreed by both parties.',
+        'The model determines whether you pay a percentage in advance or the full price. Confirm the percentage, payment dates and cancellation and refund terms in your contract. Any advance counts toward the vehicle price.',
     },
     customs: {
       question: 'Who handles clearance and local costs?',
@@ -125,62 +139,78 @@ export type BuyingGuideMessages = MessageShape<typeof en>;
 
 const zh: BuyingGuideMessages = {
   navLabel: '如何购车',
-  metaTitle: '如何从中国购车出口',
+  metaTitle: '如何从中国购车',
   metaDescription:
-    '了解 HD Auto Export 中国购车出口流程：选车、车况确认、出口手续、CIF 或 FOB 国际海运，以及目的地清关与提车。',
-  eyebrow: '从中国，驶向你的目的地',
-  title: '下一辆爱车，',
-  titleAccent: '每一步都清楚。',
-  description: '从中国选车，到目的地提车。先了解流程，再确认细节，让每一步都有方向。',
-  heroContact: '聊聊你的购车需求',
-  heroSteps: '了解购车 8 步',
-  overviewSteps: '从选车到提车的流程',
-  overviewDeposit: '预订定金，可抵车款',
-  overviewTerms: '海运交付方式可选',
-  processLabel: '购车流程',
-  processTitle: '把购车，分成清晰的每一步。',
-  processDescription: '车辆信息、付款条件和交付分工，都在推进前逐项确认。',
+    '通过 HD Auto Export 了解从中国购车的全过程，涵盖线上选车、核验车况、签约付款、出口运输、目的地清关与提车。',
+  description: '从在线选车到验车签收，分五个阶段了解交付流程。',
+  processLabel: '交付流程图',
   stepLabel: '第 {number} 步',
-  steps: {
-    choose: {
-      title: '确定心仪车辆',
-      body: '告诉我们意向车型、预算和目的国，一起确认可选车辆，并核对购买前需要了解的进口要求。',
-      note: '可以先说需求，也可以把正在考虑的车辆发给我们。',
+  phases: {
+    select: {
+      title: '选车与验车',
+      summary: '在线选车 → 咨询销售 → 核对车况',
     },
-    deposit: {
-      title: '确认订单',
-      body: '车辆与订单细节确认后，支付 {deposit} 美元预订定金。这笔金额计入车款，支付尾款时抵扣。',
-      note: '车辆预留、取消及退还条件，以双方确认的订单或合同为准。',
+    contract: {
+      title: '签约与付款',
+      summary: '签署合同 → 支付预付款或全款',
     },
-    inspection: {
-      title: '检查并确认车况',
-      body: '核对车辆信息及已约定的检查项目，查看可提供的照片、视频和车况资料，再决定是否继续购买。',
-      note: '检查范围及发现问题后的处理方式，在订单中具体约定。',
+    transport: {
+      title: '出口与运输',
+      summary: '整备车辆 → 出口装运 → 跟踪进度',
     },
     balance: {
-      title: '支付剩余款项',
-      body: '确认车况和最终账单后，按约定的订单或合同支付剩余款项。已付的 {deposit} 美元定金从车款中抵扣。',
-      note: '付款前核对收款方、金额、币种和付款节点。',
+      title: '到港与结算',
+      summary: '到港通知 → 核对账单 → 按需补款',
+    },
+    handover: {
+      title: '清关与提车',
+      summary: '协助清关 → 现场验车 → 签收',
+    },
+  },
+  steps: {
+    choose: {
+      title: '在线选车',
+      body: '浏览在售车源，对比价格、里程和配置，选出符合预算和需求的车辆。',
+    },
+    consult: {
+      title: '联系销售确认细节',
+      body: '把车辆链接和目的地发给销售，确认车辆信息、报价、运输方式和交付地点。',
+    },
+    inspection: {
+      title: '查看报告和实车视频',
+      body: '向销售索取已有的检测报告和实车细节视频，核对外观、内饰和里程。',
+    },
+    contract: {
+      title: '签订购车合同',
+      body: '核对车辆信息、付款时间和交付条款后，可在线签约，也可到交付中心现场签约。',
+    },
+    deposit: {
+      title: '支付预付款或全款',
+      body: '根据所选车型，按合同约定支付一定比例的预付款或一次性支付全款。',
     },
     export: {
-      title: '办理出口手续',
-      body: '采购确认后，按约定协调中国境内的出口准备，核对本次运输需要的发票、出口及运输资料。',
-      note: '所需文件随车辆、目的国和交付条款而不同。',
+      title: '车辆整备与出口',
+      body: '我们在中国完成车辆整备，办理出口手续，并按约定的运输方案装运。',
     },
     shipping: {
-      title: '安排国际运输',
-      body: '适合海运的订单可选择 CIF 或 FOB，发运前确认港口、路线，以及运费和保险的责任分工。',
-      note: '铁路、公路及多式联运另行确认交付条款；运输时间以实际路线和班期为准。',
+      title: '跟踪运输进度',
+      body: '联系销售查询运输进度。如果销售提供了个人中心的查询链接，也可以打开链接查看。',
+    },
+    notice: {
+      title: '核对到港通知',
+      body: '车辆到港前，你会收到通知。请核对到港信息，并对照合同确认是否还有尾款。',
+    },
+    balance: {
+      title: '如有尾款，结清并上传凭证',
+      body: '已付全款的客户无需再付车款。若已支付预付款，请确认账单已全额抵扣预付款，核对收款信息后支付尾款，并按销售指引上传付款凭证。',
     },
     customs: {
-      title: '完成目的地清关',
-      body: '到达目的地后，由你或委托的代理办理进口清关及当地缴费，我们提供订单约定的出口端资料。',
-      note: '计算器可辅助估算，实际税费、进口资格和最终费用需另行确认。',
+      title: '办理进口清关',
+      body: '我们按约定提供出口文件，协助清关。你或受托代理负责办理进口手续并缴纳相关税费。',
     },
     receive: {
-      title: '提取你的爱车',
-      body: '完成清关和放行后，在约定地点安排提车，交接时核对车辆、钥匙及随车文件。',
-      note: '上路前，请按当地要求确认车辆登记等手续。',
+      title: '验车签收',
+      body: '海关放行后，到约定地点检查车辆，核对钥匙和随车文件，确认无误后签收。',
     },
   },
   termsEyebrow: '国际运输，按需选择',
@@ -213,9 +243,9 @@ const zh: BuyingGuideMessages = {
         '可以先咨询俄罗斯、哈萨克斯坦、乌兹别克斯坦、格鲁吉亚、亚美尼亚、吉尔吉斯斯坦和阿尔巴尼亚。这些及其他目的地的实际路线、车辆准入条件，均在订单推进前逐项确认。',
     },
     deposit: {
-      question: '预订定金如何使用？',
+      question: '签约后需要支付多少车款？',
       answer:
-        '定金计入车款，不是额外收取的服务费。车辆预留时间、付款期限、取消及退还条件，以双方确认的订单或合同为准。',
+        '不同车型的付款方式有所不同，可能需要按车价的一定比例支付预付款，也可能需要一次性付清全款。预付款全额抵扣车款。具体比例、付款期限、取消及退款条件以合同为准。',
     },
     customs: {
       question: '谁负责清关和当地费用？',
@@ -240,62 +270,76 @@ const ru: BuyingGuideMessages = {
   navLabel: 'Как купить',
   metaTitle: 'Как купить автомобиль из Китая',
   metaDescription:
-    'Покупка с HD Auto Export: выбор автомобиля, проверка состояния, подготовка экспорта, морская доставка CIF или FOB, таможня и получение.',
-  eyebrow: 'ИЗ КИТАЯ В ВАШУ СТРАНУ',
-  title: 'Ваш следующий автомобиль.',
-  titleAccent: 'Понятный путь к покупке.',
-  description:
-    'От выбора автомобиля в Китае до получения в вашей стране. Ознакомьтесь с этапами, согласуйте детали и планируйте следующий шаг.',
-  heroContact: 'Обсудить покупку',
-  heroSteps: 'Все 8 этапов',
-  overviewSteps: 'Этапов от выбора до получения',
-  overviewDeposit: 'Аванс в счёт стоимости авто',
-  overviewTerms: 'Условия морской доставки',
-  processLabel: 'ПРОЦЕСС ПОКУПКИ',
-  processTitle: 'Шаг за шагом.',
-  processDescription:
-    'Данные автомобиля, условия оплаты и обязанности по доставке согласуем до перехода к следующему этапу.',
+    'Узнайте, как купить автомобиль из Китая с HD Auto Export, проверить его состояние, подписать договор, оплатить покупку и получить машину после таможни.',
+  description: 'Пять этапов от выбора автомобиля до его получения.',
+  processLabel: 'Этапы покупки',
   stepLabel: 'Шаг {number}',
-  steps: {
-    choose: {
-      title: 'Выберите автомобиль',
-      body: 'Сообщите желаемую модель, бюджет и страну назначения. Обсудим доступные варианты и требования к ввозу, которые нужно проверить до покупки.',
-      note: 'Опишите свои пожелания или отправьте автомобиль, который рассматриваете.',
+  phases: {
+    select: {
+      title: 'Выбор и проверка',
+      summary: 'Выбор → Консультация → Отчёт',
     },
-    deposit: {
-      title: 'Подтвердите заказ',
-      body: 'После согласования автомобиля и деталей заказа внесите аванс {deposit} USD для бронирования. Эта сумма засчитывается в стоимость автомобиля.',
-      note: 'Условия бронирования, отмены и возврата определяются заказом или договором, согласованным обеими сторонами.',
+    contract: {
+      title: 'Договор и оплата',
+      summary: 'Подпись → Аванс или полная оплата',
     },
-    inspection: {
-      title: 'Проверьте состояние авто',
-      body: 'Уточните данные автомобиля и согласованный объём проверки. Изучите доступные фото, видео и сведения о состоянии, прежде чем продолжать покупку.',
-      note: 'Объём проверки и порядок действий при выявлении замечаний согласуются для вашего заказа.',
+    transport: {
+      title: 'Экспорт и доставка',
+      summary: 'Отправка → Отслеживание',
     },
     balance: {
-      title: 'Оплатите остаток',
-      body: 'После подтверждения состояния автомобиля и итогового счёта оплатите остаток по согласованному заказу или договору. Аванс {deposit} USD вычитается из стоимости автомобиля.',
-      note: 'Перед переводом проверьте получателя, сумму, валюту и сроки оплаты.',
+      title: 'Прибытие и расчёт',
+      summary: 'Уведомление → Проверка остатка',
+    },
+    handover: {
+      title: 'Таможня и выдача',
+      summary: 'Пошлины → Осмотр → Приёмка',
+    },
+  },
+  steps: {
+    choose: {
+      title: 'Выберите автомобиль онлайн',
+      body: 'Сравните цены, пробег и комплектации в каталоге и выберите подходящий автомобиль.',
+    },
+    consult: {
+      title: 'Свяжитесь с менеджером',
+      body: 'Отправьте ссылку на автомобиль и укажите пункт назначения. Уточните характеристики, цену, способ доставки и место выдачи.',
+    },
+    inspection: {
+      title: 'Проверьте состояние автомобиля',
+      body: 'Попросите у менеджера отчёт об осмотре, если он есть, и подробный видеообзор автомобиля. Оцените состояние кузова и салона, проверьте пробег.',
+    },
+    contract: {
+      title: 'Подпишите договор',
+      body: 'Проверьте данные автомобиля, график платежей и условия поставки, затем подпишите договор онлайн или лично в центре выдачи.',
+    },
+    deposit: {
+      title: 'Внесите аванс или оплатите полную стоимость',
+      body: 'В зависимости от модели внесите аванс в размере указанного в договоре процента от цены автомобиля или оплатите всю сумму сразу.',
     },
     export: {
-      title: 'Подготовьте экспорт',
-      body: 'После подтверждения покупки мы координируем согласованную подготовку к экспорту из Китая и проверяем необходимые для отправки счета, экспортные и транспортные документы.',
-      note: 'Перечень документов зависит от автомобиля, страны назначения и условий поставки.',
+      title: 'Подготовка и отправка',
+      body: 'Мы подготовим автомобиль в Китае, оформим экспортные документы и организуем погрузку по согласованному плану.',
     },
     shipping: {
-      title: 'Согласуйте международную доставку',
-      body: 'Для подходящей морской перевозки можно выбрать CIF или FOB. До отправки согласуем порты, маршрут и распределение расходов на перевозку и страхование.',
-      note: 'Для железнодорожных, автомобильных и смешанных маршрутов условия поставки согласуются отдельно. Срок зависит от маршрута и расписания.',
+      title: 'Следите за доставкой',
+      body: 'Уточните у менеджера, где находится автомобиль. Если менеджер прислал ссылку на личный кабинет, вы можете отслеживать доставку там.',
+    },
+    notice: {
+      title: 'Проверьте уведомление о прибытии',
+      body: 'До прибытия автомобиля в порт вы получите уведомление. Проверьте данные о прибытии и уточните, осталась ли сумма к оплате по договору.',
+    },
+    balance: {
+      title: 'Оплатите остаток, если он есть',
+      body: 'Если автомобиль оплачен полностью, доплата за него не нужна. Если вы внесли аванс, проверьте, что он учтён в счёте, сверьте реквизиты и оплатите остаток. Загрузите подтверждение платежа по инструкции менеджера.',
     },
     customs: {
-      title: 'Пройдите импортное оформление',
-      body: 'В стране назначения вы или ваш брокер оформляете импорт и оплачиваете местные сборы. Мы предоставляем согласованные для заказа документы со стороны экспортёра.',
-      note: 'Калькулятор даёт справочную оценку; допуск к ввозу, налоги и окончательные расходы нужно подтвердить отдельно.',
+      title: 'Пройдите таможенное оформление',
+      body: 'Мы поможем с оформлением и предоставим экспортные документы по договору. Вы или ваш брокер оформляете ввоз и платите пошлины, налоги и сборы.',
     },
     receive: {
-      title: 'Получите свой автомобиль',
-      body: 'После таможенного оформления и разрешения на выдачу согласуйте получение автомобиля. При передаче проверьте его состояние, ключи и документы.',
-      note: 'До выезда на дороги уточните местные требования к регистрации.',
+      title: 'Примите автомобиль',
+      body: 'После выпуска автомобиля таможней осмотрите его в согласованном месте выдачи. Проверьте ключи и документы, затем распишитесь в получении.',
     },
   },
   termsEyebrow: 'ВЫБЕРИТЕ УСЛОВИЯ ДОСТАВКИ',
@@ -332,9 +376,9 @@ const ru: BuyingGuideMessages = {
         'Можно обсудить Россию, Казахстан, Узбекистан, Грузию, Армению, Кыргызстан и Албанию. Для этих и других направлений маршрут и требования к ввозу конкретного автомобиля подтверждаем до оформления заказа.',
     },
     deposit: {
-      question: 'Как учитывается аванс?',
+      question: 'Сколько нужно заплатить после подписания договора?',
       answer:
-        'Он засчитывается в стоимость автомобиля и не является дополнительной платой за услуги. Срок бронирования, сроки оплаты, условия отмены и возврата определяются согласованным обеими сторонами заказом или договором.',
+        'В зависимости от модели вы платите часть стоимости автомобиля в качестве аванса или всю сумму сразу. Аванс полностью засчитывается в счёт оплаты автомобиля. Размер аванса в процентах, сроки оплаты, условия отмены и возврата средств указаны в договоре.',
     },
     customs: {
       question: 'Кто отвечает за таможню и местные расходы?',
