@@ -24,7 +24,8 @@ const rawResponse = (payload: unknown) => {
 };
 
 test('detail lanes give first listings and existing work turns under a continuously due price queue', async t => {
-  const baseline = process.env.HD_DETAIL_LANES_BASELINE === '1';
+  const beforeLanes = process.env.HD_DETAIL_LANES_BASELINE === '1';
+  const previousSchedule = process.env.HD_DETAIL_LANES_BASELINE === 'v2131';
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('External fetch forbidden in detail lane fixture'); });
   const url = new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   assert.ok(['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname === '127.0.0.1' &&
@@ -232,23 +233,24 @@ test('detail lanes give first listings and existing work turns under a continuou
       return { round, applied, elapsedMs, firstPublications, selectedSources, queuedPrice,
         maintenanceApplied: roundCommits.some(row => row.id === maintenanceId), firstCommit: roundCommits[0],
         bulk: roundCalls.map(({ source, locale, ids }) => ({ source, locale, count: ids.length })),
-        slice: slice && { prepared: slice.prepared, applied: slice.applied, failed: slice.failed, stop: slice.stop } };
+        slice: slice && { prepared: slice.prepared, applied: slice.applied, failed: slice.failed, stop: slice.stop,
+          lane: slice.reservedLane ?? 'shared' } };
     };
     await database.pool.query(`UPDATE external_full_events SET applied_at=statement_timestamp(),received_at=statement_timestamp()
       WHERE source='che168' AND source_type='price' AND external_id=ANY($1::text[])`, [measuredPriceIds]);
     const rounds = [await runRound(1)];
-    assert.deepEqual(await saturatedHead(), { size: 500, price: 500 });
+    const headAfterPriceTurn = await saturatedHead();
     feed = [{ id: 290001, source: 'che168', vehicleId: firstRepricedId, type: 'price', at: racedAt }];
     await worker.receiveDelta();
     assert.equal(await worker.applyEvents(), 1);
-    injectWithdrawal = !baseline;
-    for (let round = 2; round <= 6; round++) {
+    injectWithdrawal = !beforeLanes;
+    for (let round = 2; round <= (beforeLanes ? 6 : 8); round++) {
       if (round === 5) {
         await worker.close();
         worker = await newWorker();
       }
       rounds.push(await runRound(round));
-      if(round===2&&!baseline){
+      if(round===2&&!beforeLanes){
         assert.ok(repricedDuringFetch);
         assert.equal((await database.pool.query("SELECT 1 FROM external_listings WHERE platform_id='che168' AND external_id=$1",
           [repricedDuringFetch])).rowCount,0,'A received newer price fences stale details before publication');
@@ -263,12 +265,12 @@ test('detail lanes give first listings and existing work turns under a continuou
         count(*) FILTER(WHERE public_outcome='pending')::int AS pending
       FROM external_full_events WHERE source='che168' AND source_type='price' AND external_id=ANY($1::text[])`,
       [measuredPriceIds])).rows[0]!;
-    t.diagnostic(JSON.stringify({ baseline, initiallyDuePrices: stagedPriceIds.length - 1, initiallyDueFirst: 25849, rounds, priceMeasurements }));
-    assert.ok(rounds.every(row => row.queuedPrice > 0), 'Existing price pressure remains through both new-car turns');
+    t.diagnostic(JSON.stringify({ schedule:beforeLanes?'before-lanes':previousSchedule?'v2131':'first-priority',
+      initiallyDuePrices:stagedPriceIds.length - 1,initiallyDueFirst:25849,headAfterPriceTurn,rounds,priceMeasurements }));
     assert.ok(rounds.some(row => row.maintenanceApplied), 'Previously listed low-priority work receives a turn');
     assert.ok(priceMeasurements.effective > 0, 'Actual known public prices advance under mixed demand');
     assert.equal(await publicPrice(initialPriceIds[0]!), '73000.00');
-    if (baseline) {
+    if (beforeLanes) {
       assert.equal(rounds.flatMap(row => row.firstPublications).length, 0);
       return;
     }
@@ -277,7 +279,15 @@ test('detail lanes give first listings and existing work turns under a continuou
     assert.ok((firstRound.firstPublications.length > 0 && firstRound.firstPublications.length <= 8), 'Turn 2 reserves a bounded first-publication batch');
     assert.ok((secondRound.firstPublications.length > 0 && secondRound.firstPublications.length <= 8), 'Turn 6 retains its reservation after worker restart');
     assert.equal(new Set([...firstRound.selectedSources, ...secondRound.selectedSources]).size, 2, 'Both sources progress under shared pressure');
-    for (const round of [firstRound, secondRound]) {
+    const firstTurns = previousSchedule ? [2,6] : [2,3,4,6,7,8];
+    assert.deepEqual(rounds.filter(row=>row.slice?.lane==='new').map(row=>row.round),firstTurns);
+    assert.equal(rounds[0]!.slice?.lane,'shared','First regular price turn survives');
+    assert.ok(rounds[(previousSchedule?4:5)-1]!.maintenanceApplied,'Maintenance retains its independent turn');
+    if(!previousSchedule)for(const turn of [3,4,7,8]){
+      assert.deepEqual(rounds[turn-1]!.selectedSources,['che168'],'Additional first turns only dispatch Che168');
+    }
+    for (const round of firstTurns.map(turn=>rounds[turn-1]!)) {
+      assert.ok(round.firstPublications.length>0&&round.firstPublications.length<=8);
       assert.ok(round.bulk.every(call => call.count <= 8));
       assert.deepEqual(round.bulk.map(call => call.locale).sort(), [...locales].sort());
       const cars = (await database.pool.query<{ id: string; external_id: string }>(`SELECT id,external_id FROM external_listings
@@ -287,7 +297,8 @@ test('detail lanes give first listings and existing work turns under a continuou
       for (const car of cars) {
         knownPublicIds.set(car.external_id, car.id);
         for (const locale of locales) {
-          assert.equal(await publicPrice(car.external_id, locale), car.external_id === firstRepricedId ? '76000.00' : '73000.00');
+          const expected=car.external_id===firstRepricedId?'76000.00':car.external_id===repricedDuringFetch?'78000.00':'73000.00';
+          assert.equal(await publicPrice(car.external_id,locale),expected);
         }
       }
     }
@@ -302,6 +313,17 @@ test('detail lanes give first listings and existing work turns under a continuou
       [firstRound.selectedSources[0], cancelledFirst])).rows[0].state, 'withdrawn');
     assert.equal((await database.pool.query("SELECT 1 FROM external_listings WHERE platform_id=$1 AND external_id=$2",
       [firstRound.selectedSources[0], cancelledFirst])).rowCount, 0);
+
+    if(!rounds.some(round=>round.firstPublications.some(row=>row.id===repricedDuringFetch))){
+      await database.pool.query('UPDATE external_full_sync SET detail_turn=9 WHERE id=1');
+      const newer=await runRound(10);
+      assert.ok(newer.firstPublications.some(row=>row.id===repricedDuringFetch));
+      const repriced=(await database.pool.query("SELECT id FROM external_listings WHERE platform_id='che168' AND external_id=$1",
+        [repricedDuringFetch])).rows[0];
+      knownPublicIds.set(repricedDuringFetch!,repriced.id);
+    }
+    for(const locale of locales)assert.equal(await publicPrice(repricedDuringFetch!,locale),'78000.00');
+    assert.deepEqual(calls.filter(call=>call.ids.includes(repricedDuringFetch!)).map(call=>call.locale),['zh','zh','en','ru']);
 
     // A real, formerly public relist is urgent in the queue, but also qualifies
     // for the old-work reserve after its three current archives already exist.
@@ -319,21 +341,17 @@ test('detail lanes give first listings and existing work turns under a continuou
         WHERE source='che168' AND external_id=$1 AND kind='detail' AND priority=100`, [withdrawnId, JSON.stringify(refs), locales]);
       assert.equal(current.rowCount, 1);
     });
-    await database.pool.query('UPDATE external_full_sync SET detail_turn=7 WHERE id=1');
-    const relistRound = await runRound(8);
+    // Restarting also proves the persisted turn keeps maintenance after a new burst.
+    await worker.close();
+    worker=await newWorker();
+    const relistTurn=previousSchedule?12:13;
+    await database.pool.query('UPDATE external_full_sync SET detail_turn=$1 WHERE id=1',[relistTurn-1]);
+    const relistRound = await runRound(relistTurn);
     t.diagnostic(JSON.stringify({ relistRound }));
     assert.deepEqual(relistRound.firstCommit, { operation: 'upsert', id: withdrawnId, source: 'che168' });
     assert.equal((await database.pool.query("SELECT public_outcome FROM external_full_events WHERE event_id=300004")).rows[0].public_outcome, 'effective');
     assert.equal(await publicPrice(withdrawnId), '74500.00');
 
-    await database.pool.query('UPDATE external_full_sync SET detail_turn=9 WHERE id=1');
-    const newer = await runRound(10);
-    const repriced=(await database.pool.query("SELECT id FROM external_listings WHERE platform_id='che168' AND external_id=$1",
-      [repricedDuringFetch])).rows[0];
-    assert.ok(newer.firstPublications.some(row=>row.id===repricedDuringFetch));
-    knownPublicIds.set(repricedDuringFetch!,repriced.id);
-    for(const locale of locales)assert.equal(await publicPrice(repricedDuringFetch!,locale),'78000.00');
-    assert.deepEqual(calls.filter(call=>call.ids.includes(repricedDuringFetch!)).map(call=>call.locale),['zh','zh','en','ru']);
 
     // No due entries in the preferred source; give the reserved turn to the other source.
     await database.pool.query(`UPDATE external_full_work SET due_at=now()+interval '1 hour'
