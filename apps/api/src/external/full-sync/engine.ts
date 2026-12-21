@@ -24,6 +24,7 @@ import {ADMISSION_REPLAY_BATCH, checkScheduledReplayDetail, currentReplaySnapsho
 import {observeMaterialization,type DetailMaterializationObserver} from './materialization-log.js';
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
+import {archivedPriceLoanSql,detailLaneBatchSize,newerPendingDetailEvent,readReservedDetailPage,type DetailCandidate,type DetailPageCursor,type ReservedDetailLane} from './detail-lanes.js';
 import {checkDeltaEventAudit} from './delta-event-audit.js';
 import {priceRecoveryRequest,readPriceBasis,readPriceRecoveryInspection,requireRecovery,verifyPriceDetailArchives,verifyPriceDetailHeads,verifyPriceEvent,
  type PriceRecoveryProof,type PriceRecoveryRequest} from './archived-price-recovery.js';
@@ -43,7 +44,6 @@ const deltaAuditBulkIdsPerLocale=25;
 type CapacitySnapshot=Parameters<typeof capacityTarget>[0]&{id:string;bytes:string};
 type CapacityMeasurement={state:Record<string,any>;disk:CapacityDisk;sample:CapacitySample;snapshot:CapacitySnapshot|undefined};
 type DetailJobKey={source:Source;external_id:string;generation:string;replay_id?:string|null};
-type DetailCandidate=QueuedDetail&{desired_generation:string};
 function completeCapacitySample(snapshot:CapacitySnapshot|undefined,sample:CapacitySample) {
  return !!snapshot&&capacityTarget(snapshot)>0&&sample.details>0&&sample.details<=10000&&sample.details>=capacitySampleTarget(snapshot)
   &&sample.three_locales===sample.active_details&&sample.reports+sample.no_report===sample.active_details;
@@ -92,6 +92,7 @@ export class FullSyncWorker{
  private lock:PoolClient|null=null;private lost=false;private fence:string|null=null;
  private phase:TickPhase='startup';
  private reportOwed=false;
+ private readonly detailPages:Record<ReservedDetailLane,Partial<Record<Source,DetailPageCursor>>>={new:{},maintenance:{}};
  constructor(readonly db:Database,readonly client:FullSyncClient,readonly directory:string,private apply:FullApply=applyFullSource,
   private materializationObserver?:DetailMaterializationObserver,
   private readonly heavyWorkPausePercent:HeavyWorkPausePercent=defaultHeavyWorkPausePercent,
@@ -699,30 +700,100 @@ export class FullSyncWorker{
    throw error;
   }
  }
+ private async reservedDetailBatch(lane:ReservedDetailLane,turn:number,remaining:number){
+  const sources=(Math.floor(turn/4)%2===0?['che168','dongchedi']:['dongchedi','che168']) as Source[];
+  for(const source of sources){
+   const cursors=this.detailPages[lane];
+   try{
+    const page=await this.db.transaction(async tx=>{
+     await tx.query("SET LOCAL statement_timeout='250ms'");
+     return readReservedDetailPage(tx,lane,source,cursors[source],Math.min(detailLaneBatchSize,remaining));
+    });
+    const advance=()=>{if(page.next)cursors[source]=page.next;else delete cursors[source];};
+    if(page.jobs.length)return {jobs:page.jobs,advance};
+    advance();
+   }catch(error){
+    if(classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
+   }
+  }
+ }
+ private async hasPendingWithdrawals(){
+  return (await this.db.pool.query("SELECT 1 FROM external_full_events WHERE applied_at IS NULL AND (operation='withdraw')=true LIMIT 1")).rowCount;
+ }
+ private async archivedPricesForLoan(source:Source,jobs:DetailCandidate[]){
+  try{
+   return await this.db.transaction(async tx=>{
+    await tx.query("SET LOCAL statement_timeout='250ms'");
+    return (await tx.query<DetailCandidate>(archivedPriceLoanSql,[jobs.map(job=>job.external_id),source])).rows;
+   });
+  }catch(error){
+   if(classifyCapacityFailure(error).code==='SQL_STATEMENT_CANCELLED')return [];
+   throw error;
+  }
+ }
+ private async allowDetailsAfterWithdrawals(){
+  if(!await this.hasPendingWithdrawals())return {allowed:true,changed:false};
+  await this.applyEvents(true);
+  if(await this.hasPendingWithdrawals())return {allowed:false,changed:true};
+  await this.heavy();
+  return {allowed:true,changed:true};
+ }
+ private async currentDetailRequests(source:Source,locale:Locale,wanted:DetailCandidate[]){
+  const {rows}=await this.db.transaction(async tx=>{
+   await tx.query("SET LOCAL statement_timeout='250ms'");
+   return tx.query<{external_id:string}>(`SELECT requested.external_id
+   FROM unnest($1::text[],$2::bigint[]) AS requested(external_id,generation)
+   JOIN LATERAL (SELECT 1 FROM external_full_work w
+     WHERE (w.source,w.external_id,w.kind)=($3,requested.external_id,'detail') AND w.generation=requested.generation
+       AND w.attempts<5 AND w.due_at<=statement_timestamp() AND NOT ($4=ANY(w.locales)) LIMIT 1) work ON true
+   JOIN LATERAL (SELECT m.source,m.external_id,m.event_order,m.business_at FROM external_full_members m
+     WHERE (m.source,m.external_id)=($3,requested.external_id) AND m.desired_generation=requested.generation LIMIT 1) m ON true
+   LEFT JOIN LATERAL (${newerPendingDetailEvent} LIMIT 1) newer(found) ON true
+   WHERE newer.found IS NULL`,
+   [wanted.map(job=>job.external_id),wanted.map(job=>job.generation),source,locale]);
+  });
+  const current=new Set(rows.map(row=>row.external_id));
+  return wanted.filter(job=>current.has(job.external_id));
+ }
  async details(sampleOnly=false){
   sampleOnly=sampleOnly||(await this.state()).capacity_pending;
   await this.heavy(sampleOnly);const remaining=await this.sampleRemaining(),restrictToSample=sampleOnly||remaining===0;
   // At the boundary only refresh existing sample members invalidated by newer events; never fetch a new identity.
   const turn=await this.transaction(async tx=>Number((await tx.query('UPDATE external_full_sync SET detail_turn=detail_turn+1 WHERE id=1 RETURNING detail_turn')).rows[0]!.detail_turn));
   const oldest=turn%4===0;
-  const selected=(await this.db.pool.query(`SELECT w.source FROM external_full_work w JOIN external_full_members m USING(source,external_id)
+  // CSV, recovery and capacity-sample repair keep their existing order and guards.
+  const useLanes=!restrictToSample&&Boolean((await this.db.pool.query(`SELECT 1 FROM external_full_delta_policy p
+   JOIN external_full_sync s USING(id) WHERE p.id=1 AND s.last_capacity_sample>0
+   AND p.phase='delta' AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
+   AND NOT EXISTS(SELECT 1 FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))`)).rowCount);
+  if(useLanes&&!(await this.allowDetailsAfterWithdrawals()).allowed)return 0;
+  const lane=useLanes&&(oldest?'maintenance':turn%4===2?'new':undefined);
+  const reserved=lane?await this.reservedDetailBatch(lane,turn,remaining):undefined;
+  let candidates:DetailCandidate[];
+  if(reserved)candidates=reserved.jobs;
+  else {
+   const selected=(await this.db.pool.query<{source:Source}>(`SELECT w.source FROM external_full_work w JOIN external_full_members m USING(source,external_id)
    LEFT JOIN external_full_admission_replay_items item ON item.source=w.source AND item.external_id=w.external_id
      AND item.detail_generation=w.generation AND item.state='scheduled'
    WHERE w.kind='detail' AND w.attempts<5 AND w.due_at<=now() AND (m.state<>'withdrawn' OR item.replay_id IS NOT NULL)
      AND ($1=false OR m.sampled) ORDER BY CASE WHEN $2 THEN 0 ELSE w.priority END DESC,w.queued_at,w.due_at,w.source,w.external_id LIMIT 1`,[restrictToSample,oldest])).rows[0];
-  if(!selected)return 0;const candidates=(await this.db.pool.query<DetailCandidate>(`SELECT w.source,w.external_id,w.generation,w.locales,w.priority,item.replay_id,m.desired_generation
+   if(!selected)return 0;
+   candidates=(await this.db.pool.query<DetailCandidate>(`SELECT w.source,w.external_id,w.generation,w.locales,w.priority,item.replay_id,m.desired_generation
    FROM external_full_work w JOIN external_full_members m USING(source,external_id)
    LEFT JOIN external_full_admission_replay_items item ON item.source=w.source AND item.external_id=w.external_id
      AND item.detail_generation=w.generation AND item.state='scheduled'
    WHERE w.kind='detail' AND w.source=$3 AND w.attempts<5 AND w.due_at<=now() AND (m.state<>'withdrawn' OR item.replay_id IS NOT NULL)
      AND ($2=false OR m.sampled) ORDER BY CASE WHEN $4 THEN 0 ELSE w.priority END DESC,w.queued_at,w.due_at,w.source,w.external_id LIMIT $1`,[restrictToSample?500:Math.min(500,remaining),restrictToSample,selected.source,oldest])).rows;
+  }
+  if(!candidates.length)return 0;
+  const selectedSource=candidates[0]!.source;
   // On one priority turn, publish a substantial ready prefix before any bulk fetch.
   // Never jump over the first job that needs fetching, replay or a different projection.
-  const readyPrices=!restrictToSample&&turn%4===1?await this.readyPricePrefix(selected.source,candidates):[];
+  const readyPrices=!restrictToSample&&turn%4===1?await this.readyPricePrefix(selectedSource,candidates):[];
   // Refresh the guard if a withdrawal was applied, which can change the capacity cohort.
   if(readyPrices.length&&(await this.applyEvents(true))>0)await this.heavy();
-  const auditAssist=!restrictToSample&&turn%8===0&&await this.preferDeltaAuditDetails(selected.source,candidates);
-  const jobs=[];
+  const auditAssist=!reserved&&!restrictToSample&&turn%8===0&&await this.preferDeltaAuditDetails(selectedSource,candidates);
+  const jobs:DetailCandidate[]=[];
   for(const job of readyPrices.length?readyPrices:candidates){
    if(!job.replay_id){jobs.push(job);continue;}
    const usable=await this.transaction(async tx=>{
@@ -733,7 +804,7 @@ export class FullSyncWorker{
    });
    if(usable)jobs.push(job);
   }
-  if(!jobs.length)return 0;
+  if(!jobs.length){reserved?.advance();return 0;}
   const failed=new Set<string>(),stoppedReplay=new Set<string>();
   const jobKey=(job:DetailJobKey)=>`${job.source}:${job.external_id}:${job.generation}`;
   const failOnce=async(job:DetailJobKey,code:string)=>{
@@ -742,14 +813,28 @@ export class FullSyncWorker{
    failed.add(key);
    if(await this.failDetail(job,code))stoppedReplay.add(key);
   };
+  let withdrawalsChangedBatch=false,keepReservedPage=false;
   for(const source of ['che168','dongchedi'] as const)for(const locale of detailLocales){
-   const wanted=jobs.filter(j=>j.source===source&&!j.locales.includes(locale)&&!stoppedReplay.has(jobKey(j)));if(!wanted.length)continue;
+   let wanted=jobs.filter(j=>j.source===source&&!j.locales.includes(locale)&&!stoppedReplay.has(jobKey(j)));if(!wanted.length)continue;
+   if(useLanes){
+    const withdrawal=await this.allowDetailsAfterWithdrawals();
+    if(!withdrawal.allowed)return 0;
+    withdrawalsChangedBatch||=withdrawal.changed;
+    if(reserved||withdrawalsChangedBatch){
+     const current=await this.currentDetailRequests(source,locale,wanted);
+     if(reserved&&current.length!==wanted.length)keepReservedPage=true;
+     wanted=current;
+    }
+    if(!wanted.length)continue;
+   }
    if(wanted.some(job=>job.replay_id))await this.heavy();
    const outstanding=new Map<string,DetailJobKey>(wanted.map(job=>[job.external_id,job]));
    let receiving=true,archiveJob:DetailJobKey|undefined;
    try{for await(const response of this.client.bulk(source,wanted.map(j=>j.external_id),locale,{splitOnFailure:!auditAssist})){
     receiving=false;
-    await this.heavy(sampleOnly);await this.applyEvents(true);await this.transaction(tx=>persistSourceResponse(tx,response.rawResponse));
+    await this.heavy(sampleOnly);
+    if(await this.applyEvents(true))withdrawalsChangedBatch=true;
+    await this.transaction(tx=>persistSourceResponse(tx,response.rawResponse));
     for(const payload of response.results){
      const job=outstanding.get(payload.id)!;archiveJob=job;
      await this.transaction(async tx=>{
@@ -792,11 +877,16 @@ export class FullSyncWorker{
   // Archived responses survive the tick. Check the elapsed budget only between
   // vehicle transactions; a transaction already started can finish normally.
   const materializationDeadline=performance.now()+detailMaterializationBudgetMs;
-  const observation=this.materializationObserver&&observeMaterialization(this.materializationObserver,this.fence,jobs.length,readyPrices.length>0);
+  const reservedCount=reserved?jobs.length:0;
+  // Borrow only archived prices and only in the remaining part of this budget.
+  // The fetch loop has already finished, so these jobs cannot cause a request.
+  if(reserved)jobs.push(...await this.archivedPricesForLoan(selectedSource,jobs));
+  const observation=this.materializationObserver&&observeMaterialization(this.materializationObserver,this.fence,jobs.length,readyPrices.length>0,reserved&&lane||undefined);
   let applied=0,replayFlush=0;
-  let stop:'complete'|'budget'|'statement_timeout'|'error'='error';
+  let stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error'='error';
   try{
-  for(const job of jobs){
+  for(const [index,job] of jobs.entries()){
+   if(reserved&&index===reservedCount&&!keepReservedPage)reserved.advance();
    if(failed.has(jobKey(job)))continue;
    if(job.replay_id&&replayFlush++%ADMISSION_REPLAY_BATCH===0){
     if(performance.now()>=materializationDeadline){stop='budget';return applied;}
@@ -804,10 +894,13 @@ export class FullSyncWorker{
    }
    if(performance.now()>=materializationDeadline){stop='budget';return applied;}
    const attempt=observation?.begin(job.source,job.external_id,String(job.generation));
-   try{const committed=await this.transaction(tx=>this.materializeDetail(tx,job,restrictToSample,attempt),
+   let interruptedByWithdrawal=false;
+   try{const committed=await this.transaction(tx=>this.materializeDetail(tx,job,restrictToSample,attempt,undefined,useLanes),
     attempt?pid=>{attempt.backendPid=pid;}:undefined);
-   if(committed)applied++;
-   attempt?.finish(committed?'applied':'skipped');
+   interruptedByWithdrawal=committed==='withdrawals';
+   if(committed===true)applied++;
+   else if(index<reservedCount)keepReservedPage=true;
+   attempt?.finish(committed===true?'applied':'skipped');
    }catch(error){
     const {code}=classifyCapacityFailure(error);
     attempt?.finish('failed',code);
@@ -821,7 +914,13 @@ export class FullSyncWorker{
     }
     await failOnce(job,errorCode(error));
    }
+   if(interruptedByWithdrawal){
+    stop='withdrawals';
+    await this.applyEvents(true);
+    return applied;
+   }
   }
+  if(!keepReservedPage)reserved?.advance();
   stop='complete';
   return applied;
   }finally{observation?.finish(stop);}
@@ -896,11 +995,16 @@ export class FullSyncWorker{
  }
 
  private async materializeDetail(tx:PoolClient,job:DetailJobKey,restrictToSample:boolean,
-  attempt?:ReturnType<ReturnType<typeof observeMaterialization>['begin']>,archived?:SourceDocument[]){
+  attempt?:ReturnType<ReturnType<typeof observeMaterialization>['begin']>,archived?:SourceDocument[],useLanes=false){
   await tx.query('SELECT pg_advisory_xact_lock(78291332)');
   const current=(await tx.query("SELECT * FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail' FOR UPDATE",[job.source,job.external_id])).rows[0];
   if(!current||String(current.generation)!==String(job.generation)||(!archived&&current.attempts>=5)||current.locales.length!==3)return;
-  const member=(await tx.query('SELECT * FROM external_full_members WHERE source=$1 AND external_id=$2 FOR UPDATE',[job.source,job.external_id])).rows[0]!;
+  const member=(await tx.query(`SELECT m.*${useLanes?`,
+   EXISTS(SELECT 1 FROM external_full_events e WHERE e.applied_at IS NULL AND (e.operation='withdraw')=true) AS pending_withdrawal,
+   EXISTS(${newerPendingDetailEvent}) AS pending_change`:''}
+   FROM external_full_members m WHERE source=$1 AND external_id=$2 FOR UPDATE OF m`,[job.source,job.external_id])).rows[0]!;
+  if(useLanes&&member.pending_withdrawal)return 'withdrawals' as const;
+  if(useLanes&&member.pending_change)return;
   if(String(current.generation)!==String(member.desired_generation)||member.state==='withdrawn'&&!job.replay_id){
    await releaseSourceReferences(tx,'pending',workRef(job.source,job.external_id,'detail'));await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail'",[job.source,job.external_id]);return;}
   const replay=job.replay_id?await checkScheduledReplayDetail(tx,job.source,job.external_id,String(current.generation)):undefined;
@@ -1228,6 +1332,7 @@ export class FullSyncWorker{
    this.phase='delta_receive';
    if(s.since_at&&new Date(s.next_delta_at).getTime()<=Date.now())try{await this.receiveDelta();}catch(e){if(e instanceof FullSyncError&&e.code==='SYNC_CURSOR_EXPIRED')await this.recover();else throw e;}
    this.phase='delta_apply';await this.applyEvents();
+   if(await this.hasPendingWithdrawals())return;
    this.phase='space';const disk=await this.space(),current=await this.state();if(current.paused||this.isDiskPaused(disk))return;
    this.phase='source_maintenance';
    await runSourceMaintenance(this.db);

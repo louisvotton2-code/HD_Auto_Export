@@ -1,6 +1,7 @@
 import {createHmac,randomBytes} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import type {CapacityFailureCode} from '../../db/index.js';
+import type {ReservedDetailLane} from './detail-lanes.js';
 
 export type FormalWriteStage='listing_lookup'|'listing_upsert'|'listing_same_material'|'public_projection'|'listing_binding';
 export type DetailWriteStage=FormalWriteStage|'source_heads'|'load_source_documents'|'media_and_segments'|'representative';
@@ -9,8 +10,8 @@ type Result='applied'|'skipped'|'failed';
 type Breakdown=Partial<Record<Stage,number>>;
 export type DetailMaterializationObservation={
  event:'external.full_sync.materialization_slice';workerFence:string|null;elapsedMs:number;
- prepared:number;attempted:number;applied:number;failed:number;stop:'complete'|'budget'|'statement_timeout'|'error';
- stageMs:Breakdown;readyPricePrefix?:true;
+ prepared:number;attempted:number;applied:number;failed:number;stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error';
+ stageMs:Breakdown;readyPricePrefix?:true;reservedLane?:ReservedDetailLane;
 }|{
  event:'external.full_sync.materialization_attempt';workerFence:string|null;generation:string;listingToken:string;
  backendPid:number|null;startedAt:string;elapsedMs:number;stage:Stage;stageMs:Breakdown;
@@ -21,7 +22,7 @@ type Attempt={backendPid:number|null;enter:(stage:Stage)=>void;finish:(result:Re
 const elapsed=(value:number)=>Math.round(value*10)/10;
 const tokenKey=randomBytes(32);
 
-export function observeMaterialization(sink:DetailMaterializationObserver,workerFence:string|null,prepared:number,readyPricePrefix:boolean) {
+export function observeMaterialization(sink:DetailMaterializationObserver,workerFence:string|null,prepared:number,readyPricePrefix:boolean,reservedLane?:ReservedDetailLane) {
  const started=performance.now();
  const counts={attempted:0,applied:0,failed:0};
  const totals:Breakdown={};
@@ -59,7 +60,7 @@ export function observeMaterialization(sink:DetailMaterializationObserver,worker
   },
   finish(stop:Extract<DetailMaterializationObservation,{prepared:number}>['stop']) {
    if(counts.attempted)emit({event:'external.full_sync.materialization_slice',workerFence,elapsedMs:elapsed(performance.now()-started),
-    prepared,...counts,stop,stageMs:rounded(totals),...(readyPricePrefix?{readyPricePrefix:true}:{})});
+    prepared,...counts,stop,stageMs:rounded(totals),...(readyPricePrefix?{readyPricePrefix:true}:{}),...(reservedLane?{reservedLane}:{})});
   },
  };
 }
