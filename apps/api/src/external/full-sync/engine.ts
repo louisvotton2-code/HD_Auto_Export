@@ -701,7 +701,9 @@ export class FullSyncWorker{
   }
  }
  private async reservedDetailBatch(lane:ReservedDetailLane,turn:number,remaining:number){
-  const sources=(Math.floor(turn/4)%2===0?['che168','dongchedi']:['dongchedi','che168']) as Source[];
+  const che168First=lane==='maintenance'?Math.floor(turn/8)%2!==0:Math.floor(turn/4)%2===0;
+  // Only the original first-publication slots offer a vendor batch to either source.
+  const sources:Source[]=lane==='new'&&turn%4!==2?['che168']:che168First?['che168','dongchedi']:['dongchedi','che168'];
   for(const source of sources){
    const cursors=this.detailPages[lane];
    try{
@@ -760,14 +762,18 @@ export class FullSyncWorker{
   await this.heavy(sampleOnly);const remaining=await this.sampleRemaining(),restrictToSample=sampleOnly||remaining===0;
   // At the boundary only refresh existing sample members invalidated by newer events; never fetch a new identity.
   const turn=await this.transaction(async tx=>Number((await tx.query('UPDATE external_full_sync SET detail_turn=detail_turn+1 WHERE id=1 RETURNING detail_turn')).rows[0]!.detail_turn));
-  const oldest=turn%4===0;
   // CSV, recovery and capacity-sample repair keep their existing order and guards.
   const useLanes=!restrictToSample&&Boolean((await this.db.pool.query(`SELECT 1 FROM external_full_delta_policy p
    JOIN external_full_sync s USING(id) WHERE p.id=1 AND s.last_capacity_sample>0
    AND p.phase='delta' AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
    AND NOT EXISTS(SELECT 1 FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))`)).rowCount);
   if(useLanes&&!(await this.allowDetailsAfterWithdrawals()).allowed)return 0;
-  const lane=useLanes&&(oldest?'maintenance':turn%4===2?'new':undefined);
+  // Steady delta has six first-publication opportunities per eight turns.
+  // The other two turns retain price-first and older/relisted work respectively.
+  const priorityTurn=turn%(useLanes?8:4)===1;
+  const maintenanceTurn=useLanes&&turn%8===5;
+  const oldest=maintenanceTurn||turn%4===0;
+  const lane=useLanes&&(maintenanceTurn?'maintenance':priorityTurn?undefined:'new');
   const reserved=lane?await this.reservedDetailBatch(lane,turn,remaining):undefined;
   let candidates:DetailCandidate[];
   if(reserved)candidates=reserved.jobs;
@@ -789,7 +795,7 @@ export class FullSyncWorker{
   const selectedSource=candidates[0]!.source;
   // On one priority turn, publish a substantial ready prefix before any bulk fetch.
   // Never jump over the first job that needs fetching, replay or a different projection.
-  const readyPrices=!restrictToSample&&turn%4===1?await this.readyPricePrefix(selectedSource,candidates):[];
+  const readyPrices=!restrictToSample&&priorityTurn?await this.readyPricePrefix(selectedSource,candidates):[];
   // Refresh the guard if a withdrawal was applied, which can change the capacity cohort.
   if(readyPrices.length&&(await this.applyEvents(true))>0)await this.heavy();
   const auditAssist=!reserved&&!restrictToSample&&turn%8===0&&await this.preferDeltaAuditDetails(selectedSource,candidates);
