@@ -345,9 +345,8 @@ test('detail lanes give first listings and existing work turns under a continuou
     assert.ok(borrowed.firstPublications.length > 0 && borrowed.firstPublications.length <= 8);
 
     // EXPLAIN after all timed rounds to avoid prewarming the measured request paths.
-    const selectors = '../src/external/full-sync/detail-lanes.js';
     const { archivedPriceLoanSql, reservedDetailPageSql, detailLanePageSize, readReservedDetailPage } =
-      await import(selectors) as typeof import('../src/external/full-sync/detail-lanes.js');
+      await import('../src/external/full-sync/detail-lanes.js');
     const aliasId='200100';
     await database.pool.query("UPDATE external_full_members SET canonical_id=$1 WHERE source='che168' AND external_id=$2",
       [`lanes:${maintenanceId}`,aliasId]);
