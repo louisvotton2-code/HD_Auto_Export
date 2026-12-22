@@ -89,25 +89,53 @@ export async function readReservedDetailPage(tx:PoolClient,lane:ReservedDetailLa
 
 // A short reserved batch can lend the remaining write budget to exact, already
 // archived prices. Limit the due-index range before checking archive metadata.
-export const archivedPriceLoanSql=`WITH due AS MATERIALIZED (
+const duePricePage=`WITH due AS MATERIALIZED (
  SELECT source,external_id,generation,locales,priority,attempts,due_at,document_refs
  FROM external_full_work WHERE kind='detail' AND priority=100 AND due_at<=statement_timestamp()
  ORDER BY due_at LIMIT 64
-)
-SELECT w.source,w.external_id,w.generation::text,w.locales,w.priority,NULL::text AS replay_id,m.desired_generation::text
-FROM due w
+)`;
+const priceJobColumns='w.source,w.external_id,w.generation::text,w.locales,w.priority,NULL::text AS replay_id,m.desired_generation::text';
+const readyPriceArchive=`cardinality(w.locales)=3 AND w.locales @> ARRAY['zh','en','ru']
+ AND CASE WHEN jsonb_typeof(w.document_refs)='array' THEN jsonb_array_length(w.document_refs)=3 ELSE false END`;
+const duePriceEvidence=`FROM due w
 JOIN LATERAL (SELECT m.source,m.external_id,m.desired_generation,m.event_order,m.business_at
  FROM external_full_members m WHERE (m.source,m.external_id)=(w.source,w.external_id)
    AND m.desired_generation=w.generation AND m.state<>'withdrawn' AND m.last_detail_at IS NOT NULL LIMIT 1
 ) m ON true
-JOIN LATERAL (SELECT 1 FROM external_full_events e WHERE e.event_id=m.event_order AND (e.source,e.external_id)=(m.source,m.external_id)
+JOIN LATERAL (SELECT e.applied_at FROM external_full_events e WHERE e.event_id=m.event_order AND (e.source,e.external_id)=(m.source,m.external_id)
  AND e.detail_generation=w.generation AND e.operation='upsert' AND e.source_type='price'
  AND e.public_outcome='pending' AND e.was_public AND e.applied_at IS NOT NULL LIMIT 1) price ON true
 LEFT JOIN LATERAL (SELECT 1 FROM external_full_admission_replay_items i WHERE (i.source,i.external_id)=(m.source,m.external_id)
  AND i.detail_generation=w.generation AND i.detail_generation IS NOT NULL AND i.state='scheduled' LIMIT 1) replay(found) ON true
 LEFT JOIN LATERAL (${newerPendingDetailEvent} LIMIT 1) newer(found) ON true
-WHERE w.attempts<5 AND cardinality(w.locales)=3 AND w.locales @> ARRAY['zh','en','ru']
- AND CASE WHEN jsonb_typeof(w.document_refs)='array' THEN jsonb_array_length(w.document_refs)=3 ELSE false END
- AND replay.found IS NULL AND newer.found IS NULL
+WHERE w.attempts<5 AND replay.found IS NULL AND newer.found IS NULL`;
+export const archivedPriceLoanSql=`${duePricePage}
+SELECT ${priceJobColumns} ${duePriceEvidence}
+ AND ${readyPriceArchive}
  AND NOT (w.external_id=ANY($1::text[]) AND w.source=$2)
 ORDER BY w.due_at,w.source,w.external_id LIMIT 32`;
+
+// Sample due work once per cycle. Inconclusive samples keep the normal rotation.
+// Only use this extra turn for Che168, whose first-publication turn is being lent.
+export const duePricePressureSql=`${duePricePage}, prices AS MATERIALIZED (
+ SELECT ${priceJobColumns},price.applied_at,coalesce((${readyPriceArchive}),false) AS ready
+ ${duePriceEvidence}
+ AND w.source='che168'
+ AND EXISTS(SELECT 1 FROM LATERAL (
+   SELECT 1 FROM external_listings l JOIN external_catalog_filter f ON f.listing_id=l.id
+   WHERE l.provider='chinacarapi' AND (l.platform_id,l.external_id)=(w.source,w.external_id)
+     AND f.active AND f.locale_mask=7 LIMIT 1
+ ) visible)
+), pressure AS (
+ SELECT count(*) FILTER (WHERE applied_at<=statement_timestamp()-interval '1 hour')>=8
+     OR count(*) FILTER (WHERE applied_at<=statement_timestamp()-interval '30 minutes')>=16 AS heavy,
+   count(*) FILTER (WHERE ready)>=8 AS runArchived
+ FROM prices
+), decision AS MATERIALIZED (
+ SELECT heavy,runArchived OR request_after>statement_timestamp() AS archivedOnly
+ FROM pressure CROSS JOIN external_full_sync WHERE id=1
+)
+SELECT p.source,p.external_id,p.generation,p.locales,p.priority,p.replay_id,p.desired_generation
+FROM prices p CROSS JOIN decision d WHERE d.heavy AND (NOT d.archivedOnly OR p.ready)
+ORDER BY p.ready DESC,p.applied_at,p.external_id
+LIMIT (SELECT CASE WHEN archivedOnly THEN 64 ELSE 8 END FROM decision)`;

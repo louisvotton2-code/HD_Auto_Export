@@ -2,6 +2,7 @@ import {createHmac,randomBytes} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import type {CapacityFailureCode} from '../../db/index.js';
 import type {ReservedDetailLane} from './detail-lanes.js';
+type ObservedDetailLane=ReservedDetailLane|'price';
 
 export type FormalWriteStage='listing_lookup'|'listing_upsert'|'listing_same_material'|'public_projection'|'listing_binding';
 export type DetailWriteStage=FormalWriteStage|'source_heads'|'load_source_documents'|'media_and_segments'|'representative';
@@ -11,7 +12,7 @@ type Breakdown=Partial<Record<Stage,number>>;
 export type DetailMaterializationObservation={
  event:'external.full_sync.materialization_slice';workerFence:string|null;elapsedMs:number;
  prepared:number;attempted:number;applied:number;failed:number;stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error';
- stageMs:Breakdown;readyPricePrefix?:true;reservedLane?:ReservedDetailLane;
+ stageMs:Breakdown;readyPricePrefix?:true;reservedLane?:ObservedDetailLane;
 }|{
  event:'external.full_sync.materialization_attempt';workerFence:string|null;generation:string;listingToken:string;
  backendPid:number|null;startedAt:string;elapsedMs:number;stage:Stage;stageMs:Breakdown;
@@ -22,7 +23,7 @@ type Attempt={backendPid:number|null;enter:(stage:Stage)=>void;finish:(result:Re
 const elapsed=(value:number)=>Math.round(value*10)/10;
 const tokenKey=randomBytes(32);
 
-export function observeMaterialization(sink:DetailMaterializationObserver,workerFence:string|null,prepared:number,readyPricePrefix:boolean,reservedLane?:ReservedDetailLane) {
+export function observeMaterialization(sink:DetailMaterializationObserver,workerFence:string|null,prepared:number,readyPricePrefix:boolean,reservedLane?:ObservedDetailLane) {
  const started=performance.now();
  const counts={attempted:0,applied:0,failed:0};
  const totals:Breakdown={};

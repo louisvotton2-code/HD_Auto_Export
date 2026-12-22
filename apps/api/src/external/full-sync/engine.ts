@@ -24,7 +24,7 @@ import {ADMISSION_REPLAY_BATCH, checkScheduledReplayDetail, currentReplaySnapsho
 import {observeMaterialization,type DetailMaterializationObserver} from './materialization-log.js';
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
-import {archivedPriceLoanSql,detailLaneBatchSize,newerPendingDetailEvent,readReservedDetailPage,type DetailCandidate,type DetailPageCursor,type ReservedDetailLane} from './detail-lanes.js';
+import {archivedPriceLoanSql,detailLaneBatchSize,duePricePressureSql,newerPendingDetailEvent,readReservedDetailPage,type DetailCandidate,type DetailPageCursor,type ReservedDetailLane} from './detail-lanes.js';
 import {checkDeltaEventAudit} from './delta-event-audit.js';
 import {priceRecoveryRequest,readPriceBasis,readPriceRecoveryInspection,requireRecovery,verifyPriceDetailArchives,verifyPriceDetailHeads,verifyPriceEvent,
  type PriceRecoveryProof,type PriceRecoveryRequest} from './archived-price-recovery.js';
@@ -733,6 +733,17 @@ export class FullSyncWorker{
    throw error;
   }
  }
+ private async pricesUnderPressure(){
+  try{
+   return await this.db.transaction(async tx=>{
+    await tx.query("SET LOCAL statement_timeout='250ms'");
+    return (await tx.query<DetailCandidate>(duePricePressureSql)).rows;
+   });
+  }catch(error){
+   if(classifyCapacityFailure(error).code==='SQL_STATEMENT_CANCELLED')return [];
+   throw error;
+  }
+ }
  private async allowDetailsAfterWithdrawals(){
   if(!await this.hasPendingWithdrawals())return {allowed:true,changed:false};
   await this.applyEvents(true);
@@ -773,10 +784,13 @@ export class FullSyncWorker{
   const priorityTurn=turn%(useLanes?8:4)===1;
   const maintenanceTurn=useLanes&&turn%8===5;
   const oldest=maintenanceTurn||turn%4===0;
-  const lane=useLanes&&(maintenanceTurn?'maintenance':priorityTurn?undefined:'new');
+  const pressurePrices=useLanes&&turn%8===4?await this.pricesUnderPressure():[];
+  const priceTurn=pressurePrices.length>0;
+  const lane=useLanes&&!priceTurn&&(maintenanceTurn?'maintenance':priorityTurn?undefined:'new');
   const reserved=lane?await this.reservedDetailBatch(lane,turn,remaining):undefined;
   let candidates:DetailCandidate[];
-  if(reserved)candidates=reserved.jobs;
+  if(priceTurn)candidates=pressurePrices;
+  else if(reserved)candidates=reserved.jobs;
   else {
    const selected=(await this.db.pool.query<{source:Source}>(`SELECT w.source FROM external_full_work w JOIN external_full_members m USING(source,external_id)
    LEFT JOIN external_full_admission_replay_items item ON item.source=w.source AND item.external_id=w.external_id
@@ -826,7 +840,7 @@ export class FullSyncWorker{
     const withdrawal=await this.allowDetailsAfterWithdrawals();
     if(!withdrawal.allowed)return 0;
     withdrawalsChangedBatch||=withdrawal.changed;
-    if(reserved||withdrawalsChangedBatch){
+    if(reserved||priceTurn||withdrawalsChangedBatch){
      const current=await this.currentDetailRequests(source,locale,wanted);
      if(reserved&&current.length!==wanted.length)keepReservedPage=true;
      wanted=current;
@@ -887,7 +901,7 @@ export class FullSyncWorker{
   // Borrow only archived prices and only in the remaining part of this budget.
   // The fetch loop has already finished, so these jobs cannot cause a request.
   if(reserved)jobs.push(...await this.archivedPricesForLoan(selectedSource,jobs));
-  const observation=this.materializationObserver&&observeMaterialization(this.materializationObserver,this.fence,jobs.length,readyPrices.length>0,reserved&&lane||undefined);
+  const observation=this.materializationObserver&&observeMaterialization(this.materializationObserver,this.fence,jobs.length,readyPrices.length>0,priceTurn?'price':reserved&&lane||undefined);
   let applied=0,replayFlush=0;
   let stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error'='error';
   try{
