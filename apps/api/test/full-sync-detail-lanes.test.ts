@@ -26,6 +26,8 @@ const rawResponse = (payload: unknown) => {
 test('detail lanes give first listings and existing work turns under a continuously due price queue', async t => {
   const beforeLanes = process.env.HD_DETAIL_LANES_BASELINE === '1';
   const previousSchedule = process.env.HD_DETAIL_LANES_BASELINE === 'v2131';
+  const firstPriority = process.env.HD_DETAIL_LANES_BASELINE === 'v2132';
+  const adaptive = !beforeLanes&&!previousSchedule&&!firstPriority;
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('External fetch forbidden in detail lane fixture'); });
   const url = new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   assert.ok(['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname === '127.0.0.1' &&
@@ -44,8 +46,10 @@ test('detail lanes give first listings and existing work turns under a continuou
   const maintenanceId = '099998';
   const sampleId = '099999';
   const initialPriceIds = Array.from({ length: 23 }, (_, index) => String(100001 + index));
-  const delayedPriceIds = [100101,100301].flatMap(start=>Array.from({length:8},(_,i)=>String(start+i)));
-  const measuredPriceIds = [...initialPriceIds,...delayedPriceIds];
+  const delayedPriceIds = [100301,100385,100450].flatMap(start=>Array.from({length:8},(_,i)=>String(start+i)));
+  const measuredPriceIds = [...Array.from({length:300},(_,i)=>String(100001+i))
+    .filter(id=>id!==withdrawnId),...delayedPriceIds];
+  const measuredPriceSet = new Set(measuredPriceIds);
   const highQueueSize = 900;
   const priceIds = Array.from({ length: highQueueSize }, (_, index) => String(100001 + index));
   const decisionFile = path.join(directory, 'decision.json');
@@ -148,11 +152,12 @@ test('detail lanes give first listings and existing work turns under a continuou
       (await inventory.getPublic(`ext-${knownPublicIds.get(id)}`, locale, 'localized')).price.money?.amount;
     assert.equal(await publicPrice(initialPriceIds[0]!), '70000.00');
 
-    await database.pool.query(`INSERT INTO external_full_work(source,external_id,kind,generation,priority,locales,queued_at)
+    await database.pool.query(`INSERT INTO external_full_work(source,external_id,kind,generation,priority,locales,queued_at,due_at)
       SELECT source,external_id,'detail',2,CASE WHEN external_id=$2 THEN 0 WHEN external_id<'200000' THEN 100 ELSE 50 END,
         CASE WHEN external_id<'200000' THEN ARRAY['zh','en','ru'] ELSE ARRAY[]::text[] END,
         CASE WHEN external_id=$2 THEN $1::timestamptz-interval '1 day'
-             WHEN external_id<'200000' THEN $1::timestamptz ELSE $1::timestamptz+interval '1 day' END
+             WHEN external_id<'200000' THEN $1::timestamptz ELSE $1::timestamptz+interval '1 day' END,
+        CASE WHEN external_id<'200000' THEN $1::timestamptz+external_id::int*interval '1 millisecond' ELSE $1::timestamptz END
       FROM external_full_members WHERE NOT sampled AND external_id<>$3`, [at, maintenanceId, withdrawnId]);
     await database.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,
           payload_hash,source_type,detail_generation,applied_at,public_outcome,was_public,prior_public_price)
@@ -226,18 +231,21 @@ test('detail lanes give first listings and existing work turns under a continuou
       const elapsedMs = performance.now() - start;
       const roundCommits = commits.slice(firstCommit);
       const firstPublications = roundCommits.filter(row => row.operation === 'upsert' && row.id.startsWith('2'));
+      const confirmedPriceWrites = roundCommits.filter(row => row.operation==='upsert'&&measuredPriceSet.has(row.id)).length;
       const selectedSources = [...new Set(firstPublications.map(row => row.source))];
       const roundCalls = calls.slice(firstCall);
       const slice = observations.slice(firstObservation).find(row => row.event === 'external.full_sync.materialization_slice');
       const queuedPrice = (await database.pool.query("SELECT count(*)::int AS size FROM external_full_work WHERE kind='detail' AND priority=100 AND attempts<5 AND due_at<=now()")).rows[0].size;
-      return { round, applied, elapsedMs, firstPublications, selectedSources, queuedPrice,
+      return { round, applied, elapsedMs, firstPublications, confirmedPriceWrites, selectedSources, queuedPrice,
         maintenanceApplied: roundCommits.some(row => row.id === maintenanceId), firstCommit: roundCommits[0],
         bulk: roundCalls.map(({ source, locale, ids }) => ({ source, locale, count: ids.length })),
         slice: slice && { prepared: slice.prepared, applied: slice.applied, failed: slice.failed, stop: slice.stop,
           lane: slice.reservedLane ?? 'shared' } };
     };
-    await database.pool.query(`UPDATE external_full_events SET applied_at=statement_timestamp(),received_at=statement_timestamp()
-      WHERE source='che168' AND source_type='price' AND external_id=ANY($1::text[])`, [measuredPriceIds]);
+    const startedAt=(await database.pool.query<{started_at:Date}>('SELECT clock_timestamp() AS started_at')).rows[0]!.started_at;
+    await database.pool.query(`UPDATE external_full_events SET applied_at=$2::timestamptz-interval '48 hours',
+      received_at=$2::timestamptz-interval '48 hours'
+      WHERE source='che168' AND source_type='price' AND external_id=ANY($1::text[])`, [measuredPriceIds,startedAt]);
     const rounds = [await runRound(1)];
     const headAfterPriceTurn = await saturatedHead();
     feed = [{ id: 290001, source: 'che168', vehicleId: firstRepricedId, type: 'price', at: racedAt }];
@@ -260,12 +268,12 @@ test('detail lanes give first listings and existing work turns under a continuou
     }
     const priceMeasurements = (await database.pool.query<{ effective: number; p95_ms: number | null; pending: number }>(`
       SELECT count(*) FILTER(WHERE public_outcome='effective')::int AS effective,
-        percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM (public_effective_at-applied_at))*1000)
+        percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM (public_effective_at-$2::timestamptz))*1000)
          FILTER(WHERE public_outcome='effective') AS p95_ms,
         count(*) FILTER(WHERE public_outcome='pending')::int AS pending
       FROM external_full_events WHERE source='che168' AND source_type='price' AND external_id=ANY($1::text[])`,
-      [measuredPriceIds])).rows[0]!;
-    t.diagnostic(JSON.stringify({ schedule:beforeLanes?'before-lanes':previousSchedule?'v2131':'first-priority',
+      [measuredPriceIds,startedAt])).rows[0]!;
+    t.diagnostic(JSON.stringify({ schedule:beforeLanes?'before-lanes':previousSchedule?'v2131':firstPriority?'v2132':'adaptive',
       initiallyDuePrices:stagedPriceIds.length - 1,initiallyDueFirst:25849,headAfterPriceTurn,rounds,priceMeasurements }));
     assert.ok(rounds.some(row => row.maintenanceApplied), 'Previously listed low-priority work receives a turn');
     assert.ok(priceMeasurements.effective > 0, 'Actual known public prices advance under mixed demand');
@@ -279,12 +287,18 @@ test('detail lanes give first listings and existing work turns under a continuou
     assert.ok((firstRound.firstPublications.length > 0 && firstRound.firstPublications.length <= 8), 'Turn 2 reserves a bounded first-publication batch');
     assert.ok((secondRound.firstPublications.length > 0 && secondRound.firstPublications.length <= 8), 'Turn 6 retains its reservation after worker restart');
     assert.equal(new Set([...firstRound.selectedSources, ...secondRound.selectedSources]).size, 2, 'Both sources progress under shared pressure');
-    const firstTurns = previousSchedule ? [2,6] : [2,3,4,6,7,8];
+    const firstTurns = previousSchedule ? [2,6] : adaptive ? [2,3,6,7,8] : [2,3,4,6,7,8];
     assert.deepEqual(rounds.filter(row=>row.slice?.lane==='new').map(row=>row.round),firstTurns);
     assert.equal(rounds[0]!.slice?.lane,'shared','First regular price turn survives');
     assert.ok(rounds[(previousSchedule?4:5)-1]!.maintenanceApplied,'Maintenance retains its independent turn');
-    if(!previousSchedule)for(const turn of [3,4,7,8]){
+    if(!previousSchedule)for(const turn of adaptive?[3,7,8]:[3,4,7,8]){
       assert.deepEqual(rounds[turn-1]!.selectedSources,['che168'],'Additional first turns only dispatch Che168');
+    }
+    if(adaptive){
+      const pressureRound=rounds[3]!;
+      assert.equal(pressureRound.firstPublications.length,0);
+      assert.ok(pressureRound.confirmedPriceWrites>0,'Pressure round commits already public prices');
+      assert.deepEqual(pressureRound.bulk,[],'Archived price pressure sends no supplier calls');
     }
     for (const round of firstTurns.map(turn=>rounds[turn-1]!)) {
       assert.ok(round.firstPublications.length>0&&round.firstPublications.length<=8);
@@ -361,6 +375,97 @@ test('detail lanes give first listings and existing work turns under a continuou
     t.diagnostic(JSON.stringify({ borrowed }));
     assert.deepEqual(borrowed.selectedSources, ['che168']);
     assert.ok(borrowed.firstPublications.length > 0 && borrowed.firstPublications.length <= 8);
+
+    if(adaptive){
+      // Exercise cooldown separately from the paired eight-round throughput window.
+      // Only these 16 later prices are due, with three current verified references each.
+      const cooldownIds=initialPriceIds.slice(0,16);
+      await database.pool.query("UPDATE external_full_work SET due_at='infinity' WHERE kind='detail' AND priority>=100");
+      feed=cooldownIds.map((id,index)=>({id:310001+index,source:'che168',vehicleId:id,type:'price',at:relistedAt}));
+      await worker.receiveDelta();
+      assert.equal(await worker.applyEvents(),cooldownIds.length);
+      await database.pool.query("UPDATE external_full_events SET applied_at=statement_timestamp()-interval '2 hours' WHERE event_id BETWEEN 310001 AND 310016");
+      const {duePricePressureSql}=await import('../src/external/full-sync/detail-lanes.js');
+      const pressureRead=(query:string)=>database.transaction(async tx=>{
+        await tx.query("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout='250ms'");
+        return tx.query(query);
+      });
+      const cold=(await pressureRead(duePricePressureSql)).rows;
+      assert.equal(cold.length,8,'Pressure without archives offers one small provider batch');
+      assert.ok(cold.every(row=>row.source==='che168'&&row.locales.length===0&&cooldownIds.includes(row.external_id)));
+      type PressurePlan={
+        'Node Type':string;'Subplan Name'?:string;'Index Name'?:string;'Index Cond'?:string;'Actual Rows':number;Plans?:PressurePlan[];
+      };
+      const pressureNodes=(plan:PressurePlan):PressurePlan[]=>[plan,...(plan.Plans??[]).flatMap(pressureNodes)];
+      const planResult=(await pressureRead(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${duePricePressureSql}`)).rows[0]['QUERY PLAN'][0] as {
+        Plan:PressurePlan;'Execution Time':number;
+      };
+      const duePage=pressureNodes(planResult.Plan).find(plan=>plan['Subplan Name']==='CTE due');
+      assert.ok(duePage?.['Node Type']==='Limit'&&duePage['Actual Rows']<=64);
+      const dueIndex=pressureNodes(duePage).find(plan=>plan['Index Name']==='external_full_work_due');
+      assert.ok(dueIndex?.['Index Cond']?.includes('priority'));
+      t.diagnostic(JSON.stringify({lane:'adaptive-price-probe',rows:duePage['Actual Rows'],timeMs:planResult['Execution Time']}));
+      await database.pool.query("UPDATE external_full_sync SET request_after=statement_timestamp()+interval '10 minutes' WHERE id=1");
+      assert.equal((await pressureRead(duePricePressureSql)).rowCount,0,'Cooldown does not offer unarchived prices');
+      await database.transaction(async tx=>{
+        for(const id of cooldownIds){
+          const docs=locales.map(locale=>({
+            identity:{provider:'chinacarapi' as const,source:'che168' as const,externalId:id},
+            kind:'detail' as const, locale, observedAt:relistedAt, sourceUpdatedAt:relistedAt,
+            payload:detail('che168',id,locale,relistedAt,74600),
+          }));
+          const refs=await archiveSourceDocuments(tx,docs,`full:che168:${id}:detail`);
+          await tx.query("UPDATE external_full_work SET document_refs=$2,locales=$3 WHERE source='che168' AND external_id=$1 AND kind='detail'",
+            [id,JSON.stringify(refs),locales]);
+        }
+        await tx.query("UPDATE external_full_sync SET detail_turn=19,request_after=statement_timestamp()+interval '10 minutes' WHERE id=1");
+      });
+      const cooled=await runRound(20);
+      assert.deepEqual(cooled.bulk,[],'Provider cooldown does not block ready prices or send a new request');
+      assert.ok(cooled.confirmedPriceWrites>0);
+      assert.equal(await publicPrice(cooldownIds[0]!),'74600.00');
+      await database.pool.query("UPDATE external_full_sync SET detail_turn=27,request_after='-infinity' WHERE id=1");
+      const transaction=database.transaction;
+      let pressureCanceled=false;
+      database.transaction=async work=>transaction(async tx=>{
+        const query=tx.query;
+        tx.query=((...args:unknown[])=>{
+          if(typeof args[0]==='string'&&args[0].includes('decision AS MATERIALIZED')){
+            // PostgreSQL cancels this substitute under the actual per-probe limit.
+            return tx.query('SELECT pg_sleep(0.4)').catch((error:unknown)=>{
+              assert.ok(error instanceof Error&&'code' in error&&error.code==='57014');
+              pressureCanceled=true;
+              throw error;
+            });
+          }
+          return (query as (...values:unknown[])=>unknown).apply(tx,args);
+        }) as typeof tx.query;
+        try{return await work(tx);}
+        finally{tx.query=query;}
+      });
+      let timeoutFallback:Awaited<ReturnType<typeof runRound>>;
+      try{timeoutFallback=await runRound(28);}
+      finally{database.transaction=transaction;}
+      assert.equal(pressureCanceled,true,'Slow probe is canceled by PostgreSQL');
+      assert.deepEqual(timeoutFallback.selectedSources,['che168'],'A canceled probe keeps ordinary first publication');
+
+      await database.pool.query("UPDATE external_full_work SET due_at='infinity' WHERE kind='detail' AND priority>=100");
+      await database.pool.query("UPDATE external_full_sync SET detail_turn=35 WHERE id=1");
+      const relaxed=await runRound(36);
+      assert.deepEqual(relaxed.selectedSources,['che168'],'A quiet adaptive slot returns to first publication');
+      await database.pool.query("UPDATE external_full_sync SET detail_turn=43 WHERE id=1");
+      // Leave the selector fixture rows in place for the independent predicates below.
+      const empty=await database.transaction(async tx=>{
+        await tx.query("UPDATE external_full_work SET due_at='infinity' WHERE kind='detail'");
+        return (await tx.query("SELECT count(*)::int AS count FROM external_full_work WHERE kind='detail' AND due_at<=now()")).rows[0].count;
+      });
+      assert.equal(empty,0);
+      const idle=await runRound(44);
+      assert.equal(idle.applied,0);
+      assert.deepEqual(idle.bulk,[]);
+      await database.pool.query("UPDATE external_full_work SET due_at=now() WHERE kind='detail' AND priority<100");
+      t.diagnostic(JSON.stringify({ cooled, timeoutFallback, relaxed, idle }));
+    }
 
     // EXPLAIN after all timed rounds to avoid prewarming the measured request paths.
     const { archivedPriceLoanSql, reservedDetailPageSql, detailLanePageSize, readReservedDetailPage } =
