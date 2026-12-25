@@ -79,11 +79,28 @@ def recovery_point_bytes(dump, inputs):
     return dump + inputs + OVERHEAD
 
 
-def check_disk_budget(path, additional=0):
+def _disk_budget(path, additional):
+    if type(additional) is not int or additional < 0:
+        raise ValueError('Invalid backup disk reservation')
     fs = os.statvfs(path)
     total = fs.f_blocks * fs.f_frsize
     used = (fs.f_blocks - fs.f_bavail) * fs.f_frsize
     allocated = (additional + fs.f_frsize - 1) // fs.f_frsize * fs.f_frsize
-    if 10 * (used + allocated) >= 7 * total:
-        raise ValueError('Recovery point transient peak would exceed 70% disk budget')
+    # Count only whole filesystem blocks strictly below 90%, including reserved space.
+    remaining = (9 * total - 1) // 10 - used - allocated
+    if remaining < 0:
+        raise ValueError('Recovery point transient peak would reach 90% disk budget')
+    return total, used, remaining // fs.f_frsize * fs.f_frsize
+
+
+def check_disk_budget(path, additional=0):
+    total, used, _ = _disk_budget(path, additional)
     return total, used
+
+
+def backup_file_limit(path, reserved=0):
+    """Maximum child output that can still fit after the reserved blocks."""
+    _, _, limit = _disk_budget(path, reserved)
+    if limit == 0:
+        raise ValueError('No whole block available below the 90% backup disk budget')
+    return limit

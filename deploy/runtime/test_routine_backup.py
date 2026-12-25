@@ -37,15 +37,83 @@ class RoutineBackupTests(unittest.TestCase):
     def test_projected_backup_counts_new_dump_and_cipher_once_each(self):
         self.assertEqual(routine.reserve_bytes(2000,100,[(1500,300)]),1200+256*1024**2)
 
-    def test_output_guard_fails_before_reaching_seventy_percent(self):
+    def test_output_guard_fails_before_reaching_ninety_percent(self):
         import io
         stream=io.BytesIO()
-        with patch.object(routine.os,'statvfs',return_value=SimpleNamespace(f_blocks=1000,f_bavail=310,f_frsize=1)):
+        with patch.object(routine.os,'statvfs',return_value=SimpleNamespace(f_blocks=1000,f_bavail=110,f_frsize=1)):
             writer=routine.BudgetWriter(stream,Path('/fixture'))
             self.assertEqual(writer.write(b'1'*9),9)
             with self.assertRaises(ValueError):
                 writer.write(b'1'*10)
         self.assertEqual(stream.getvalue(),b'1'*9)
+
+    def test_preflight_and_file_limits_use_available_whole_blocks(self):
+        block = 4096
+        fs = SimpleNamespace(f_blocks=1000, f_bavail=200, f_bfree=300, f_frsize=block)
+        with patch.object(routine.os, 'statvfs', return_value=fs):
+            self.assertEqual(routine.check_disk_budget('/fixture', 99*block), (1000*block, 800*block))
+            self.assertEqual(routine.backup_file_limit('/fixture'), 99*block)
+            self.assertEqual(routine.backup_file_limit('/fixture', block+1), 97*block)
+            for additional in (99*block+1, 100*block, 101*block, -1, True):
+                with self.assertRaises(ValueError):
+                    routine.check_disk_budget('/fixture', additional)
+            fs.f_bavail = 101
+            with self.assertRaises(ValueError):
+                routine.backup_file_limit('/fixture')
+            fs.f_bavail = 100
+            with self.assertRaises(ValueError):
+                routine.check_disk_budget('/fixture')
+
+    def test_cipher_reservation_is_preserved_during_streaming(self):
+        import io
+        overhead = routine.OVERHEAD
+        fs = SimpleNamespace(f_blocks=10*overhead, f_bavail=2*overhead+2, f_frsize=1)
+        with patch.object(routine.os, 'statvfs', return_value=fs):
+            self.assertEqual(routine.backup_file_limit('/fixture', overhead), 1)
+            stream = io.BytesIO()
+            writer = routine.BudgetWriter(stream, '/fixture', overhead)
+            self.assertEqual(writer.write(b'a'), 1)
+            fs.f_bavail -= 1
+            with self.assertRaises(ValueError):
+                writer.write(b'b')
+            self.assertEqual(stream.getvalue(), b'a')
+
+    def test_dump_and_pack_cannot_hide_a_previous_short_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            block = 4096
+            target = root/'database.dump'
+
+            def space(_):
+                written = target.stat().st_size
+                return SimpleNamespace(f_blocks=1000, f_bavail=102-(written+block-1)//block, f_frsize=block)
+
+            def write_dump(argv, stream, log, filesystem):
+                writer = routine.BudgetWriter(stream, filesystem)
+                writer.write(b'a')
+                writer.write(b'b'*block)
+
+            with (patch.object(routine.os, 'statvfs', side_effect=space),
+                  patch.object(routine, 'copy_dump', side_effect=write_dump)):
+                with self.assertRaisesRegex(ValueError, '90%'):
+                    routine.dump_database(['pg_dump'], [], root, None, root, routine.FULL_SCOPE)
+                self.assertEqual(target.stat().st_size, 1)
+            target = root/'archive.tar.gz'
+            with (patch.object(routine.os, 'statvfs', side_effect=space),
+                  patch.object(routine, 'regular_files', return_value={}),
+                  patch.object(routine.tarfile, 'open') as archive):
+                def write_archive(fileobj, **options):
+                    fileobj.write(b'a')
+                    fileobj.write(b'b'*block)
+                archive.side_effect = write_archive
+                with self.assertRaisesRegex(ValueError, '90%'):
+                    routine.pack_roots(target, [], filesystem=root)
+                self.assertEqual(target.stat().st_size, 1)
+
+    def test_short_stream_write_fails_closed(self):
+        stream = SimpleNamespace(write=lambda block: len(block)-1)
+        with self.assertRaisesRegex(OSError, 'Incomplete backup stream write'):
+            routine.BudgetWriter(stream, None).write(b'ab')
 
     @unittest.skipUnless(os.getuid()==0,'recovery evidence must be root-owned')
     def test_backup_evidence_requires_finalized_matching_point_and_cipher(self):
@@ -105,13 +173,13 @@ class OnlineInputs(unittest.TestCase):
             snapshot = '00000001-000000FF-1'
             retained = {'vehicles': {'rows': 2, 'sha256': 'a'*64}}
             with (patch.object(routine,'exported_snapshot',return_value=nullcontext(snapshot)) as export,
-                  patch.object(routine,'check_disk_budget',return_value=(1000,500)),
+                  patch.object(routine.os,'statvfs',return_value=SimpleNamespace(f_blocks=1000,f_bavail=500,f_frsize=1)),
                   patch.object(routine,'write_supplement',return_value=retained) as supplement,
                   patch.object(routine,'dump_options',return_value=['--exclude-table-data=public.external_catalog']),
                   patch.object(routine,'copy_dump') as dump):
                 self.assertEqual(routine.dump_database(['pg_dump'],psql,root,None,root,routine.SCOPE),retained)
                 export.assert_called_once_with(psql,None)
-                supplement.assert_called_once_with(psql,snapshot,root/'first-party.sql',None,max_bytes=199)
+                supplement.assert_called_once_with(psql,snapshot,root/'first-party.sql',None,max_bytes=399)
                 self.assertEqual(dump.call_args.args[0],[
                     'pg_dump','--snapshot='+snapshot,'--exclude-table-data=public.external_catalog'])
             (root/'database.dump').unlink()

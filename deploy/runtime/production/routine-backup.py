@@ -21,7 +21,8 @@ import subprocess
 import tarfile
 import time
 
-from backup_space import (OVERHEAD, check_disk_budget, projected_dump_bytes, recovery_point_bytes, recovery_samples)
+from backup_space import (OVERHEAD, backup_file_limit, check_disk_budget, projected_dump_bytes,
+                          recovery_point_bytes, recovery_samples)
 from catalog_operation_fence import before_backup_mutation
 from first_party_data import FULL_SCOPE, SCOPE, dump_options, measurement_sql, scope, write_supplement
 
@@ -324,14 +325,18 @@ def regular_files(roots, profile='controls', selected=None):
 
 
 class BudgetWriter:
-    def __init__(self, stream, filesystem):
+    def __init__(self, stream, filesystem, reserved=0):
         self.stream = stream
         self.filesystem = filesystem
+        self.reserved = reserved
 
     def write(self, block):
         if self.filesystem is not None:
-            check_disk_budget(self.filesystem, len(block))
-        return self.stream.write(block)
+            check_disk_budget(self.filesystem, self.reserved + len(block))
+        written = self.stream.write(block)
+        if written != len(block):
+            raise OSError('Incomplete backup stream write')
+        return written
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -398,21 +403,22 @@ def exported_snapshot(psql, log):
 
 
 def dump_database(command, psql, point, log, backup_root, backup_scope):
-    with (point/'database.dump').open('xb') as dump:
+    # The next statvfs check must see the previous write, including a short first block.
+    with (point/'database.dump').open('xb', buffering=0) as dump:
         if backup_scope != SCOPE:
             copy_dump([*command, *dump_options(backup_scope)], dump, log, backup_root)
             return None
         with exported_snapshot(psql, log) as snapshot:
-            total, used = check_disk_budget(backup_root)
-            cap = (7 * total - 10 * used - 1) // 10
+            cap = backup_file_limit(backup_root)
             retained = write_supplement(psql, snapshot, point/'first-party.sql', log, max_bytes=cap)
+            check_disk_budget(backup_root)
             copy_dump([*command, '--snapshot='+snapshot, *dump_options()], dump, log, backup_root)
             return retained
 
 
 def pack_roots(output, roots, profile='controls', selected=None, filesystem=None):
     files = regular_files(roots, profile, selected)
-    with output.open('xb') as stream:
+    with output.open('xb', buffering=0) as stream:
         with tarfile.open(fileobj=BudgetWriter(stream, filesystem), mode='w:gz', compresslevel=6) as archive:
             for name in sorted(files):
                 archive.add('/'+name, arcname=name, recursive=False)
@@ -587,8 +593,7 @@ def main():
         state['phase'] = 'encrypting'
         atomic_json(point/'routine.json', state)
         cipher = point/'recovery.cms'
-        total, used = check_disk_budget(backup_root, OVERHEAD)
-        cipher_limit = (7*total-10*(used+OVERHEAD)-1)//10
+        cipher_limit = backup_file_limit(backup_root, OVERHEAD)
 
         def constrain_cipher():
             resource.setrlimit(resource.RLIMIT_FSIZE, (cipher_limit, cipher_limit))
@@ -597,7 +602,7 @@ def main():
             '-aes-256-gcm', '-stream', '-out', str(cipher), str(config['certificate'])], stdin=subprocess.PIPE,
             stdout=log, stderr=log, preexec_fn=constrain_cipher)
         try:
-            with tarfile.open(fileobj=BudgetWriter(encryption.stdin,backup_root), mode='w|') as tar:
+            with tarfile.open(fileobj=BudgetWriter(encryption.stdin, backup_root, OVERHEAD), mode='w|') as tar:
                 for name in [*manifest['files'], 'manifest.json']:
                     tar.add(point/name, arcname=name, recursive=False)
             encryption.stdin.close()
@@ -615,6 +620,7 @@ def main():
             raise ValueError('Empty encrypted point')
         with cipher.open('rb') as persisted:
             os.fsync(persisted.fileno())
+        check_disk_budget(backup_root, OVERHEAD)
         state.update(complete=True, phase='encrypted', archiveValidation='checksums-and-dump-directory',
             restoreValidation='not-run', offsite='pending', format=2,
             plaintextRetention='temporary-for-one-time-restore' if args.retain_for_restore else 'remove-after-encryption',
