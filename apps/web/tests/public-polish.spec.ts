@@ -23,7 +23,13 @@ for (const locale of ['zh', 'en', 'ru']) {
     ]) {
       await page.goto(path);
       await expect(page.locator('main')).toBeVisible();
-      expect(await page.locator('main').innerText()).not.toMatch(governance);
+      let pageText = await page.locator('main').innerText();
+      if (path === '/zh/buy/') {
+        const clearance = '如有需要，我们可以帮你对接第三方清关公司，由其提供一站式清关服务。';
+        expect(pageText).toContain(clearance);
+        pageText = pageText.replace(clearance, '');
+      }
+      expect(pageText).not.toMatch(governance);
       for (const link of await page.locator('main [data-vehicle-contacts] a[href]').all()) {
         const text =
           new URL((await link.getAttribute('href'))!, page.url()).searchParams.get('text') ?? '';
