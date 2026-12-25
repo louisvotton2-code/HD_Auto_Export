@@ -2,7 +2,8 @@ import type { PublicVehicle, PublicVehicleInline } from '@hd/contracts/public';
 import type { CalculationInput, CountryCode, Powertrain } from '../index';
 import { Amount } from '../core/decimal';
 import { deriveRates, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
-import { convertTransactionPrice, getTajikTariffDefaults } from './defaults';
+import { getCountryByCode } from '../config/countries';
+import { convertTransactionPrice, DEFAULT_STEERING, getTajikTariffDefaults, KAZAKHSTAN_ESTIMATE_DEFAULTS } from './defaults';
 import { powerBasis } from './power-basis';
 import { vehicleManufactureFacts } from './manufacture-estimate';
 import { keepCountrySpecificFacts } from '../core/documented-facts';
@@ -11,7 +12,7 @@ import { keepCountrySpecificFacts } from '../core/documented-facts';
 export type VehicleEstimateDraft = Omit<CalculationInput, 'powertrain' | 'condition' | 'steering'> & {
   powertrain: Powertrain | '';
   condition: 'new' | 'used' | '';
-  steering: 'left' | 'right' | '';
+  steering: 'left' | 'right' | '' | undefined;
 };
 
 const supportedPowertrains = new Set(['petrol', 'diesel', 'hev', 'phev', 'erev', 'bev']);
@@ -46,6 +47,11 @@ function vehicleTransactionPrice(vehicle: VehicleEstimateSource) {
   return { price, currency } as const;
 }
 
+// A visible field can use the default without turning it into an explicit vehicle fact.
+function initialSteering(country: CountryCode) {
+  return getCountryByCode(country)?.needsSteering ? undefined : '';
+}
+
 export function createVehicleEstimateDraft(
   vehicle: VehicleEstimateSource,
   country: CountryCode,
@@ -69,7 +75,8 @@ export function createVehicleEstimateDraft(
     customsDate: date,
     freight: '',
     insurance: '',
-    steering: '',
+    steering: initialSteering(country),
+    ...(country === 'KZ' ? { kzEmissionClass: KAZAKHSTAN_ESTIMATE_DEFAULTS.kzEmissionClass } : {}),
     condition: facts.registrationStatus === 'never_registered'
       ? 'new'
       : facts.registrationStatus === 'registered' ? 'used' : '',
@@ -91,9 +98,12 @@ export function retargetVehicleEstimateDraft(
       ? published.price
       : convertTransactionPrice(published.price, published.currency, input.currency, rates);
   }
+  const enteringKazakhstan = country === 'KZ' && input.country !== country;
   return keepCountrySpecificFacts({
     ...getTajikTariffDefaults(country),
     ...input,
+    steering: input.country === country ? input.steering : input.steering || initialSteering(country),
+    ...(enteringKazakhstan ? KAZAKHSTAN_ESTIMATE_DEFAULTS : {}),
     ...(country === 'AL' ? { condition: vehicle.facts.registrationStatus === 'never_registered' ? 'new' as const : 'used' as const } : {}),
     price,
     country,
@@ -102,9 +112,13 @@ export function retargetVehicleEstimateDraft(
   });
 }
 
-/** No fallback facts are introduced here. Empty enum text remains missing to the existing core. */
+export function vehicleEstimateSteering(draft: VehicleEstimateDraft) {
+  return draft.steering ?? (getCountryByCode(draft.country)?.needsSteering ? DEFAULT_STEERING : '');
+}
+
+/** Empty enum text remains missing to the existing core. */
 export function vehicleEstimateInput(draft: VehicleEstimateDraft): CalculationInput {
-  return draft as CalculationInput;
+  return { ...draft, steering: vehicleEstimateSteering(draft) } as CalculationInput;
 }
 
 export function vehicleEstimateIdentity(vehicle: VehicleEstimateSource): string {

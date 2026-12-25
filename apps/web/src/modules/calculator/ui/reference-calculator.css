@@ -568,7 +568,8 @@
   color: #a32b2b;
 }
 
-.calculator-reference.calculator-simple .country-policy-notes > a,
+.calculator-reference.calculator-simple .policy-sources > summary,
+.calculator-reference.calculator-simple .policy-sources > a,
 .calculator-reference.calculator-simple .policy-reference-hint,
 .calculator-reference.calculator-simple .formula-precision-note {
   color: var(--calc-muted-ink);

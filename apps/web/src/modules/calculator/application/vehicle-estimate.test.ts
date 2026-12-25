@@ -112,10 +112,14 @@ describe('vehicle facts to import estimate', () => {
     expect(createVehicleEstimateDraft(vehicle, 'RU', date, rates).price).toBe('');
   });
 
-  it('requires GE steering and calculates UZ from production age regardless of registration', () => {
+  it.each(['GE', 'KZ', 'TM'] as const)('defaults %s estimates to left steering and preserves an explicit choice', (country) => {
+    const draft = createVehicleEstimateDraft(knownVehicle(), country, date, rates);
+    expect(vehicleEstimateInput(draft).steering).toBe('left');
+    expect(vehicleEstimateInput({ ...draft, steering: 'right' }).steering).toBe('right');
+  });
+
+  it('calculates UZ from production age regardless of registration', () => {
     const vehicle = makePublicVehicleFixture();
-    expect(calculateImportEstimate(vehicleEstimateInput(createVehicleEstimateDraft(vehicle, 'GE', date, rates))))
-      .toMatchObject({ status: 'incomplete', missingFields: expect.arrayContaining(['steering']) });
     const estimateUz = () => calculateImportEstimate(vehicleEstimateInput(createVehicleEstimateDraft(vehicle, 'UZ', date, rates)));
     const initial = estimateUz();
     expect(initial).toMatchObject({ status: 'reference', missingFields: [] });

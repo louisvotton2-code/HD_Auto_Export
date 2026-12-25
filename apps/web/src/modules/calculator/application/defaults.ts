@@ -8,6 +8,11 @@ import {
   type ExchangeRateSnapshot,
 } from '../infrastructure/exchange-rates';
 
+export const DEFAULT_STEERING = 'left';
+export const KAZAKHSTAN_ESTIMATE_DEFAULTS = {
+  kzEmissionClass: 'meets_class_5',
+} as const;
+
 // Ordinary China-origin HS 8703 tariff. See the Tajikistan source notes.
 export function getTajikTariffDefaults(country: CountryCode): Partial<Record<TajikTariffField, string>> {
   return country === 'TJ' ? { ...TAJIK_GENERAL_TARIFF } : {};
@@ -36,7 +41,7 @@ export function createDefaultInput(
     // No China freight quote is known; unknown costs must not silently become zero.
     freight: '',
     insurance: '',
-    steering: 'left',
+    steering: DEFAULT_STEERING,
     ...getTajikTariffDefaults(country),
     ...deriveRates(snapshot, country, 'USD'),
   };

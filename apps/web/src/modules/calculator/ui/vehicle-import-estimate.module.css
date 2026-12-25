@@ -9,7 +9,20 @@
 .field select{color-scheme:dark;white-space:normal}
 .field input:focus-visible,.field select:focus-visible{outline:2px solid #b67749;outline-offset:2px;background-color:#ffffff0c}
 .field input[aria-invalid=true]{border-color:#df7771}
-.priceRow{display:grid;grid-template-columns:minmax(0,1fr) 78px;gap:8px}
+.priceRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 78px;
+  align-items: end;
+  gap: 6px 8px;
+}
+.priceRow > .field {
+  display: contents;
+}
+.priceRow .field:first-child > * { grid-column: 1; }
+.priceRow .field:last-child > * { grid-column: 2; }
+.priceRow .field > label { grid-row: 1; }
+.priceRow .field > :is(input, select) { grid-row: 2; }
+.priceRow .field:first-child > small { grid-column: 1 / -1; }
 .note{font-size:10px;line-height:1.7;color:#999;margin:0;overflow-wrap:anywhere}
 .error{color:#f19b95;font-size:10px}
 .settings{border-top:1px solid #ffffff12;padding-top:12px;min-width:0}

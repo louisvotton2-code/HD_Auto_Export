@@ -40,7 +40,7 @@ export interface CalculationInput extends Partial<Record<TajikTariffField, strin
   kgCommodityCode?: '8703231983' | '8703231988' | '8703241091' | '8703241092' | '8703241098';
   kgRegistrationMarketValueKgs?: string;
   kgHybridRegistrationRelief?: 'eligible';
-  kzEmissionClass?: 'meets_class_5' | 'below_class_5';
+  kzEmissionClass?: 'meets_class_5' | 'below_class_5' | '';
   uzClassicRecyclingExemption?: 'approved';
   geChinaOriginPreference?: 'approved';
   gePriorScheduleEligible?: 'approved';

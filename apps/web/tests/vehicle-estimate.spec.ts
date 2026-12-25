@@ -181,6 +181,8 @@ test('unknown choices stay empty through the explicit seed, storage and reload',
   const budget = page.getByTestId('vehicle-import-estimate');
   await chooseVehicleDestination(budget, 'GE');
   await budget.locator('[name="powertrain"]').selectOption('');
+  await expect(budget.locator('[name="steering"]')).toHaveValue('left');
+  await budget.locator('[name="steering"]').selectOption('');
   await expect(budget.locator('[name="steering"]')).toHaveValue('');
   await budget.getByTestId('vehicle-full-calculator').click();
   await expect(page).toHaveURL(/\/en\/calculator\/georgia\/$/);

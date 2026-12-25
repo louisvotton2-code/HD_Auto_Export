@@ -27,14 +27,25 @@ export function CountryPolicyNotes({ input }: { input: CalculationInput }) {
         ))}
       </ul>
       <p className="policy-reference-hint">{t('referenceHint')}</p>
-      {sources.length ? <ul aria-label={t('officialSources')}>
-        {sources.map(({ name, url }) => <li key={url}><a href={url} target="_blank" rel="noreferrer">
-          {t('officialSource', { name })}<Icon name="diagonal" size={11} />
-        </a></li>)}
-      </ul> : <a href={getCountryReferenceUrl(input.country)} target="_blank" rel="noreferrer">
-        {t('source', { date: '2026-11-23' })}
-        <Icon name="diagonal" size={11} />
-      </a>}
+      <details className="policy-sources" key={input.country}>
+        <summary>{t('officialSources')}</summary>
+        {sources.length > 0 ? (
+          <ul aria-label={t('officialSources')}>
+            {sources.map(({ name, url }) => (
+              <li key={url}>
+                <a href={url} target="_blank" rel="noreferrer">
+                  {t('officialSource', { name })}<Icon name="diagonal" size={11} />
+                </a>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <a href={getCountryReferenceUrl(input.country)} target="_blank" rel="noreferrer">
+            {t('source', { date: '2026-11-23' })}
+            <Icon name="diagonal" size={11} />
+          </a>
+        )}
+      </details>
     </section>
   );
 }

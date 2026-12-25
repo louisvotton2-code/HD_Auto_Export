@@ -24,10 +24,12 @@ export function DocumentedCalculatorFields({ input, errors, fieldClass, onChange
       <label htmlFor={id}>{t(field)}</label>
       <select id={id} name={field} value={input[field] ?? ''}
         aria-invalid={Boolean(errors[field])}
-        onChange={event => onChange(field, event.target.value || undefined)}>
+        aria-describedby={field === 'kzEmissionClass' ? `${id}-hint` : undefined}
+        onChange={event => onChange(field, field === 'kzEmissionClass' ? event.target.value : event.target.value || undefined)}>
         <option value="">{t('unconfirmed')}</option>
         {options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
+      {field === 'kzEmissionClass' && <small id={`${id}-hint`}>{t('kzEmissionEstimateHint')}</small>}
     </div>;
   }
 
