@@ -22,7 +22,7 @@ import { calculateEstimateForManufactureDate } from '../application/manufacture-
 import { manufactureRangeCopy } from '../application/manufacture-range-copy';
 import {
   createVehicleEstimateDraft, retargetVehicleEstimateDraft, vehicleEstimateIdentity, vehicleEstimateInput,
-  vehicleEstimateMissingLabel, vehicleEstimatePower, type VehicleEstimateDraft, type VehicleEstimateSource,
+  vehicleEstimateMissingLabel, vehicleEstimatePower, vehicleEstimateSteering, type VehicleEstimateDraft, type VehicleEstimateSource,
 } from '../application/vehicle-estimate';
 import { vehicleEstimateCopy } from '../application/vehicle-estimate-copy';
 import { deriveRates, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
@@ -181,7 +181,8 @@ export function VehicleImportEstimate({ vehicle, locale, initialDate, initialRat
     const id = `${prefix}-${key}`;
     return <div className={styles.field}>
       <label htmlFor={id}>{label}</label>
-      <select id={id} name={key} value={input[key]} onChange={(event) => update(key, event.target.value as never)}>
+      <select id={id} name={key} value={key === 'steering' ? vehicleEstimateSteering(input) : input[key]}
+        onChange={(event) => update(key, event.target.value as never)}>
         {children}
       </select>
     </div>;

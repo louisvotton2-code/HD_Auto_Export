@@ -425,14 +425,21 @@
   line-height: 1.8;
   margin-top: 13px;
 }
-.country-policy-notes > a {
+.policy-sources > summary {
+  width: fit-content;
+  padding-block: 9px;
+  color: #a79b7c;
+  font-size: 11px;
+  line-height: 1.7;
+  cursor: pointer;
+}
+.policy-sources > a {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   color: #a79b7c;
   font-size: 10px;
   line-height: 1.7;
-  margin-top: 7px;
 }
 .calculator-simple .total-block {
   margin-top: 14px;

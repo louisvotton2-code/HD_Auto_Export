@@ -39,6 +39,7 @@ test('Tajikistan prefills editable fuel tariff references and retains an overrid
   await expect(page.locator('#tjExciseMinimum')).toHaveValue('0.20');
   await expect(page.getByLabel('海关计税价值', { exact: true })).toHaveValue('25000');
   await expect(page.locator('#freight, #insurance')).toHaveCount(0);
+  await page.getByTestId('country-policy-notes').locator('summary').click();
   await expect(page.getByRole('link', { name: '官方来源 · № 470' })).toHaveAttribute('href', 'https://mmih.tj/search/DownloadFile?filepath=149344');
   await expect(page.getByRole('link', { name: '官方来源 · № 335' })).toHaveAttribute('href', 'https://mmih.adlia.tj/Search/DocumentView?DocumentId=169398');
   await page.getByLabel('海关计税价值', { exact: true }).fill('20000');
@@ -58,6 +59,18 @@ test('Turkmenistan shows an ordinary amount and withholds a total for a restrict
   await expect(page.getByTestId('total')).toContainText('TMT');
   await expect(page.getByTestId('total-usd')).toContainText('USD');
   await expect(page.locator('#freight')).toHaveCount(0);
+  const policyNotes = page.getByTestId('country-policy-notes');
+  const sources = policyNotes.locator('details');
+  const summary = sources.locator('summary');
+  const duties = sources.locator('a[href="https://www.customs.gov.tm/index.php/ru/customs-info/customs-fees/duties"]');
+  await expect(policyNotes.locator('[data-policy-note]').first()).toBeVisible();
+  await expect(summary).toHaveText('官方来源');
+  await expect(sources).not.toHaveAttribute('open');
+  await expect(duties).toBeHidden();
+  await summary.click();
+  await expect(duties).toBeVisible();
+  await summary.press('Enter');
+  await expect(duties).toBeHidden();
   await fillNumericDate(page.locator('main'), 'manufactureDate', '2021-01');
   await expect(page.getByTestId('total')).toHaveCount(0);
   await expect(page.locator('#calculation-result')).toContainText('5 个日历年');
@@ -133,6 +146,7 @@ test('Tajikistan uses only the production year published on vehicle detail', asy
 test('Belarus reproduces the official age bands and adds local fees', async ({ page }) => {
   await page.goto('/zh/calculator/belarus/');
   await expect(page.getByRole('heading', { level: 1 })).toContainText('白俄罗斯');
+  await page.getByTestId('country-policy-notes').locator('summary').click();
   await expect(page.getByRole('link', { name: '官方来源 · customs.gov.by' })).toHaveAttribute('href', 'https://www.customs.gov.by/calc/');
   await expect(page.locator('[name="manufactureDateDay"]')).toHaveCount(0);
   await fillNumericDate(page, 'customsDate', '2026-11-15');

@@ -18,7 +18,7 @@ import { NumericDateInput } from './numeric-date-input';
 import { useValueHighlight } from '@/shared/ui/interaction-motion';
 import { countries, type CountryRecord } from '../config/countries';
 import { type CalculationInput, type CalculationResult, type Powertrain } from '../index';
-import { convertTransactionPrice, getTajikTariffDefaults } from '../application/defaults';
+import { convertTransactionPrice, getTajikTariffDefaults, KAZAKHSTAN_ESTIMATE_DEFAULTS } from '../application/defaults';
 import { getClearanceDate, visitYearForDefault } from '../application/current-date';
 import { readStoredEstimateRates, readVehicleEstimateFragment } from '../application/estimate-seed';
 import { calculateEstimateForManufactureDate } from '../application/manufacture-range';
@@ -120,6 +120,7 @@ export function CalculatorPage({
     setCustomsDateEdited(Boolean(fragment ? fragment.seed.customsDateEdited : restored.customsDateEdited));
     setInput(fragment ? {
       ...getTajikTariffDefaults(country.code),
+      ...(country.code === 'KZ' ? KAZAKHSTAN_ESTIMATE_DEFAULTS : {}),
       ...vehicleEstimateInput(fragment.seed.input),
       customsDate: fragment.seed.customsDateEdited ? fragment.seed.input.customsDate : visitDate,
     } : restored.input);

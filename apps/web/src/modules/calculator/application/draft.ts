@@ -2,7 +2,7 @@ import type { CountryRecord } from '../config/countries';
 import type { CalculationInput, Powertrain } from '../core/types';
 import { TAJIK_TARIFF_FIELDS } from '../core/tajik-input';
 import { deriveRates, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
-import { convertTransactionPrice, createDefaultInput } from './defaults';
+import { convertTransactionPrice, createDefaultInput, KAZAKHSTAN_ESTIMATE_DEFAULTS } from './defaults';
 import { documentedFields, invalidDocumentedFields } from '../core/documented-facts';
 import { parseCustomsDate } from '../core/dates';
 import { powerBasis } from './power-basis';
@@ -33,7 +33,11 @@ export function createCalculatorFormInput(country: CountryRecord, date: string, 
   const defaults = createDefaultInput(country.code, date, rates);
   // Standalone examples have admissible sample dates. Vehicle-detail seeds keep unknown dates blank.
   if (country.code === 'TM') return defaults;
-  if (country.code === 'KZ') return { ...defaults, manufactureDate: `${Number(date.slice(0, 4)) - 3}-01` };
+  if (country.code === 'KZ') return {
+    ...defaults,
+    ...KAZAKHSTAN_ESTIMATE_DEFAULTS,
+    manufactureDate: `${Number(date.slice(0, 4)) - 3}-01`,
+  };
   if (country.code === 'TJ') return { ...defaults, manufactureDate: `${date.slice(0, 4)}-01` };
   return { ...defaults, manufactureDate: '' };
 }
@@ -106,7 +110,8 @@ export function restoreCalculatorDraft(
       next.importerType = draft.importerType;
     // Current UI drafts can explicitly leave missing vehicle facts unselected.
     // The core's required-field validation accepts empty text; do not invent a fact on refresh.
-    if (draft.steering === 'left' || draft.steering === 'right' || current && draft.steering === '')
+    if (draft.steering === 'left' || draft.steering === 'right'
+      || (current && draft.steering === '' && (!country.needsSteering || draft.country === country.code)))
       next.steering = draft.steering as CalculationInput['steering'];
     if (draft.condition === 'new' || draft.condition === 'used' || current && draft.condition === '')
       next.condition = draft.condition as CalculationInput['condition'];

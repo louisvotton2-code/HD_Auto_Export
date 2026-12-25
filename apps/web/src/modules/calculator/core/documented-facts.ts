@@ -17,7 +17,7 @@ const checks = {
   kgCommodityCode: s => ['8703231983', '8703231988', '8703241091', '8703241092', '8703241098'].includes(s),
   kgRegistrationMarketValueKgs: positiveLocalValue,
   kgHybridRegistrationRelief: s => s === 'eligible',
-  kzEmissionClass: s => s === 'meets_class_5' || s === 'below_class_5',
+  kzEmissionClass: s => s === 'meets_class_5' || s === 'below_class_5' || s === '',
   uzClassicRecyclingExemption: s => s === 'approved',
   geChinaOriginPreference: s => s === 'approved',
   gePriorScheduleEligible: s => s === 'approved',

@@ -2,7 +2,7 @@ import { documentedFields, invalidDocumentedFields } from '../core/documented-fa
 import { powerBasis } from './power-basis';
 import { getCountryByCode } from '../config/countries';
 import { CALCULATOR_POWERTRAINS, isEnginePowerPrefill, retiredDocumentaryFields } from './draft';
-import type { VehicleEstimateDraft } from './vehicle-estimate';
+import { vehicleEstimateSteering, type VehicleEstimateDraft } from './vehicle-estimate';
 import { CENTRAL_ASIA_EXCHANGE_CURRENCIES, EXCHANGE_CURRENCIES, LEGACY_EXCHANGE_CURRENCIES, REFERENCE_FX_SNAPSHOT, type ExchangeRateSnapshot } from '../infrastructure/exchange-rates';
 import { parseCustomsDate, parseManufactureMonth } from '../core/dates';
 import { TAJIK_TARIFF_FIELDS } from '../core/tajik-input';
@@ -126,7 +126,7 @@ export function parseVehicleEstimateSeed(value: unknown): VehicleEstimateSeed | 
 }
 
 export function createVehicleEstimateFragment(seed: VehicleEstimateSeed): string | null {
-  const input = { ...seed.input };
+  const input = { ...seed.input, steering: vehicleEstimateSteering(seed.input) };
   // Local state can retain edits for a return to TJ. Do not export them to another route.
   if (input.country !== 'TJ') for (const field of TAJIK_TARIFF_FIELDS) delete input[field];
   const parsed = parseVehicleEstimateSeed({ ...seed, input });

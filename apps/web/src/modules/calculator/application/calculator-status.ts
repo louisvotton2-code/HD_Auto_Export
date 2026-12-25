@@ -21,7 +21,6 @@ const reasons: Record<string, string> = {
   kz_steering_limit: 'kz_steering_limit',
   kg_commodity_code_review: 'kg_commodity_code_review',
   kg_company_age_review: 'kg_company_age_review',
-  kg_personal_fee_review: 'kg_personal_fee_review',
   uz_age_boundary: 'uz_age_boundary',
   uz_classification_review: 'uz_classification_review',
   uz_classic_age_review: 'uz_classic_age_review',

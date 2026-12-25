@@ -7,7 +7,7 @@ import type {
   ReferencePolicyResult,
 } from '../../core/types';
 
-export const KG_REFERENCE_VERSION = 'kg-2026.12.08';
+export const KG_REFERENCE_VERSION = 'kg-2026.12.08-v2';
 export const KG_REFERENCE_SOURCE = 'https://docs.eaeunion.org/documents/317/8824/';
 
 // EAEU Common Customs Tariff, group 87. Off-road status cannot be inferred from displacement.
@@ -124,8 +124,6 @@ export function calculateKgReference(facts: ReferencePolicyFacts): ReferencePoli
     },
   });
 
-  // Decree 444 ties the replacement individual fee to the EAEU protocol entering force.
-  const personalFeeNeedsReview = personal && input.customsDate >= '2027-01-01';
   const registrationValue = input.kgRegistrationMarketValueKgs;
   const registrationEligibilityKnown = !hybrid || input.kgHybridRegistrationRelief === 'eligible';
   let registration: ReferencePolicyResult['additionalCosts'] = [];
@@ -159,7 +157,6 @@ export function calculateKgReference(facts: ReferencePolicyFacts): ReferencePoli
     method: { key: 'KG.companyProcessing', params: { value: valueKgs.toFixed() } },
   };
   return {
-    ...(personalFeeNeedsReview ? { reason: 'kg_personal_fee_review' } : {}),
     assumptions: [
       ...(electric ? ['kg_electric_standard_duty'] : []),
       ...(personal && registration.length === 0 ? ['kg_registration_assessment_missing'] : []),
@@ -182,7 +179,7 @@ export function calculateKgReference(facts: ReferencePolicyFacts): ReferencePoli
           },
         },
       ),
-      ...(personalFeeNeedsReview ? [] : [processing]),
+      processing,
     ],
     additionalCosts: registration,
   };

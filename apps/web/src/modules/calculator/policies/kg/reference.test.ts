@@ -88,12 +88,15 @@ describe('KG independently implemented reference snapshot', () => {
     expect(quote({ powertrain: 'erev', kgRegistrationMarketValueKgs }).additionalCosts).toEqual([]);
   });
 
-  it('omits the uncertain individual clearance fee from January 2027', () => {
-    expect(amount(quote({ customsDate: '2026-12-31' }), 'customsFee')).toBeDefined();
-    const january = quote({ customsDate: '2027-01-01' });
-    expect(january.reason).toBe('kg_personal_fee_review');
-    expect(amount(january, 'duty')).toBeDefined();
-    expect(amount(january, 'customsFee')).toBeUndefined();
+  it('continues estimating the 0.4% individual clearance fee across the 2027 boundary', () => {
+    const changes = { price: '10000', transactionRate: '87', euroRate: '100' };
+    const december = quote({ ...changes, customsDate: '2026-12-31' });
+    const january = quote({ ...changes, customsDate: '2027-01-01' }, 6);
+    expect(january.reason).toBeUndefined();
+    expect(amount(december, 'customsFee')).toBe('3480.00');
+    expect(amount(january, 'customsFee')).toBe('3480.00');
+    expect(total(january)).toBe(total(december));
+    expect(total(january)).toBe('962520.00');
     expect(amount(quote({ customsDate: '2027-01-01', importerType: 'company' }), 'customsFee')).toBeDefined();
   });
   it.each([['100000', '500.00'], ['62500001', '250000.00']])('bounds the commercial fee for KGS %s', (price, fee) => {
