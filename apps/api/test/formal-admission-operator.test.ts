@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import test from 'node:test';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {admitFormalListing,permitFullSyncAdmission} from '../src/external/formal-admission.js';
 import {AdmissionChangeRequest,changeAdmissionLimit,inspectAdmissionChange,validateAdmissionApproval} from '../src/external/full-sync/admission-operations.js';
+import {admissionReplayStatus,inspectAdmissionReplay,prepareAdmissionReplay} from '../src/external/full-sync/admission-replay.js';
+import {FullSyncWorker} from '../src/external/full-sync/engine.js';
+import {FullSyncError,type Locale} from '../src/external/full-sync/types.js';
+import type {FullSyncClient} from '../src/external/full-sync/client.js';
+import {reserveBulkQuota} from '../src/external/full-sync/quota.js';
 
 test('operator binds native evidence, preserves both cursors and retrieves committed operations',async()=>{
  const address=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
@@ -131,6 +136,122 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   assert.equal((await db.pool.query("SELECT 1 FROM external_formal_expansion_admissions WHERE reservation_id=$1 AND event_id=778",[next.id])).rowCount,1);
   assert.equal(AdmissionChangeRequest.safeParse({...undo,rollbackOf:next.id,expectedAdmitted:1_000_001}).success,false);
   await assert.rejects(changeAdmissionLimit(db,{...undo,id:randomUUID(),rollbackOf:next.id},'admission-admin',unexpectedProof),/SYNC_ADMISSION_BASIS_CHANGED/);
+  // A fresh 105w native decision and a same-day synthetic account, after the
+  // reservation. Exercise the real worker queue and 0055 admission triggers.
+  const accountAt=new Date();
+  const account={plan:'business',product:'chinacarapi',sources:['che168'],dailyLimit:null,remainingToday:20000};
+  const capacity={...current,targetRows:1050000};
+  await db.pool.query(`UPDATE external_full_sync SET account=$1,account_checked_at=$2,capacity_estimate=$3,
+    received_events=1,applied_events=1 WHERE id=1`,[account,accountAt,capacity]);
+  await db.pool.query(`UPDATE external_full_events SET applied_at=now() WHERE event_id=778;
+    INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash,
+      applied_at,error_code,source_type,public_outcome,was_public,received_at)
+    SELECT n,'che168',n::text,'upsert',clock_timestamp(),'[]','fixture',now(),'SYNC_LISTING_LIMIT','new','not_public',false,
+      CASE WHEN n<2900 THEN TIMESTAMPTZ '2026-12-28 04:14:47.468381+00' ELSE TIMESTAMPTZ '2026-12-28 08:23:30.268178+00' END
+    FROM generate_series(1001,5496) n`);
+  const actor={id:'admission-admin',requestId:'replay-audit'};
+  const ids=Array.from({length:4496},(_,i)=>String(i+1001));
+  const plan={id:randomUUID(),snapshotId,csvSha256,expectedAdmitted:1000001,expectedLimit:1050000,targetRows:1050000,
+    capacityReceipt:'c'.repeat(64),eventIds:ids};
+  const approval={workerFence:'7',expiresAt:Date.now()+60000,heavyWorkPausePercent:80 as const,projectedPeakPausePercent:90 as const,
+    audited:{nativeEvidenceHash:sourceEvidenceHash,accountAt:accountAt.getTime(),verifiedRemaining:20000,required:ids.length*3,projectedPeakBytes:86}};
+  const inspect=()=>inspectAdmissionReplay(db,plan);
+  await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=1 WHERE id=1');
+  await assert.rejects(inspect(),/SYNC_REPLAY_AUDIT_REQUIRED/);
+  await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=2 WHERE id=1');
+  const start=performance.now();
+  assert.deepEqual((await inspect()).csv,{basis:'audited-delta',rows:2,reservationId:next.id,highWater:'777'});
+  console.info('audited 4496 point checks ms',Math.round(performance.now()-start));
+  await assert.rejects(inspectAdmissionReplay(db,{...plan,eventIds:['778']}),/SYNC_REPLAY_INELIGIBLE/);
+  await db.pool.query("UPDATE external_full_events SET received_at='2026-12-28 06:09:09.285272+00' WHERE event_id=1001");
+  await assert.rejects(inspectAdmissionReplay(db,{...plan,eventIds:['1001']}),/SYNC_REPLAY_INELIGIBLE/);
+  await db.pool.query("UPDATE external_full_events SET received_at='2026-12-28 04:14:47.468381+00' WHERE event_id=1001");
+  await assert.rejects(prepareAdmissionReplay(db,actor,plan),/SYNC_REPLAY_CAPACITY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":null}'::jsonb WHERE id=1");
+  await assert.rejects(prepareAdmissionReplay(db,actor,plan,approval),/SYNC_REPLAY_QUOTA_UNVERIFIED/);
+  const {verifiedRemaining,...replayProof}=approval.audited;
+  const confirmed={...approval,audited:{...replayProof,basis:'account-holder-business-no-daily-limit' as const,reference:'INV-1228' as const}};
+  await db.pool.query("UPDATE external_full_sync SET account=account||'{\"dailyLimit\":13487}'::jsonb WHERE id=1");
+  await assert.rejects(prepareAdmissionReplay(db,actor,plan,confirmed),/SYNC_REPLAY_QUOTA_UNVERIFIED/);
+  await db.pool.query("UPDATE external_full_sync SET account=account||'{\"dailyLimit\":null,\"plan\":\"trial\"}'::jsonb WHERE id=1");
+  await assert.rejects(prepareAdmissionReplay(db,actor,plan,confirmed),/SYNC_REPLAY_QUOTA_UNVERIFIED/);
+  await db.pool.query("UPDATE external_full_sync SET account=account||'{\"plan\":\"business\"}'::jsonb WHERE id=1");
+  const prepared=await prepareAdmissionReplay(db,actor,plan,confirmed);
+  assert.equal(prepared.coverage.quotaBasis,confirmed.audited.basis);
+  assert.deepEqual(prepared.items,{pending:4496});
+  assert.equal(prepared.coverage.sequence,undefined);
+  assert.deepEqual(await prepareAdmissionReplay(db,actor,plan,confirmed),prepared);
+  const calls=new Set<string>();
+  let interrupt=false;
+  const client={async *bulk(source:'che168',requested:string[],locale:Locale,options:{splitOnFailure:boolean}){
+    assert.equal(options.splitOnFailure,requested.every(id=>id==='10265'));
+    await reserveBulkQuota(db,requested.length,source);
+    for(const id of requested){
+      assert.equal(calls.has(id+locale),false);
+      calls.add(id+locale);
+    }
+    if(interrupt)throw new FullSyncError('SYNC_TIMEOUT');
+    const results=requested.map(id=>({source,id,status:'active',hasInspectionReport:false}));
+    const body=JSON.stringify({results,notFound:[]});
+    yield {results,notFound:[],rawResponse:{hash:createHash('sha256').update(body).digest('hex'),body}};
+  }} as unknown as FullSyncClient;
+  const worker=new FullSyncWorker(db,client,'/fixture',async()=>{});
+  // The fixture uses a synthetic native receipt. No external client,
+  // filesystem or provider is involved in the test.
+  worker.heavy=async()=>{};
+  const status=()=>admissionReplayStatus(db,plan.id);
+  const turn=async()=>{
+    await db.pool.query('UPDATE external_full_sync SET detail_turn=2 WHERE id=1');
+    return worker.details();
+  };
+  assert.equal(await worker.acquire(),true);
+  try{
+    assert.equal(await worker.replayAdmissions(),25);
+    assert.equal(await worker.replayAdmissions(),0);
+    assert.deepEqual((await status()).items,{pending:4471,scheduled:25});
+    await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash,
+      applied_at,source_type,public_outcome,was_public)
+      VALUES(6000,'che168','1026','withdraw',now(),'[]','fixture',now(),'removed','not_public',false)`);
+    for(let i=0;i<4;i++)await turn();
+    assert.equal(calls.size,75);
+    assert.deepEqual((await status()).items,{pending:4471,verified_active:25});
+    await db.pool.query('UPDATE external_full_sync SET received_events=2 WHERE id=1');
+    assert.equal(await worker.replayAdmissions(),0);
+    assert.equal((await status()).coverage.cursor,25);
+    await db.pool.query('UPDATE external_full_sync SET received_events=1 WHERE id=1');
+    assert.equal((await db.pool.query("SELECT count(*)::int AS n FROM external_formal_expansion_admissions WHERE replay_id=$1 AND basis='replay'",[plan.id])).rows[0].n,25);
+    await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":75}'::jsonb WHERE id=1");
+    assert.equal(await worker.replayAdmissions(),0);
+    await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":null}'::jsonb WHERE id=1");
+    assert.equal(await worker.replayAdmissions(),24);
+    assert.deepEqual((await status()).items,{pending:4446,scheduled:24,verified_active:25,superseded:1});
+    interrupt=true;
+    await assert.rejects(turn(),/SYNC_TIMEOUT/);
+    assert.equal(calls.size,83);
+    await worker.close();
+    assert.equal(await worker.acquire(),true);
+    assert.equal(await worker.replayAdmissions(),0);
+    await turn();
+    assert.equal(calls.size,83);
+    assert.deepEqual((await status()).items,{pending:4446,scheduled:16,send_unconfirmed:8,verified_active:25,superseded:1});
+    assert.ok([...calls].every(key=>!key.startsWith('1026')));
+    // A mixed maintenance page must still advance an ordinary low-priority job.
+    await db.transaction(async tx=>{
+      await tx.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash)
+        VALUES(6001,'che168','10265','upsert',now(),'[]','fixture')`);
+      await permitFullSyncAdmission(tx,{basis:'incremental',eventId:'6001'});
+      assert.equal(await admitFormalListing(tx,'che168','10265'),true);
+      await tx.query('UPDATE external_full_events SET applied_at=now() WHERE event_id=6001');
+    });
+    await db.pool.query(`INSERT INTO external_full_members(source,external_id,canonical_id) VALUES('che168','10265','fixture');
+      INSERT INTO external_full_work(source,external_id,kind,generation,priority) VALUES('che168','10265','detail',1,10);
+      UPDATE external_full_sync SET detail_turn=12 WHERE id=1`);
+    interrupt=false;
+    assert.equal(await worker.details(),1);
+    assert.equal(calls.size,86);
+    assert.ok(calls.has('10265ru'));
+    assert.equal((await status()).items.send_unconfirmed,8);
+  }finally{await worker.close();}
  }finally{
   await db.close();
   if(created)await maintenance.pool.query(`DROP DATABASE "${database}" WITH (FORCE)`);

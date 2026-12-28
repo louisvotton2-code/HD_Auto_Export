@@ -87,3 +87,38 @@ test('split replay proof requires a physical reading and binds the independent f
   assert.throws(()=>approval({...split,...changed}),invalid);
  }
 });
+
+test('only dedicated audited receipts can authorize one full sequence, never an old 25-item grant',()=>{
+ const ids=Array.from({length:4496},(_,i)=>String(i+1001));
+ const scope={...basis,expectedAdmitted:1000000,expectedLimit:1050000,targetRows:1050000};
+ const bound={...scope,eventCount:ids.length,eventSetSha256:sha(JSON.stringify(ids.slice().sort()))};
+ const estimate={...forecast,batch:bound,kind:'replay-audited-delta-capacity-v1',nativeEvidenceHash:'b'.repeat(64),
+  heavyWorkPausePercent:80,projectedPeakPausePercent:90,currentUsedBytes:76,estimatedPeakBytes:85,
+  quota:{...forecast.quota,requiredInitialDetailIds:13488,operatorApprovedRetryIds:0,verifiedRemainingDetailIds:13488}};
+ const verify=(changes:Record<string,unknown>={},kind='replay-audited-delta-checked-v1')=>{
+  const raw=JSON.stringify({...estimate,...changes})+'\n';
+  const proof={kind,release,batch:bound,prospectiveReceiptSha256:sha(raw),checkedAt:'2026-11-23T12:59:50Z'};
+  return validateReplayApproval({...scope,eventIds:ids,capacityReceipt:sha(raw)},release,raw,JSON.stringify(proof),now,80,90);
+ };
+ assert.equal(verify().audited?.required,13488);
+ const holder={basis:'account-holder-business-no-daily-limit',reference:'INV-1228',
+  requiredInitialDetailIds:13488,operatorApprovedRetryIds:0,accountCheckedAt:forecast.quota.accountCheckedAt};
+ assert.deepEqual(verify({quota:holder}).audited,{
+  nativeEvidenceHash:estimate.nativeEvidenceHash,accountAt:Date.parse(holder.accountCheckedAt),
+  basis:holder.basis,reference:holder.reference,required:13488,projectedPeakBytes:85,
+ });
+ for(const quota of [{...holder,reference:'other'}, {...holder,basis:undefined},
+  {...holder,operatorApprovedRetryIds:1}, {...holder,verifiedRemainingDetailIds:13488}]){
+  assert.throws(()=>verify({quota}),{code:'SYNC_REPLAY_APPROVAL_INVALID'});
+ }
+ const legacy=receipts();
+ const raw=JSON.stringify({...forecast,quota:{...holder,requiredInitialDetailIds:6}});
+ assert.throws(()=>validateReplayApproval({...legacy.plan,capacityReceipt:sha(raw)},release,raw,
+  JSON.stringify({...legacy.proof,prospectiveReceiptSha256:sha(raw)}),now),{code:'SYNC_REPLAY_APPROVAL_INVALID'});
+ for(const changes of [{kind:forecast.kind},{nativeEvidenceHash:undefined},{currentUsedBytes:80},
+  {estimatedPeakBytes:90},{quota:{...estimate.quota,verifiedRemainingDetailIds:13487}},
+  {batch:{...bound,eventCount:25}}]){
+  assert.throws(()=>verify(changes),{code:'SYNC_REPLAY_APPROVAL_INVALID'});
+ }
+ assert.throws(()=>verify({},'replay-prewrite-checked-v1'),{code:'SYNC_REPLAY_APPROVAL_INVALID'});
+});
