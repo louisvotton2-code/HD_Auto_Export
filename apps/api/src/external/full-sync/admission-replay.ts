@@ -10,12 +10,12 @@ import {FullSyncError, type Actor, type Source} from './types.js';
 
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
 const eventId=z.string().regex(/^[1-9][0-9]{0,29}$/);
-const capacityRows=z.number().int().min(DEFAULT_FORMAL_LISTING_LIMIT).max(1_000_000);
+const capacityRows=z.number().int().min(DEFAULT_FORMAL_LISTING_LIMIT).max(1_050_000);
 export const AdmissionReplayRequest=z.strictObject({
   id:z.uuid(),snapshotId:z.uuid(),csvSha256:digest,capacityReceipt:digest,
-  expectedAdmitted:z.number().int().nonnegative().max(1_000_000),expectedLimit:capacityRows,targetRows:capacityRows,
+  expectedAdmitted:z.number().int().nonnegative().max(1_050_000),expectedLimit:capacityRows,targetRows:capacityRows,
   eventIds:z.array(eventId).min(1).max(500).refine(ids=>new Set(ids).size===ids.length),
-});
+}).refine(input=>input.targetRows<=1_000_000||input.targetRows===1_050_000&&input.expectedLimit===input.targetRows);
 export type AdmissionReplayRequest=z.infer<typeof AdmissionReplayRequest>;
 type Snapshot={id:string;sha256:string;rows:number;active:boolean;target:number};
 export type ReplayEvent={event_id:string;source:Source;external_id:string;business_at:Date;operation:'upsert'|'relist'};
@@ -139,6 +139,9 @@ async function replayBasis(tx:PoolClient,input:AdmissionReplayRequest,admission:
   if(events.length!==input.eventIds.length)throw new FullSyncError('SYNC_REPLAY_INELIGIBLE');
   const targetRows=Math.max(admission.ceiling,admission.admitted+events.length);
   if(targetRows!==input.targetRows)throw new FullSyncError('SYNC_REPLAY_TARGET_MISMATCH');
+  if(targetRows>admission.ceiling&&(await tx.query(
+    'SELECT 1 FROM external_formal_expansion_operations WHERE rollback_of IS NULL AND closed_at IS NULL')).rowCount)
+   throw new FullSyncError('SYNC_REPLAY_TARGET_MISMATCH');
   return {snapshotId:snapshot.id,csvSha256:snapshot.sha256,csv,admitted:admission.admitted,
     priorLimit:admission.ceiling,deltaOnly:events.length,targetRows};
 }

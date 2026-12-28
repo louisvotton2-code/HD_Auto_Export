@@ -234,6 +234,19 @@ class StaffCatalogRestoreAcl(unittest.TestCase):
         self.assertIn("has_function_privilege(restricted,predecessor_function,'EXECUTE')", sql)
 
 
+    def test_recovery_sql_binds_exact_formal_admission_successor(self):
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        for name in ('0055_external_formal_expansion_operations.sql', '0071_formal_delta_admission.sql'):
+            migration = (restore.HERE.parents[2]/'apps/api/migrations'/name).read_bytes()
+            self.assertIn(hashlib.sha256(migration).hexdigest(), sql)
+            source, = re.findall(rb'CREATE (?:OR REPLACE )?FUNCTION public\.change_external_formal_expansion\(.*?AS \$\$(.*?)\$\$;',
+                                 migration, re.DOTALL)
+            self.assertIn(hashlib.sha256(source).hexdigest(), sql)
+        self.assertIn('created_at=admission_migration AND hash IS NOT DISTINCT FROM admission_hash', sql)
+        self.assertIn('REVOKE ALL ON FUNCTION public.change_external_formal_expansion(', sql)
+        self.assertIn("has_function_privilege(restricted,admission_function,'EXECUTE')", sql)
+
+
 class FirstPartyPixelSettings(unittest.TestCase):
     def test_supplier_settings_are_staged_and_staff_settings_remain_in_the_dump(self):
         options = data.dump_options()

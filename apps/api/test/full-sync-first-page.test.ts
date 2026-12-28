@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/index.js';
 import { migrateDatabase } from '../src/db/migrate.js';
 import {
-  che168NewDetailPageSize, detailLaneBatchSize, detailLanePageSize, readReservedDetailPage, reservedDetailPageSql,
+  newDetailPageSize, detailLaneBatchSize, detailLanePageSize, readReservedDetailPage, reservedDetailPageSql,
 } from '../src/external/full-sync/detail-lanes.js';
 import type { Source } from '../src/external/full-sync/types.js';
 
-test('the small Che168 first-publication range advances without changing eligibility or other lanes', async () => {
+test('the small first-publication range advances for both sources without changing eligibility or maintenance', async () => {
   const url = new URL(process.env.API_TEST_DATABASE_URL ?? 'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
   assert.ok(['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname === '127.0.0.1' &&
     url.pathname === '/postgres' && !url.search && !url.hash, 'Isolated loopback maintenance DB required');
@@ -26,7 +26,8 @@ test('the small Che168 first-publication range advances without changing eligibi
 
     assert.equal(detailLaneBatchSize, 8);
     assert.equal(detailLanePageSize, 256);
-    const size = che168NewDetailPageSize;
+    const size = newDetailPageSize;
+    assert.equal(size, 16);
     const cheIds = Array.from({length:size + 13}, (_, i) => String(1000 + i));
     const dcdIds = Array.from({length:257}, (_, i) => String(2000 + i));
     const firstEight = cheIds.slice(size, size + 8);
@@ -87,7 +88,8 @@ test('the small Che168 first-publication range advances without changing eligibi
     for (const lane of ['new','maintenance'] as const) {
       const unchanged = await page(lane,'dongchedi');
       assert.deepEqual(unchanged.jobs,[]);
-      assert.deepEqual(unchanged.next,{externalId:dcdIds[detailLanePageSize - 1],kind:'detail'});
+      const width = lane==='new' ? size : detailLanePageSize;
+      assert.deepEqual(unchanged.next,{externalId:dcdIds[width - 1],kind:'detail'});
     }
   } finally {
     await database?.close();

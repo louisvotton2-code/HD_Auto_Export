@@ -45,6 +45,15 @@ test('binds the exact JSON receipt, target, release, policy and freshness',()=>{
  }
 });
 
+test('delta expansion accepts only an exact one-step continuation with prior reservation and cursor',()=>{
+ const continuation={...request,expectedLimit:1_000_000,targetRows:1_050_000,previousReservationId:randomUUID(),expectedReceiveCursor:'5122938'};
+ assert.equal(AdmissionChangeRequest.safeParse(continuation).success,true);
+ for(const change of [{targetRows:1_080_000},{expectedLimit:999_999},{previousReservationId:undefined},
+  {expectedReceiveCursor:undefined},{expectedReceiveCursor:'0'},{expectedReceiveCursor:'01'},{expectedReceiveCursor:'1'.repeat(31)}]){
+  assert.equal(AdmissionChangeRequest.safeParse({...continuation,...change}).success,false);
+ }
+});
+
 test('split admission approval enforces current disk, projected peak, and byte budget separately',()=>{
  const approved={...receipt,currentUsedBytes:79,projectedPeakBytes:89,projectedPeakPausePercent:90};
  const validate=(estimate:unknown,byteBudget=0,expectedPeak:80|90=90)=>

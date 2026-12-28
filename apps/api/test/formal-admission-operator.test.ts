@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import test from 'node:test';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
+import {admitFormalListing,permitFullSyncAdmission} from '../src/external/formal-admission.js';
 import {AdmissionChangeRequest,changeAdmissionLimit,inspectAdmissionChange,validateAdmissionApproval} from '../src/external/full-sync/admission-operations.js';
 
 test('operator binds native evidence, preserves both cursors and retrieves committed operations',async()=>{
@@ -67,6 +68,69 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   assert.deepEqual((await db.pool.query(`SELECT w.capacity_pending,s.target_rows::int,s.apply_cursor::int,s.state
    FROM external_full_sync w CROSS JOIN external_full_snapshots s WHERE w.id=1 AND s.id=$1`,[snapshotId])).rows[0],
   {capacity_pending:true,target_rows:546_799,apply_cursor:1,state:'applying'});
+
+  // Resume from an audited delta snapshot with a previous million-slot operation.
+  await db.pool.query("UPDATE external_full_snapshots SET state='verified',apply_cursor=0 WHERE id=$1",[snapshotId]);
+  const prior=AdmissionChangeRequest.parse({...request,id:randomUUID()});
+  await changeAdmissionLimit(db,prior,'admission-admin',()=>proof(sourceEvidenceHash));
+  await db.pool.query("UPDATE external_full_snapshots SET state='complete',apply_cursor=rows WHERE id=$1",[snapshotId]);
+  await db.pool.query(`INSERT INTO external_full_delta_policy(id,phase,snapshot_id,retained_snapshot_id,high_water,
+   audit_cursor,event_audit_cursor,requested_by,transitioned_at) VALUES(1,'delta',$1,$1,777,2,777,'admission-admin',now())`,[snapshotId]);
+  const current={...estimate,sampleRows:10000,targetRows:1_000_000,allowed:true,heavyWorkPausePercent:80,projectedPeakPausePercent:90};
+  await db.pool.query(`UPDATE external_full_sync SET capacity_pending=false,last_capacity_sample=10000,capacity_estimate=$1 WHERE id=1`,
+   [JSON.stringify(current)]);
+  await db.pool.query("UPDATE external_formal_admission_state SET admitted_count=1000000 WHERE id=1");
+  const next=AdmissionChangeRequest.parse({...request,id:randomUUID(),expectedLimit:1_000_000,expectedAdmitted:1_000_000,
+   targetRows:1_050_000,previousReservationId:prior.id,expectedReceiveCursor:'9223372036854775808'});
+  const check=()=>inspectAdmissionChange(db,next);
+  const extend=()=>changeAdmissionLimit(db,next,'admission-admin',()=>validateAdmissionApproval(JSON.stringify({
+   kind:'formal-admission-capacity-v1',release,request:next,sourceEvidenceHash,sourceTargetRows:1_000_000,
+   sampleRows:10000,measuredAt:new Date(Date.now()-1000).toISOString(),sourceNativeExpiresAt:new Date(Date.now()+60_000).toISOString(),
+   heavyWorkPausePercent:80,projectedPeakPausePercent:90,currentUsedBytes:72,diskTotalBytes:100,projectedPeakBytes:86,ioSafe:true,
+  }),next,release,80,0,undefined,90));
+  await assert.rejects(inspectAdmissionChange(db,{...next,previousReservationId:randomUUID()}),/SYNC_ADMISSION_BASIS_CHANGED/);
+  await assert.rejects(inspectAdmissionChange(db,{...next,expectedReceiveCursor:'123'}),/SYNC_ADMISSION_BASIS_CHANGED/);
+  await db.pool.query("UPDATE external_full_sync SET capacity_pending=true WHERE id=1");
+  await assert.rejects(check(),/SYNC_ADMISSION_CAPACITY_SAMPLE_REQUIRED/);
+  await db.pool.query("UPDATE external_full_sync SET capacity_pending=false WHERE id=1");
+  await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=1 WHERE id=1');
+  await assert.rejects(extend(),/SYNC_ADMISSION_BASIS_CHANGED/);
+  await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=2 WHERE id=1');
+  await db.pool.query("INSERT INTO backup_gc_leases(reference) VALUES ('backup:more')");
+  await assert.rejects(extend(),{code:'HD555'});
+  await db.pool.query("DELETE FROM backup_gc_leases WHERE reference='backup:more'");
+  const extended=await extend() as Record<string,unknown>;
+  assert.equal(extended.previousReservationId,prior.id);
+  assert.equal(extended.receiveCursor,next.expectedReceiveCursor);
+  assert.equal(extended.applyCursor,2);
+  assert.deepEqual(await changeAdmissionLimit(db,next,'admission-admin',unexpectedProof),extended);
+  const active=async()=>(await db.pool.query(`SELECT r.id,a.admitted_count::int AS admitted,
+    a.admission_limit::int AS ceiling,s.target_rows::int AS target,w.capacity_pending AS pending
+    FROM external_formal_expansion_operations r CROSS JOIN external_full_sync w
+    CROSS JOIN external_formal_admission_state a JOIN external_full_snapshots s ON s.id=r.snapshot_id
+    WHERE r.closed_at IS NULL AND r.rollback_of IS NULL`)).rows;
+  assert.deepEqual(await active(),[{id:next.id,admitted:1000000,ceiling:1050000,target:1050000,pending:true}]);
+  const undo=AdmissionChangeRequest.parse({...next,id:randomUUID(),expectedLimit:1_050_000,targetRows:1_000_000,rollbackOf:next.id});
+  await changeAdmissionLimit(db,undo,'admission-admin',unexpectedProof);
+  assert.deepEqual(await active(),[{id:prior.id,admitted:1000000,ceiling:1000000,target:1000000,pending:true}]);
+  await db.pool.query("UPDATE external_full_sync SET capacity_pending=false WHERE id=1");
+  next.id=randomUUID();
+  await extend();
+  await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash)
+   VALUES(778,'dongchedi','102','upsert',now(),'[]','fixture')`);
+  const claim=()=>db.transaction(async tx=>{
+   await permitFullSyncAdmission(tx,{basis:'incremental',eventId:'778'});
+   return admitFormalListing(tx,'dongchedi','102');
+  });
+  assert.equal(await claim(),false);
+  // Simulate the worker accepting a fresh, matching native approval in this isolated fixture.
+  await db.pool.query("UPDATE external_full_sync SET capacity_pending=false WHERE id=1");
+  assert.equal(await claim(),true);
+  assert.equal(await claim(),true);
+  assert.deepEqual(await active(),[{id:next.id,admitted:1000001,ceiling:1050000,target:1050000,pending:false}]);
+  assert.equal((await db.pool.query("SELECT 1 FROM external_formal_expansion_admissions WHERE reservation_id=$1 AND event_id=778",[next.id])).rowCount,1);
+  assert.equal(AdmissionChangeRequest.safeParse({...undo,rollbackOf:next.id,expectedAdmitted:1_000_001}).success,false);
+  await assert.rejects(changeAdmissionLimit(db,{...undo,id:randomUUID(),rollbackOf:next.id},'admission-admin',unexpectedProof),/SYNC_ADMISSION_BASIS_CHANGED/);
  }finally{
   await db.close();
   if(created)await maintenance.pool.query(`DROP DATABASE "${database}" WITH (FORCE)`);

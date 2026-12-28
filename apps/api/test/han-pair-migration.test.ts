@@ -241,6 +241,8 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   const literalGroupEntry = { created_at: String(files[68]!.folderMillis), hash: files[68]!.hash };
   const blockEntry = { created_at: String(files[69]!.folderMillis), hash: files[69]!.hash };
   const predecessorEntry = { created_at: String(files[70]!.folderMillis), hash: files[70]!.hash };
+  const admissionEntry = { created_at: String(files[71]!.folderMillis), hash: files[71]!.hash };
+  const applyAdmission = (target = db) => migrateDatabase(target, '--apply-formal-delta-admission');
   const applyPredecessors = (target = db) => migrateDatabase(target, '--apply-catalog-block-predecessors');
   const applyReadBlocks = (target = db) => migrateDatabase(target, '--apply-catalog-read-blocks');
   const applyLiteralGroups = (target = db) => migrateDatabase(target, '--apply-literal-groups');
@@ -292,6 +294,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await Promise.all([applyStaffCatalog(), runMigrationCli('--apply-staff-catalog')]);
   assert.deepEqual(await ledger('id'), [...pendingThroughCreative, variantScopeEntry, dictionaryEntry, staffCatalogEntry]);
   await assert.rejects(applyPredecessors(), /exact 0069 ledger/);
+  await assert.rejects(applyAdmission(), /exact 0070 ledger/);
   await assert.rejects(migrateDatabase(db), /--apply-catalog-read-blocks/);
   await Promise.all([applyReadBlocks(), runMigrationCli('--apply-catalog-read-blocks')]);
   await assert.rejects(applyLiteralGroups(), /intentionally omitted/);
@@ -306,6 +309,11 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await applyReadBlocks();
   await assert.rejects(applyLiteralGroups(), /intentionally omitted/);
   assert.deepEqual(await ledger('id'), [...pendingThroughBlocks, predecessorEntry]);
+  await db.pool.query("UPDATE drizzle.__drizzle_migrations SET hash='unexpected' WHERE created_at=$1", [predecessorEntry.created_at]);
+  await assert.rejects(applyAdmission(), /exact 0070 ledger/);
+  await db.pool.query('UPDATE drizzle.__drizzle_migrations SET hash=$1 WHERE created_at=$2', [predecessorEntry.hash, predecessorEntry.created_at]);
+  await Promise.all([applyAdmission(), runMigrationCli('--apply-formal-delta-admission')]);
+  assert.deepEqual(await ledger('id'), [...pendingThroughBlocks, predecessorEntry, admissionEntry]);
   assert.equal((await db.pool.query("SELECT to_regclass('public.external_literal_group_scopes_ready') AS r")).rows[0]!.r,null);
   assert.equal((await db.pool.query("SELECT * FROM public.catalog_block_manifest('en')")).rowCount,0);
   assert.equal((await db.pool.query('SELECT 1 FROM external_dictionary_terms_ready')).rowCount, 0);
@@ -318,12 +326,12 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughBlocks, predecessorEntry, history[50]];
+  const completedById = [...pendingThroughBlocks, predecessorEntry, admissionEntry, history[50]];
 
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyPredecessors();
@@ -331,7 +339,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry]);
   await applyTermPostings();
   await applyAdSources();
   await applyAdCreative();

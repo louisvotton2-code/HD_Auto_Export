@@ -6,8 +6,8 @@ export type ReservedDetailLane='new'|'maintenance';
 export type DetailCandidate=QueuedDetail&{desired_generation:string};
 export type DetailPageCursor={externalId:string;kind:string};
 export const detailLanePageSize=256;
-// The Che168 first-publication page does several indexed checks per identity.
-export const che168NewDetailPageSize=16;
+// Both sources require the same indexed checks on a first-publication page.
+export const newDetailPageSize=16;
 export const detailLaneBatchSize=8;
 
 // Limit the ordered index range before qualifying any identity. In particular, an
@@ -76,7 +76,7 @@ export function reservedDetailPageSql(lane:ReservedDetailLane){
 }
 
 export async function readReservedDetailPage(tx:PoolClient,lane:ReservedDetailLane,source:Source,after:DetailPageCursor|undefined,limit:number){
- const pageSize=lane==='new'&&source==='che168'?che168NewDetailPageSize:detailLanePageSize;
+ const pageSize=lane==='new'?newDetailPageSize:detailLanePageSize;
  const values=[source,after?.externalId??'',pageSize,limit];
  if(lane==='maintenance')values.push(after?.kind??'');
  const {rows:[row]}=await tx.query<{scanned:number;tail:DetailPageCursor|null;jobs:Array<DetailCandidate&{kind:string}>}>(

@@ -26,6 +26,10 @@ DECLARE
     block_hash constant text := '42b3b2617dc13c044f818bf6fa3d019f27281781dd184d65a966452aa05242c3';
     predecessor_migration constant bigint := 1794182400070;
     predecessor_hash constant text := 'd08f5cea150430f23ee0804325314931eeb312c5257048f5b9d57f16ba23ff25';
+    admission_migration constant bigint := 1794182400071;
+    admission_hash constant text := '30e013bcc73b55806c910347f088a2e32b7eccc34d639fd2aaa72298c6175129';
+    admission_function constant oid := to_regprocedure(
+        'public.change_external_formal_expansion(uuid,uuid,uuid,text,bigint,bigint,bigint,text,text,text,bigint)');
     predecessor_function constant oid := to_regprocedure('public.retain_catalog_block_predecessors()');
     predecessor_trigger constant text := 'catalog_read_block_seal_predecessors';
     predecessor_columns constant text[] := ARRAY['prior_from','prior_ids','older_from','older_ids'];
@@ -85,7 +89,8 @@ BEGIN
                    coalesce(bool_or(created_at>migration.created_at AND NOT (
                        migration.created_at=1794182400068 AND (
                            (created_at=block_migration AND hash IS NOT DISTINCT FROM block_hash) OR
-                           (created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash)
+                           (created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash) OR
+                           (created_at=admission_migration AND hash IS NOT DISTINCT FROM admission_hash)
                        )
                    )), false)
               INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
@@ -187,6 +192,49 @@ BEGIN
                 public.external_literal_group_source FROM PUBLIC;
         END IF;
     END LOOP;
+
+    entries := 0;
+    IF to_regclass('drizzle.__drizzle_migrations') IS NOT NULL THEN
+        SELECT count(*) INTO entries FROM drizzle.__drizzle_migrations WHERE created_at>=1794182400055;
+    END IF;
+    IF admission_function IS NOT NULL OR entries>0 THEN
+        IF current_database()<>current_setting('hd.restore_database') OR EXISTS (
+            SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+                AND (backend_type='client backend' OR backend_type IS NULL)
+        ) THEN
+            RAISE EXCEPTION 'Formal admission recovery requires the isolated database';
+        END IF;
+        SELECT oid INTO restricted FROM pg_roles WHERE rolname::text=restriction AND NOT rolsuper;
+        IF restricted IS NULL OR restricted=owner_oid OR pg_has_role(restricted,owner_oid,'MEMBER') THEN
+            RAISE EXCEPTION 'Formal admission recovery requires a distinct restricted role';
+        END IF;
+        SELECT count(*) FILTER (WHERE created_at=admission_migration),
+               count(*) FILTER (WHERE created_at=admission_migration AND hash=admission_hash),
+               coalesce(bool_or(created_at>admission_migration), false)
+          INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
+        IF entries<>matches OR entries>1 OR later_entry OR NOT EXISTS (
+                SELECT FROM drizzle.__drizzle_migrations
+                WHERE created_at=1794182400055
+                  AND hash='990db3c2135eabe9cf9727b2648f324416c990280ebb1c95e6f0bcec629a1878'
+            ) OR (entries=1 AND NOT EXISTS (
+                SELECT FROM drizzle.__drizzle_migrations
+                 WHERE created_at=predecessor_migration AND hash=predecessor_hash
+            )) OR NOT EXISTS (
+                SELECT FROM pg_proc p WHERE p.oid=admission_function AND p.proowner=owner_oid
+                  AND p.prokind='f' AND p.prorettype='jsonb'::regtype AND NOT p.prosecdef
+                  AND p.proconfig=ARRAY['search_path=pg_catalog, public']
+                  AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=
+                      CASE WHEN entries=1 THEN '48cd2e086e00c5e9743fb7c57111640606ede8fd8af0b4aedc971b7a1dbf59da'
+                           ELSE 'c7c2e7ffd4643093a580c5a492f0df01a0144c000e060ee83bac252aa4faa6ac' END
+            ) THEN
+            RAISE EXCEPTION 'Formal admission recovery ledger or function mismatch';
+        END IF;
+        REVOKE ALL ON FUNCTION public.change_external_formal_expansion(
+            uuid,uuid,uuid,text,bigint,bigint,bigint,text,text,text,bigint) FROM PUBLIC;
+        IF has_function_privilege(restricted,admission_function,'EXECUTE') THEN
+            RAISE EXCEPTION 'Formal admission recovery retained prohibited EXECUTE';
+        END IF;
+    END IF;
 
     entries := 0;
     matches := 0;

@@ -465,6 +465,25 @@ test('detail lanes give first listings and existing work turns under a continuou
       assert.deepEqual(idle.bulk,[]);
       await database.pool.query("UPDATE external_full_work SET due_at=now() WHERE kind='detail' AND priority<100");
       t.diagnostic(JSON.stringify({ cooled, timeoutFallback, relaxed, idle }));
+
+      // The same eight-ID limit applies when a Che168 first-publication page is empty.
+      await database.pool.query("UPDATE external_full_work SET due_at='infinity' WHERE source='che168' AND priority=50");
+      await database.pool.query("UPDATE external_full_sync SET detail_turn=46 WHERE id=1");
+      const lent=await runRound(47);
+      assert.deepEqual(lent.selectedSources,['dongchedi']);
+      assert.equal(lent.slice?.lane,'new');
+      assert.ok(lent.firstPublications.length>0&&lent.firstPublications.length<=8);
+      assert.deepEqual(lent.bulk.map(call=>call.locale).sort(),[...locales].sort());
+      assert.ok(lent.bulk.every(call=>call.source==='dongchedi'&&call.count<=8));
+      const published=await database.pool.query(`SELECT count(*)::int AS n FROM external_listings l
+        JOIN external_catalog_filter f ON f.listing_id=l.id
+        WHERE l.platform_id='dongchedi' AND l.external_id=ANY($1::text[]) AND l.formal_primary
+        AND l.upstream_state='active' AND f.active AND f.locale_mask=7`,[lent.firstPublications.map(row=>row.id)]);
+      assert.equal(published.rows[0].n,lent.firstPublications.length);
+      await database.pool.query("UPDATE external_full_work SET due_at=now() WHERE source='che168' AND priority=50");
+      const returned=await runRound(48);
+      assert.deepEqual(returned.selectedSources,['che168']);
+      t.diagnostic(JSON.stringify({ lent,returned }));
     }
 
     // EXPLAIN after all timed rounds to avoid prewarming the measured request paths.

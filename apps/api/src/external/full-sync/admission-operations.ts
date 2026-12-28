@@ -10,19 +10,28 @@ import {FullSyncError} from './types.js';
 
 const sha256=z.string().regex(/^[a-f0-9]{64}$/);
 const uint=z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-const rows=z.number().int().min(DEFAULT_FORMAL_LISTING_LIMIT).max(1_000_000);
+const rows=z.number().int().min(DEFAULT_FORMAL_LISTING_LIMIT).max(1_050_000);
 const isoTime=z.iso.datetime({offset:true});
 const databaseName=z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 
 export const AdmissionChangeRequest=z.strictObject({
  id:z.uuid(),database:databaseName,snapshotId:z.uuid(),csvSha256:sha256,
- expectedAdmitted:uint.max(1_000_000),expectedLimit:rows,targetRows:rows,
+ expectedAdmitted:uint.max(1_050_000),expectedLimit:rows,targetRows:rows,
+ previousReservationId:z.uuid().optional(),expectedReceiveCursor:z.string().regex(/^[1-9][0-9]{0,29}$/).optional(),
  workerFence:z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value=>value.length<19||value<='9223372036854775807'),
  rollbackOf:z.uuid().nullable(),
-}).refine(input=>input.expectedAdmitted<=input.expectedLimit&&(
- input.rollbackOf===null?input.targetRows===1_000_000&&input.targetRows>input.expectedLimit:
- input.rollbackOf!==input.id&&input.targetRows<input.expectedLimit&&input.targetRows>=input.expectedAdmitted
-));
+}).refine(input=>{
+ if(input.expectedAdmitted>input.expectedLimit)return false;
+ if(input.expectedLimit===1_050_000||input.targetRows===1_050_000){
+  if(!input.previousReservationId||!input.expectedReceiveCursor||input.previousReservationId===input.id)return false;
+  return input.rollbackOf===null?input.expectedLimit===1_000_000&&input.targetRows===1_050_000:
+   input.expectedLimit===1_050_000&&input.targetRows===1_000_000&&input.expectedAdmitted<=input.targetRows&&
+   input.rollbackOf!==input.id&&input.rollbackOf!==input.previousReservationId;
+ }
+ if(input.previousReservationId||input.expectedReceiveCursor)return false;
+ return input.rollbackOf===null?input.targetRows===1_000_000&&input.targetRows>input.expectedLimit:
+  input.rollbackOf!==input.id&&input.targetRows<input.expectedLimit&&input.targetRows>=input.expectedAdmitted;
+});
 export type AdmissionChangeRequest=z.infer<typeof AdmissionChangeRequest>;
 
 const admissionApproval=z.strictObject({
@@ -74,12 +83,26 @@ async function currentBasis(tx:PoolClient,input:AdmissionChangeRequest) {
  const basis=(await tx.query<{
   database:string;admitted:number;ceiling:number;workerFence:string;snapshotId:string|null;csvSha256:string|null;
   retained:boolean;unapplied:boolean;sourceEvidenceHash:string|null;sourceTargetRows:number|null;sampleRows:number|null;
-  approvedBudgetBytes:string|null;
+  approvedBudgetBytes:string|null;receiveCursor:string|null;reservationId:string|null;previousId:string|null;
+  audited:boolean;approved:boolean;
  }>(`SELECT current_database() AS database, a.admitted_count::int AS admitted,a.admission_limit::int AS ceiling,
   w.worker_fence::text AS "workerFence",s.id AS "snapshotId",s.sha256 AS "csvSha256",
   coalesce(s.state IN ('verified','applying','complete') AND s.archive_pruned_at IS NULL AND
     s.rows>0 AND s.staged=s.rows AND s.bytes>0,false) AS retained,
   coalesce(s.state='verified' AND s.apply_cursor=0,false) AS unapplied,
+  w.receive_cursor::text AS "receiveCursor",r.id AS "reservationId",r.result->>'previousReservationId' AS "previousId",
+  coalesce(s.state='complete' AND s.apply_cursor=s.rows AND s.target_rows=a.admission_limit
+   AND r.target_limit=a.admission_limit AND p.phase='delta' AND p.snapshot_id=s.id AND p.retained_snapshot_id=s.id
+   AND p.audit_cursor=s.rows AND p.audit_missing=0 AND p.audit_capacity_excluded=0
+   AND p.high_water=p.event_audit_cursor AND w.receive_cursor>=p.high_water
+   AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive AND w.enabled AND NOT w.paused
+   AND NOT w.disk_paused AND w.received_events=w.applied_events
+   AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
+   AND NOT EXISTS(SELECT FROM external_full_admission_replays WHERE state IN ('pending','scheduled')),false) AS audited,
+  coalesce(NOT w.capacity_pending AND w.last_capacity_sample=10000 AND
+   w.capacity_estimate->'allowed'='true'::jsonb AND w.capacity_estimate->'sampleRows'='10000'::jsonb
+   AND w.capacity_estimate->'heavyWorkPausePercent'='80'::jsonb AND
+   w.capacity_estimate->'projectedPeakPausePercent'='90'::jsonb,false) AS approved,
   CASE WHEN w.capacity_estimate->>'snapshotId'=s.id::text AND
      w.capacity_estimate->'sampleEvidenceSufficient'='true'::jsonb THEN w.capacity_estimate->>'evidenceHash' END AS "sourceEvidenceHash",
   (w.capacity_estimate->>'targetRows')::int AS "sourceTargetRows",
@@ -87,13 +110,23 @@ async function currentBasis(tx:PoolClient,input:AdmissionChangeRequest) {
   w.capacity_estimate->>'approvedBudgetBytes' AS "approvedBudgetBytes"
   FROM external_formal_admission_state a JOIN external_full_sync w ON w.id=a.id
   LEFT JOIN LATERAL (SELECT * FROM external_full_snapshots WHERE state<>'failed'
-    ORDER BY created_at DESC,id DESC LIMIT 1) s ON true WHERE a.id=1`)).rows[0];
+    ORDER BY created_at DESC,id DESC LIMIT 1) s ON true
+  LEFT JOIN external_full_delta_policy p ON p.id=w.id
+  LEFT JOIN external_formal_expansion_operations r ON r.rollback_of IS NULL AND r.closed_at IS NULL
+  WHERE a.id=1`)).rows[0];
  if(!basis||basis.database!==input.database||basis.admitted!==input.expectedAdmitted||
    basis.ceiling!==input.expectedLimit||basis.workerFence!==input.workerFence||
    basis.snapshotId!==input.snapshotId||basis.csvSha256!==input.csvSha256||!basis.retained)
   throw new FullSyncError('SYNC_ADMISSION_BASIS_CHANGED');
+ if(input.previousReservationId){
+  if(!basis.audited||basis.receiveCursor!==input.expectedReceiveCursor||
+   (input.rollbackOf===null?basis.reservationId!==input.previousReservationId:
+    basis.reservationId!==input.rollbackOf||basis.previousId!==input.previousReservationId))
+   throw new FullSyncError('SYNC_ADMISSION_BASIS_CHANGED');
+  if(input.rollbackOf===null&&!basis.approved)throw new FullSyncError('SYNC_ADMISSION_CAPACITY_SAMPLE_REQUIRED');
+ }
  if(input.rollbackOf===null){
-  if(!basis.unapplied)throw new FullSyncError('SYNC_ADMISSION_SNAPSHOT_ALREADY_APPLIED');
+  if(!input.previousReservationId&&!basis.unapplied)throw new FullSyncError('SYNC_ADMISSION_SNAPSHOT_ALREADY_APPLIED');
   if(!sha256.safeParse(basis.sourceEvidenceHash).success||basis.sourceTargetRows!==input.expectedLimit||
     !basis.sampleRows||basis.sampleRows>10_000)throw new FullSyncError('SYNC_ADMISSION_CAPACITY_SAMPLE_REQUIRED');
  }
@@ -149,6 +182,9 @@ export async function changeAdmissionLimit(db:Database,input:AdmissionChangeRequ
   const budget=Number(basis.approvedBudgetBytes??0);
   if(approval&&(!Number.isSafeInteger(budget)||budget<0||budget>0&&approval.projectedPeakBytes>budget))
    throw new FullSyncError('SYNC_CAPACITY_BUDGET_CAP');
+  if(input.previousReservationId)await tx.query(`SELECT
+   set_config('hd.previous_formal_reservation',$1,true),set_config('hd.expected_formal_cursor',$2,true)`,
+   [input.previousReservationId,input.expectedReceiveCursor]);
   const result=await tx.query<{result:unknown}>(`SELECT public.change_external_formal_expansion(
    $1::uuid,$2::uuid,$3::uuid,$4::text,$5::bigint,$6::bigint,$7::bigint,$8::text,$9::text,$10::text,$11::bigint
   ) AS result`,[input.id,input.rollbackOf,input.snapshotId,input.csvSha256,input.expectedAdmitted,
