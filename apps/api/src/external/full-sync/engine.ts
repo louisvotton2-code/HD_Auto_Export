@@ -702,8 +702,10 @@ export class FullSyncWorker{
  }
  private async reservedDetailBatch(lane:ReservedDetailLane,turn:number,remaining:number){
   const che168First=lane==='maintenance'?Math.floor(turn/8)%2!==0:Math.floor(turn/4)%2===0;
-  // Only the original first-publication slots offer a vendor batch to either source.
-  const sources:Source[]=lane==='new'&&turn%4!==2?['che168']:che168First?['che168','dongchedi']:['dongchedi','che168'];
+  // On the additional turns Che168 retains first choice. Only a proved empty
+  // page lends that turn to Dongchedi, with the same per-batch request budget.
+  const che168OnlyFirst=lane==='new'&&turn%4!==2;
+  const sources:Source[]=che168OnlyFirst||che168First?['che168','dongchedi']:['dongchedi','che168'];
   for(const source of sources){
    const cursors=this.detailPages[lane];
    try{
@@ -716,6 +718,7 @@ export class FullSyncWorker{
     advance();
    }catch(error){
     if(classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
+    if(che168OnlyFirst)return;
    }
   }
  }
