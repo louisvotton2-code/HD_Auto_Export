@@ -27,7 +27,8 @@ const literalGroupsMigrationAt = 1794182400068; // 0068
 const catalogReadBlocksMigrationAt = 1794182400069; // 0069
 const blockPredecessorsMigrationAt = 1794182400070; // 0070
 const deltaAdmissionMigrationAt = 1794182400071; // 0071
-const migrationModes = ['--apply-formal-delta-admission', '--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups', '--apply-catalog-read-blocks', '--apply-catalog-block-predecessors'] as const;
+const uncappedAdmissionMigrationAt = 1794182400072; // 0072
+const migrationModes = ['--apply-uncapped-admission', '--apply-formal-delta-admission', '--defer-han-pair-index', '--complete-han-pair-index', '--apply-keyword-match', '--apply-formal-expansion', '--apply-delta-policy', '--apply-market-price-indexes', '--apply-market-quote-projection', '--apply-variant-cover-index', '--apply-zh-keyword-match', '--apply-keyword-term-postings', '--apply-internal-note-media', '--apply-ad-sources', '--apply-ad-creative', '--apply-variant-scopes', '--apply-dictionary-postings', '--apply-staff-catalog', '--apply-literal-groups', '--apply-catalog-read-blocks', '--apply-catalog-block-predecessors'] as const;
 type MigrationMode = typeof migrationModes[number];
 
 async function applyExplicitMigration(db: Database, mode: MigrationMode) {
@@ -54,10 +55,11 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
   const readBlocks = files.find(entry => entry.folderMillis === catalogReadBlocksMigrationAt);
   const blockPredecessors = files.find(entry => entry.folderMillis === blockPredecessorsMigrationAt);
   const deltaAdmission = files.find(entry => entry.folderMillis === deltaAdmissionMigrationAt);
-  if (!deltaAdmission || !hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
+  const uncappedAdmission = files.find(entry => entry.folderMillis === uncappedAdmissionMigrationAt);
+  if (!uncappedAdmission || !deltaAdmission || !hanPair || before.length !== 50 || later.length !== 3 || later.at(-1)?.folderMillis !== replayMigrationAt ||
     !keywordMatch || !formalExpansion || !deltaPolicy || !marketIndexes || !marketQuotes || !variantCover ||
     !zhKeywordMatch || !keywordTermPostings || !internalNoteMedia || !adSources || !adCreative || !variantScopes || !dictionaryPostings || !staffCatalog || !literalGroups || !readBlocks || !blockPredecessors) {
-    throw new Error('Expected the known migration sequence through 0071.');
+    throw new Error('Expected the known migration sequence through 0072.');
   }
   const pending = [...before, ...later];
   const pendingWithKeywordMatch = [...pending, keywordMatch];
@@ -103,10 +105,12 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
     // The release can move directly from 0067 to 0069. Existing test
     // databases that applied the independent 0068 keep their original ledger.
     // The last timestamp selects the candidate suffix. matches() still checks every timestamp and hash.
-    const endsAtAdmission = ledger.rows.at(-1)?.created_at === String(deltaAdmissionMigrationAt);
+    const endsAtUncapped = ledger.rows.at(-1)?.created_at === String(uncappedAdmissionMigrationAt);
+    const endsAtAdmission = endsAtUncapped || ledger.rows.at(-1)?.created_at === String(deltaAdmissionMigrationAt);
     const endsAtPredecessors = endsAtAdmission || ledger.rows.at(-1)?.created_at === String(blockPredecessorsMigrationAt);
     const blockTail = endsAtPredecessors ? [readBlocks, blockPredecessors] : [readBlocks];
     if (endsAtAdmission) blockTail.push(deltaAdmission);
+    if (endsAtUncapped) blockTail.push(uncappedAdmission);
     const pendingWithBoth = matches([...pendingWithLiteralGroups, ...blockTail]);
     const completedWithBoth = matches([...completeWithLiteralGroups, ...blockTail]);
     const pendingReadBlocks = pendingWithBoth || matches([...pendingWithStaff, ...blockTail]);
@@ -115,6 +119,11 @@ async function applyExplicitMigration(db: Database, mode: MigrationMode) {
     const literalGroupsApplied = matches(pendingWithLiteralGroups) || matches(completeWithLiteralGroups) ||
       pendingWithBoth || completedWithBoth;
     const staffCatalogApplied = matches(pendingWithStaff) || matches(completeWithStaff) || literalGroupsApplied || readBlocksApplied;
+    if (mode === '--apply-uncapped-admission') {
+      if (!readBlocksApplied || !endsAtAdmission) throw new Error('Expected the exact 0071 ledger or its 0072 successor.');
+      if (!endsAtUncapped) await applyLedgerEntry(tx, uncappedAdmission);
+      return;
+    }
     if (mode === '--apply-formal-delta-admission') {
       if (!readBlocksApplied || !endsAtPredecessors) throw new Error('Expected the exact 0070 ledger or its 0071 successor.');
       if (!endsAtAdmission) await applyLedgerEntry(tx, deltaAdmission);
@@ -300,6 +309,9 @@ export async function migrateDatabase(db: Database, mode?: MigrationMode) {
       }
       if (latest === String(blockPredecessorsMigrationAt)) {
         throw new Error('Apply 0071 using --apply-formal-delta-admission to verify the exact 0070 ledger.');
+      }
+      if (latest === String(deltaAdmissionMigrationAt)) {
+        throw new Error('Apply 0072 using --apply-uncapped-admission to verify the exact 0071 ledger.');
       }
       if (gap.rows[0]?.pending) {
         throw new Error('Migration 0050 is pending. Apply later migrations in their explicit modes or prebuild and complete 0050 first.');

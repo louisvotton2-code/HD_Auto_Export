@@ -6,6 +6,8 @@ import {DEFAULT_FORMAL_LISTING_LIMIT} from '../formal-admission.js';
 import {jsonHash} from '../normalize.js';
 import {heavyWorkPausePercentSchema,projectedPeakPausePercentSchema,reachedDiskPercent,reachedHeavyWorkPause,
  type HeavyWorkPausePercent,type ProjectedPeakPausePercent} from './disk-policy.js';
+import {physicalCleanupAllowed} from '../../backup-lease.js';
+import {uncappedForecastRows} from './capacity.js';
 import {FullSyncError} from './types.js';
 
 const sha256=z.string().regex(/^[a-f0-9]{64}$/);
@@ -16,12 +18,14 @@ const databaseName=z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 
 export const AdmissionChangeRequest=z.strictObject({
  id:z.uuid(),database:databaseName,snapshotId:z.uuid(),csvSha256:sha256,
- expectedAdmitted:uint.max(1_050_000),expectedLimit:rows,targetRows:rows,
+ expectedAdmitted:uint.max(1_050_000),expectedLimit:rows,targetRows:rows.nullable(),
  previousReservationId:z.uuid().optional(),expectedReceiveCursor:z.string().regex(/^[1-9][0-9]{0,29}$/).optional(),
  workerFence:z.string().regex(/^[1-9][0-9]{0,18}$/).refine(value=>value.length<19||value<='9223372036854775807'),
  rollbackOf:z.uuid().nullable(),
 }).refine(input=>{
  if(input.expectedAdmitted>input.expectedLimit)return false;
+ if(input.targetRows===null)return (input.expectedLimit===1_000_000||input.expectedLimit===1_050_000)&&
+  input.rollbackOf===null&&!!input.previousReservationId&&input.previousReservationId!==input.id&&!!input.expectedReceiveCursor;
  if(input.expectedLimit===1_050_000||input.targetRows===1_050_000){
   if(!input.previousReservationId||!input.expectedReceiveCursor||input.previousReservationId===input.id)return false;
   return input.rollbackOf===null?input.expectedLimit===1_000_000&&input.targetRows===1_050_000:
@@ -36,7 +40,7 @@ export type AdmissionChangeRequest=z.infer<typeof AdmissionChangeRequest>;
 
 const admissionApproval=z.strictObject({
  kind:z.literal('formal-admission-capacity-v1'),release:z.string().regex(/^[a-f0-9]{40}$/),request:AdmissionChangeRequest,
- sourceEvidenceHash:sha256,sourceTargetRows:rows,sampleRows:z.number().int().min(1).max(10_000),
+ sourceEvidenceHash:sha256,sourceTargetRows:rows,forecastTargetRows:uint.optional(),sampleRows:z.number().int().min(1).max(10_000),
  measuredAt:isoTime,sourceNativeExpiresAt:isoTime,heavyWorkPausePercent:heavyWorkPausePercentSchema,
  projectedPeakPausePercent:projectedPeakPausePercentSchema.optional(),
  currentUsedBytes:uint,diskTotalBytes:uint.min(1),projectedPeakBytes:uint.min(1),ioSafe:z.literal(true),
@@ -50,6 +54,8 @@ export function validateAdmissionApproval(raw:string,input:AdmissionChangeReques
   const measuredAt=Date.parse(proof.measuredAt);
   const expiresAt=Math.min(measuredAt+60_000,Date.parse(proof.sourceNativeExpiresAt));
   if(input.rollbackOf===null&&proof.release===release&&jsonHash(proof.request)===jsonHash(input)&&
+    (input.targetRows===null?proof.forecastTargetRows!==undefined&&percent===80&&projectedPeakPausePercent===90:
+      proof.forecastTargetRows===undefined)&&
     proof.heavyWorkPausePercent===percent&&
     (proof.projectedPeakPausePercent??proof.heavyWorkPausePercent)===projectedPeakPausePercent&&
     measuredAt<=now&&now<expiresAt&&proof.currentUsedBytes<=proof.projectedPeakBytes&&
@@ -57,6 +63,7 @@ export function validateAdmissionApproval(raw:string,input:AdmissionChangeReques
     !reachedDiskPercent(proof.projectedPeakBytes,proof.diskTotalBytes,projectedPeakPausePercent)&&
     Number.isSafeInteger(byteBudget)&&byteBudget>=0&&(byteBudget===0||proof.projectedPeakBytes<=byteBudget)) {
    return {hash:createHash('sha256').update(raw).digest('hex'),expiresAt,projectedPeakBytes:proof.projectedPeakBytes,
+    ...(proof.forecastTargetRows===undefined?{}:{forecastTargetRows:proof.forecastTargetRows}),
     sourceEvidenceHash:proof.sourceEvidenceHash,sourceTargetRows:proof.sourceTargetRows,sampleRows:proof.sampleRows};
   }
  } catch { /* The host receipt is private and may not be reported in errors. */ }
@@ -69,7 +76,7 @@ const operationErrors:Record<string,string>={
  HD554:'SYNC_ADMISSION_WORKER_RUNNING',HD555:'SYNC_ADMISSION_BACKUP_ACTIVE',HD556:'SYNC_ADMISSION_BASIS_CHANGED',
  HD557:'SYNC_ADMISSION_BASIS_CHANGED',HD558:'SYNC_ADMISSION_BASIS_CHANGED',HD559:'SYNC_ADMISSION_REPLAY_ACTIVE',
  HD55A:'SYNC_ADMISSION_RESERVATION_ACTIVE',HD55B:'SYNC_ADMISSION_ROLLBACK_UNSAFE',
- '42883':'SYNC_ADMISSION_MIGRATION_REQUIRED','42P01':'SYNC_ADMISSION_MIGRATION_REQUIRED',
+ '42703':'SYNC_ADMISSION_MIGRATION_REQUIRED','42883':'SYNC_ADMISSION_MIGRATION_REQUIRED','42P01':'SYNC_ADMISSION_MIGRATION_REQUIRED',
  '55P03':'SYNC_ADMISSION_DB_BUSY','57014':'SYNC_ADMISSION_DB_BUSY',
 };
 
@@ -84,8 +91,20 @@ async function currentBasis(tx:PoolClient,input:AdmissionChangeRequest) {
   database:string;admitted:number;ceiling:number;workerFence:string;snapshotId:string|null;csvSha256:string|null;
   retained:boolean;unapplied:boolean;sourceEvidenceHash:string|null;sourceTargetRows:number|null;sampleRows:number|null;
   approvedBudgetBytes:string|null;receiveCursor:string|null;reservationId:string|null;previousId:string|null;
-  audited:boolean;approved:boolean;
+  rows:number;installed:boolean;complete:boolean;audited:boolean;approved:boolean;
  }>(`SELECT current_database() AS database, a.admitted_count::int AS admitted,a.admission_limit::int AS ceiling,
+  s.rows::float8 AS rows,to_jsonb(a) ? 'uncapped' AS installed,
+  coalesce(r.snapshot_id=s.id AND r.csv_sha256=s.sha256 AND r.capacity_receipt IS NOT NULL
+    AND w.receive_cursor>=r.receive_cursor
+    AND NOT EXISTS(SELECT FROM external_full_admission_replay_items WHERE state IN ('pending','scheduled'))
+    AND EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=s.id AND row_number=1)
+    AND EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=s.id AND row_number=s.rows)
+    AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=s.id AND row_number<1)
+    AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=s.id AND row_number>s.rows)
+    AND NOT EXISTS(SELECT FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))
+    AND w.capacity_estimate->'decision'->>'decision'='allow'
+    AND w.capacity_estimate->'decision'->>'evidenceHash'=w.capacity_estimate->>'evidenceHash'
+    AND (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp(),false) AS complete,
   w.worker_fence::text AS "workerFence",s.id AS "snapshotId",s.sha256 AS "csvSha256",
   coalesce(s.state IN ('verified','applying','complete') AND s.archive_pruned_at IS NULL AND
     s.rows>0 AND s.staged=s.rows AND s.bytes>0,false) AS retained,
@@ -130,7 +149,12 @@ async function currentBasis(tx:PoolClient,input:AdmissionChangeRequest) {
   if(!sha256.safeParse(basis.sourceEvidenceHash).success||basis.sourceTargetRows!==input.expectedLimit||
     !basis.sampleRows||basis.sampleRows>10_000)throw new FullSyncError('SYNC_ADMISSION_CAPACITY_SAMPLE_REQUIRED');
  }
- return basis;
+ if(input.targetRows===null){
+  if(!basis.installed)throw new FullSyncError('SYNC_ADMISSION_MIGRATION_REQUIRED');
+  if(!basis.complete)throw new FullSyncError('SYNC_ADMISSION_BASIS_CHANGED');
+  return {...basis,forecastTargetRows:uncappedForecastRows(basis.admitted,basis.rows,basis.ceiling)};
+ }
+ return {...basis,forecastTargetRows:undefined};
 }
 
 async function requireTargetDatabase(tx:PoolClient,input:AdmissionChangeRequest) {
@@ -139,6 +163,14 @@ async function requireTargetDatabase(tx:PoolClient,input:AdmissionChangeRequest)
 }
 
 async function committedChange(tx:PoolClient,input:AdmissionChangeRequest,actor?:string) {
+ if(input.targetRows===null){
+  const state=(await tx.query("SELECT to_jsonb(a)->'uncapped' AS policy FROM external_formal_admission_state a WHERE id=1")).rows[0]?.policy;
+  if(state?.id===input.id){
+   if(state.requestHash!==jsonHash(input)||(actor!==undefined&&state.actor!==actor))
+    throw new FullSyncError('SYNC_ADMISSION_OPERATION_CONFLICT');
+   return state;
+  }
+ }
  const previous=(await tx.query<{request_hash:string;requested_by:string;result:unknown}>(
   'SELECT request_hash,requested_by,result FROM external_formal_expansion_operations WHERE id=$1',[input.id])).rows[0];
  if(!previous)return null;
@@ -154,8 +186,8 @@ export async function inspectAdmissionChange(db:Database,input:AdmissionChangeRe
   await requireTargetDatabase(tx,input);
   const committed=await committedChange(tx,input);
   if(committed)return {request:input,committed};
-  const {sourceEvidenceHash,sourceTargetRows,sampleRows}=await currentBasis(tx,input);
-  return {request:input,committed:null,sourceEvidenceHash,sourceTargetRows,sampleRows};
+  const {sourceEvidenceHash,sourceTargetRows,sampleRows,forecastTargetRows}=await currentBasis(tx,input);
+  return {request:input,committed:null,sourceEvidenceHash,sourceTargetRows,sampleRows,...(forecastTargetRows?{forecastTargetRows}:{})};
  });
 }
 
@@ -174,14 +206,35 @@ export async function changeAdmissionLimit(db:Database,input:AdmissionChangeRequ
    throw new FullSyncError('SYNC_ADMISSION_WORKER_RUNNING');
   const concurrent=await committedChange(tx,input,actor);
   if(concurrent)return concurrent;
+  if(input.targetRows===null){
+   await tx.query('SELECT pg_advisory_xact_lock(78291332)');
+   if(!await physicalCleanupAllowed(tx))throw new FullSyncError('SYNC_ADMISSION_BACKUP_ACTIVE');
+   await tx.query('SELECT id FROM external_full_sync WHERE id=1 FOR UPDATE');
+   await tx.query('SELECT id FROM external_formal_admission_state WHERE id=1 FOR UPDATE');
+  }
   const basis=await currentBasis(tx,input);
   const approval=input.rollbackOf===null?getApproval():null;
-  if(approval&&(basis.sourceEvidenceHash!==approval.sourceEvidenceHash||
+  if(approval&&(basis.forecastTargetRows!==approval.forecastTargetRows||basis.sourceEvidenceHash!==approval.sourceEvidenceHash||
     basis.sourceTargetRows!==approval.sourceTargetRows||basis.sampleRows!==approval.sampleRows))
    throw new FullSyncError('SYNC_ADMISSION_BASIS_CHANGED');
   const budget=Number(basis.approvedBudgetBytes??0);
   if(approval&&(!Number.isSafeInteger(budget)||budget<0||budget>0&&approval.projectedPeakBytes>budget))
    throw new FullSyncError('SYNC_CAPACITY_BUDGET_CAP');
+  if(input.targetRows===null){
+   if(!approval)throw new FullSyncError('SYNC_ADMISSION_CAPACITY_APPROVAL_INVALID');
+   const policy={id:input.id,reservationId:basis.reservationId,snapshotId:basis.snapshotId,
+    csvSha256:basis.csvSha256,receiveCursor:basis.receiveCursor,actor,requestHash:jsonHash(input),
+    capacityReceipt:approval.hash,admitted:basis.admitted,forecastTargetRows:basis.forecastTargetRows,
+    workerFence:basis.workerFence,priorLimit:basis.ceiling,targetRows:null,sourceEvidenceHash:basis.sourceEvidenceHash,
+    admissionMode:'uncapped'};
+   const {rows:[saved]}=await tx.query(`UPDATE external_formal_admission_state SET admission_limit=NULL,
+    uncapped=$1::jsonb||jsonb_build_object('activatedAt',clock_timestamp()) WHERE id=1 AND admission_limit=$2
+    RETURNING uncapped`,[policy,input.expectedLimit]);
+   if(!saved)throw new FullSyncError('SYNC_ADMISSION_BASIS_CHANGED');
+   await tx.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');
+   if(Date.now()>=approval.expiresAt)throw new FullSyncError('SYNC_ADMISSION_CAPACITY_APPROVAL_INVALID');
+   return saved.uncapped;
+  }
   if(input.previousReservationId)await tx.query(`SELECT
    set_config('hd.previous_formal_reservation',$1,true),set_config('hd.expected_formal_cursor',$2,true)`,
    [input.previousReservationId,input.expectedReceiveCursor]);

@@ -88,9 +88,9 @@ test('split replay proof requires a physical reading and binds the independent f
  }
 });
 
-test('only dedicated audited receipts can authorize one full sequence, never an old 25-item grant',()=>{
+for(const targetRows of [1050000,null])test(`only dedicated audited receipts can authorize a full sequence (target=${targetRows})`,()=>{
  const ids=Array.from({length:4496},(_,i)=>String(i+1001));
- const scope={...basis,expectedAdmitted:1000000,expectedLimit:1050000,targetRows:1050000};
+ const scope={...basis,expectedAdmitted:1000000,expectedLimit:targetRows,targetRows};
  const bound={...scope,eventCount:ids.length,eventSetSha256:sha(JSON.stringify(ids.slice().sort()))};
  const estimate={...forecast,batch:bound,kind:'replay-audited-delta-capacity-v1',nativeEvidenceHash:'b'.repeat(64),
   heavyWorkPausePercent:80,projectedPeakPausePercent:90,currentUsedBytes:76,estimatedPeakBytes:85,
