@@ -52,6 +52,11 @@ def decision(measurement, now):
     peak_percent = measurement.get('projectedPeakPausePercent', stop_percent)
     if type(peak_percent) is not int or peak_percent not in (70, 80, 90):
         raise ValueError('Invalid projected peak pause threshold')
+    if 'admissionMode' in measurement:
+        if (measurement['admissionMode'] != 'uncapped' or (stop_percent,peak_percent) != (80,90)
+                or 'admissionTargetRows' in measurement or result['sampleRows'] > 10000):
+            raise ValueError('Invalid uncapped measurement')
+        result['admissionMode'] = 'uncapped'
     if stop_percent == 80:
         result['heavyWorkPausePercent'] = stop_percent
     if peak_percent != stop_percent:

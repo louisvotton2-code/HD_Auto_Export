@@ -51,6 +51,9 @@ def config():
     peak_percent = c.get('projectedPeakPausePercent', stop_percent)
     if type(peak_percent) is not int or peak_percent not in (70, 80, 90):
         raise ValueError('Invalid projected peak pause threshold')
+    if 'admissionMode' in c and (c['admissionMode'] != 'uncapped' or 'admissionTargetRows' in c
+            or (stop_percent, peak_percent) != (80, 90)):
+        raise ValueError('Invalid uncapped capacity policy')
     if subprocess.check_output(['findmnt','--mountpoint',str(ROOT/'data'),'-no','UUID'],text=True).strip() != c['filesystemUuid']:
         raise ValueError('Unexpected filesystem')
     return c
@@ -61,6 +64,19 @@ def sql(c, query):
 
 
 def evidence(c):
+    if c.get('admissionMode') == 'uncapped':
+        # Use the worker's latest eligible snapshot. A forecast is only valid
+        # for its current band, including a rollover during measurement.
+        return sql(c, """SELECT coalesce((SELECT w.capacity_estimate
+            FROM public.external_full_sync w CROSS JOIN public.external_formal_admission_state a
+            CROSS JOIN (SELECT id,rows,target_rows FROM public.external_full_snapshots
+                        WHERE state IN ('verified','applying','complete')
+                        ORDER BY created_at DESC,id DESC LIMIT 1) s
+            WHERE w.id=1 AND a.id=1 AND a.admission_limit IS NULL AND a.uncapped IS NOT NULL
+              AND w.capacity_estimate->>'admissionMode'='uncapped'
+              AND w.capacity_estimate->>'snapshotId'=s.id::text
+              AND w.capacity_estimate->'targetRows'=to_jsonb(greatest(
+                  s.rows, s.target_rows, (a.admitted_count/10000+1)*10000))), 'null'::jsonb)""")
     return sql(c,'SELECT capacity_estimate FROM external_full_sync WHERE id=1')
 
 
@@ -167,8 +183,15 @@ def daily_bytes():
 
 
 def bounded_evidence(c, e):
-    if not e or e.get('sampleEvidenceSufficient') is not True:
+    if not isinstance(e, dict) or e.get('sampleEvidenceSufficient') is not True:
         return False
+    if 'admissionMode' in c or 'admissionMode' in e:
+        return (c.get('admissionMode') == e.get('admissionMode') == 'uncapped'
+                and 'admissionTargetRows' not in c
+                and all((v.get('heavyWorkPausePercent'),v.get('projectedPeakPausePercent')) == (80,90)
+                        for v in (c,e))
+                and type(e.get('targetRows')) is int and 0 < e['targetRows'] <= 9007199254740991
+                and type(e.get('sampleRows')) is int and 0 < e['sampleRows'] <= 10000)
     cap = c.get('admissionTargetRows')
     if cap is None:
         return True
@@ -184,7 +207,7 @@ def measure(*, prospective_target_rows=None):
         raise ValueError('Invalid prospective admission target')
     c = config()
     e = evidence(c)
-    if not bounded_evidence(c, e):
+    if not bounded_evidence(c, e) or ('admissionMode' in c and prospective_target_rows is not None):
         return None
     policy = backup_policy(c)
     selected = backup_scope(policy.get('backupScope'))
@@ -214,6 +237,8 @@ def measure(*, prospective_target_rows=None):
     result = project(e, **measured)
     latest = evidence(c)
     if (not bounded_evidence(c, latest) or latest['evidenceHash'] != e['evidenceHash'] or
+            ('admissionMode' in c and (config() != c or any(
+                latest.get(key) != e.get(key) for key in ('snapshotId','sampleRows','targetRows')))) or
             backup_policy(c) != policy):
         return None
     # The physical cutoff uses blocks available to the worker, including the
@@ -283,7 +308,7 @@ def probe():
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         c=config(); e=evidence(c)
         if not bounded_evidence(c, e): return
-        if c.get('admissionTargetRows') is not None: return
+        if c.get('admissionTargetRows') is not None or 'admissionMode' in c: return
         if backup_scope(backup_policy(c).get('backupScope')) != FULL_SCOPE: return
         image=dump_target(c)
         business=compressed_dump(c,image,['--exclude-table=public.external_full_stage'])

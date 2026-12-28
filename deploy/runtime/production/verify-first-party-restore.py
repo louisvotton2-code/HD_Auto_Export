@@ -148,6 +148,19 @@ def verify_empty_catalog_projections(read):
         read, CATALOG_READ_BLOCK_MIGRATION, CATALOG_READ_BLOCK_TABLES, 'catalog read block')
 
 
+def verify_uncapped_recovery(read):
+    if read('SELECT EXISTS (SELECT FROM drizzle.__drizzle_migrations WHERE created_at=1794182400072)').strip() != b't':
+        return
+    need(read("""SELECT EXISTS (SELECT FROM public.external_full_sync w
+          JOIN public.external_formal_admission_state a USING(id)
+          WHERE w.id=1 AND NOT w.enabled AND w.paused AND w.capacity_estimate IS NULL
+            AND a.admission_limit=150000 AND a.uncapped IS NULL
+            AND a.admitted_count=(SELECT count(*) FROM public.external_formal_admissions)
+            AND NOT EXISTS (SELECT FROM public.external_full_admission_replays)
+            AND NOT EXISTS (SELECT FROM public.external_formal_expansion_operations))""").strip() == b't',
+         'The first-party restore contains active supplier policy or inconsistent admission data')
+
+
 def verify_database(point, container, user, manifest, *, staff_catalog_restricted_role=None):
     need(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', container)
          and re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}', user)
@@ -188,6 +201,7 @@ def verify_database(point, container, user, manifest, *, staff_catalog_restricte
                  'The first-party restore contains supplier overview groups')
         verify_empty_market_projection(read)
         verify_empty_catalog_projections(read)
+        verify_uncapped_recovery(read)
         read(analytics_restore_retention_sql())
         safety['staffCatalogAcl'] = staff_catalog_acl
         return retained, safety
