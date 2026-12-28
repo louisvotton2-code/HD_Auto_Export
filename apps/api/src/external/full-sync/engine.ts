@@ -103,7 +103,8 @@ export class FullSyncWorker{
  constructor(readonly db:Database,readonly client:FullSyncClient,readonly directory:string,private apply:FullApply=applyFullSource,
   private materializationObserver?:DetailMaterializationObserver,
   private readonly heavyWorkPausePercent:HeavyWorkPausePercent=defaultHeavyWorkPausePercent,
-  private readonly projectedPeakPausePercent:ProjectedPeakPausePercent=heavyWorkPausePercent){}
+  private readonly projectedPeakPausePercent:ProjectedPeakPausePercent=heavyWorkPausePercent,
+  private readonly drainReplayId?:string){}
  get tickPhase(){return this.phase;}
  /** One dedicated connection owns the process lease; pool's remaining connection executes short transactions. */
  async acquire(){
@@ -115,6 +116,12 @@ export class FullSyncWorker{
    throw new FullSyncError('SYNC_DELTA_POLICY_MIGRATION_REQUIRED');
   const c=await this.db.pool.connect();if(!(await c.query('SELECT pg_try_advisory_lock(78291333) AS ok')).rows[0].ok){c.release();return false;}
   this.lock=c;c.on('error',()=>{this.lost=true;});
+  if(this.drainReplayId){
+   const original=await c.query(`SELECT 1 FROM external_full_admission_replays
+     WHERE id=$1 AND target_rows IS NULL AND coverage->>'reference'='INV-1228'
+       AND NOT (coverage ? 'supplementSource') AND state IN ('pending','scheduled','finished')`,[this.drainReplayId]);
+   if(!original.rowCount){await this.close();throw new FullSyncError('SYNC_REPLAY_CONFLICT');}
+  }
   const state=(await this.db.pool.query(`UPDATE external_full_sync SET worker_fence=worker_fence+1 WHERE id=1
    RETURNING worker_fence,last_error_code,${supplierChangeHoldSql} AS new_only,${releasedThroughSql} AS released_through`)).rows[0]!;
   this.holdSupplierChanges=state.new_only;this.afterNewEvent='0';
@@ -418,6 +425,9 @@ export class FullSyncWorker{
     return false;
    }
    if(prepared.state!=='pending')return false;
+   // Reconcile scheduled jobs first. Only the next slice waits for the
+   // operator's durable hold; a restart after that control resumes the grant.
+   if(!this.newOnly&&prepared.id===this.drainReplayId)return false;
    // Do not repeat the expensive capacity check while a previous slice is
    // still in flight or requires reconciliation.
    if((plan.target_rows===null||Number(plan.target_rows)===auditedReplayLimit)&&
