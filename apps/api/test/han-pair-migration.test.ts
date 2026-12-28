@@ -242,6 +242,8 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   const blockEntry = { created_at: String(files[69]!.folderMillis), hash: files[69]!.hash };
   const predecessorEntry = { created_at: String(files[70]!.folderMillis), hash: files[70]!.hash };
   const admissionEntry = { created_at: String(files[71]!.folderMillis), hash: files[71]!.hash };
+  const uncappedEntry = { created_at: String(files[72]!.folderMillis), hash: files[72]!.hash };
+  const applyUncapped = () => migrateDatabase(db, '--apply-uncapped-admission');
   const applyAdmission = (target = db) => migrateDatabase(target, '--apply-formal-delta-admission');
   const applyPredecessors = (target = db) => migrateDatabase(target, '--apply-catalog-block-predecessors');
   const applyReadBlocks = (target = db) => migrateDatabase(target, '--apply-catalog-read-blocks');
@@ -324,14 +326,20 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await db.transaction(tx => tx.query(files[50]!.sql[0]!));
   await db.pool.query(`CREATE INDEX CONCURRENTLY external_catalog_search_zh_han_pairs_idx ON public.external_catalog_search
     USING gin (public.external_catalog_han_pairs(search_document)) WHERE locale='zh'`);
+  await assert.rejects(migrateDatabase(db), /--apply-uncapped-admission/);
+  await db.pool.query("UPDATE drizzle.__drizzle_migrations SET hash='unexpected' WHERE created_at=$1", [admissionEntry.created_at]);
+  await assert.rejects(applyUncapped(), /exact 0071 ledger/);
+  await db.pool.query('UPDATE drizzle.__drizzle_migrations SET hash=$1 WHERE created_at=$2', [admissionEntry.hash, admissionEntry.created_at]);
+  await Promise.all([applyUncapped(), runMigrationCli('--apply-uncapped-admission')]);
+  await applyUncapped();
   const [, completedCli] = await Promise.all([complete(), runMigrationCli('--complete-han-pair-index')]);
   assert.match(completedCli.stdout, /Database migrations applied/);
-  const completedById = [...pendingThroughBlocks, predecessorEntry, admissionEntry, history[50]];
+  const completedById = [...pendingThroughBlocks, predecessorEntry, admissionEntry, uncappedEntry, history[50]];
 
   const completeThroughDelta = [...history, keyword, expansion, deltaPolicy];
   const completedByTimestamp = [...completeThroughDelta, market, marketProjection, variantCover, zhKeywordMatch];
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry, uncappedEntry]);
   assert.deepEqual(await cursors(), beforeCursors);
   await migrateDatabase(db);
   await applyPredecessors();
@@ -339,7 +347,7 @@ test('0050 can be deferred and completed with the original SQL, unchanged cursor
   await applyVariantCover();
   await applyZhKeywordMatch();
   assert.deepEqual(await ledger('id'), completedById);
-  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry]);
+  assert.deepEqual(await ledger('created_at'), [...completedByTimestamp, keywordTermPostings, noteMediaEntry, adSourcesEntry, adCreativeEntry, variantScopeEntry, dictionaryEntry, staffCatalogEntry, blockEntry, predecessorEntry, admissionEntry, uncappedEntry]);
   await applyTermPostings();
   await applyAdSources();
   await applyAdCreative();

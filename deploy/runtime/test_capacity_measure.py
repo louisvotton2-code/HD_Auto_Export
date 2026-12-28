@@ -177,6 +177,64 @@ class BoundedAdmission(unittest.TestCase):
                 self.assertIsNone(result)
 
 
+class UncappedAdmission(unittest.TestCase):
+    def setUp(self):
+        self.policy = dict(admissionMode='uncapped', heavyWorkPausePercent=80, projectedPeakPausePercent=90)
+        self.config = dict(self.policy, database='hd_release_'+'a'*16, filesystemUuid='fixture',
+                           mediaRoots=[], controlRoots=[])
+        self.evidence = dict(Peak().data(), **self.policy, targetRows=1_060_000,
+                             snapshotId='snapshot-1', sampleRows=10000, evidenceHash='a'*64)
+
+    def test_mode_requires_explicit_policy_and_no_legacy_target(self):
+        for change in ({}, {'admissionMode':None}, {'admissionMode':'other'}, {'admissionTargetRows':None},
+                       {'admissionTargetRows':1_000_000}, {'heavyWorkPausePercent':70}, {'projectedPeakPausePercent':80}):
+            with self.subTest(change=change), patch.object(m,'private_json',return_value=self.config | change), \
+                    patch.object(m.subprocess,'check_output',return_value='fixture\n'):
+                if change:
+                    with self.assertRaises(ValueError):
+                        m.config()
+                else:
+                    self.assertEqual(m.config(),self.config)
+
+    def test_new_target_is_a_forecast_and_both_modes_must_match(self):
+        self.assertTrue(m.bounded_evidence(self.config,self.evidence))
+        self.assertFalse(m.bounded_evidence({'admissionTargetRows':1_000_000},self.evidence))
+        self.assertFalse(m.bounded_evidence({},self.evidence))
+        self.assertFalse(m.bounded_evidence(self.config,Peak().data()))
+        for change in ({'targetRows':None}, {'targetRows':True}, {'targetRows':0}, {'targetRows':2**53},
+                       {'sampleRows':0}, {'sampleRows':10001}, {'sampleEvidenceSufficient':False},
+                       {'heavyWorkPausePercent':70}, {'projectedPeakPausePercent':80}):
+            with self.subTest(change=change):
+                self.assertFalse(m.bounded_evidence(self.config,self.evidence | change))
+
+    def test_rolling_target_measured_twice(self):
+        fs = SimpleNamespace(f_blocks=400*1024**2,f_bfree=350*1024**2,f_bavail=346*1024**2,f_frsize=1024)
+        sizes = dict(database=30_000_000, walOnDisk=100_000, walConfigured=1024**3)
+        with patch.object(m,'config',return_value=self.config), patch.object(m,'evidence') as evidence, \
+                patch.object(m,'backup_policy',return_value={}), patch.object(m,'sql',return_value=sizes), \
+                patch.object(m,'daily_bytes',return_value=0), patch.object(m,'recovery_samples',return_value=[]), \
+                patch.object(m.os,'statvfs',return_value=fs):
+            evidence.side_effect = (self.evidence,self.evidence)
+            result=m.measure()
+            self.assertEqual(result['targetRows'],1_060_000)
+            self.assertEqual(result['components']['businessBytes'],1_060_000_000)
+            for change in ({'targetRows':1_070_000}, {'sampleRows':9999}, {'snapshotId':'snapshot-2'},
+                           {'admissionMode':'legacy'}, {'evidenceHash':'b'*64}):
+                with self.subTest(change=change):
+                    evidence.side_effect = (self.evidence,self.evidence | change)
+                    self.assertIsNone(m.measure())
+            evidence.side_effect = (self.evidence,)
+            self.assertIsNone(m.measure(prospective_target_rows=1_000_000))
+
+    def test_rolling_mode_does_not_start_full_dump_probe(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(m,'STATE',Path(root)), \
+                patch.object(m,'config',return_value=self.config), patch.object(m,'evidence',return_value=self.evidence), \
+                patch.object(m,'backup_policy') as policy, patch.object(m,'dump_target') as dump:
+            m.probe()
+            policy.assert_not_called()
+            dump.assert_not_called()
+
+
 class RecoveryScope(unittest.TestCase):
     def test_policy_must_match_the_backup_unit_database_disk_and_path(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -4,8 +4,19 @@ import {mkdtemp,rm,writeFile,rename,chmod,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {readCapacityDecision} from './full-sync/capacity.js';
+import {capacityTarget,readCapacityDecision} from './full-sync/capacity.js';
 import {readHeavyWorkPausePercent,reachedHeavyWorkPause} from './full-sync/disk-policy.js';
+
+test('uncapped capacity forecasts roll forward and retain larger snapshot commitments',()=>{
+ const forecast=(admitted_count:number,target_rows=1000000,rows=490916)=>
+  capacityTarget({rows,target_rows,admitted_count,admission_limit:null});
+ assert.equal(forecast(1000000),1010000);
+ assert.equal(forecast(1009999),1010000);
+ assert.equal(forecast(1010000),1020000);
+ assert.equal(forecast(1050000),1060000);
+ assert.equal(forecast(1000000,1050000),1050000);
+ assert.equal(forecast(1000000,1050000,1200000),1200000);
+});
 
 test('heavy work defaults to 70 percent and accepts only explicit 70 or 80 percent',()=>{
  assert.equal(readHeavyWorkPausePercent(undefined),70);
@@ -29,6 +40,11 @@ test('capacity decisions fail closed for missing, stale, mismatched and unsafe f
  try{
   assert.equal((await read()).code,'SYNC_CAPACITY_AWAITING_DECISION');
   await replace({...good,model:'hd-ext09-daily-two-v1'});assert.equal((await read()).allowed,true);
+  const rolling={...binding,admissionMode:'uncapped' as const};
+  assert.equal((await readCapacityDecision(file,rolling,disk,0,now)).allowed,false);
+  await replace({...good,...rolling});
+  assert.equal((await read()).allowed,false);
+  assert.equal((await readCapacityDecision(file,rolling,disk,0,now)).allowed,true);
   for(const patch of [{evidenceHash:'b'.repeat(64)},{snapshotId:randomUUID()},{sampleRows:9999},{targetRows:1},{schemaVersion:2},{model:'other'},{extra:'private'},{projectedPeakBytes:null},{projectedPeakBytes:-1},{projectedPeakBytes:1},{projectedPeakBytes:Number.MAX_SAFE_INTEGER+1},{currentUsedBytes:disk.total+1},{diskTotalBytes:disk.total+1},{components:{url:'https://private.example'}},{decision:'wait'},{decision:'blocked'},{measuredAt:new Date(now+60001).toISOString()},{expiresAt:new Date(now+600001).toISOString()},{expiresAt:new Date(now).toISOString()}]){
    await replace({...good,...patch});assert.equal((await read()).allowed,false,JSON.stringify(patch));
   }

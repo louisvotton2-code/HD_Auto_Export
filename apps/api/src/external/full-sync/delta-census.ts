@@ -73,7 +73,7 @@ export async function scanDeltaSnapshotChunk(
     WITH bounds AS MATERIALIZED (
       SELECT s.id, s.generated_at, $2::bigint AS previous_row,
         $2::bigint + least(s.rows - $2::bigint, $3::bigint) AS through_row,
-        a.admitted_count >= a.admission_limit
+        a.admission_limit IS NOT NULL AND a.admitted_count >= a.admission_limit
           AND (a.admission_limit <= $4 OR s.target_rows = a.admission_limit) AS at_ceiling
       FROM external_full_snapshots s CROSS JOIN external_formal_admission_state a
       WHERE s.id = $1 AND a.id = 1 AND s.state = 'complete'

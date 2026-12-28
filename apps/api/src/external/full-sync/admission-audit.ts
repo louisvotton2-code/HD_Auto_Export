@@ -50,7 +50,7 @@ const manifestSchema = z.strictObject({
   snapshot: snapshotBinding,
   chunkRows: count.min(100).max(4000),
   admitted: count,
-  admissionLimit: count,
+  admissionLimit: count.nullable(),
   deltas: eventEvidence,
 });
 const countsSchema = z.strictObject({

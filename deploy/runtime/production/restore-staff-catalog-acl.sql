@@ -28,6 +28,10 @@ DECLARE
     predecessor_hash constant text := 'd08f5cea150430f23ee0804325314931eeb312c5257048f5b9d57f16ba23ff25';
     admission_migration constant bigint := 1794182400071;
     admission_hash constant text := '30e013bcc73b55806c910347f088a2e32b7eccc34d639fd2aaa72298c6175129';
+    uncapped_migration constant bigint := 1794182400072;
+    uncapped_hash constant text := 'b17cd3983527a2a7824512c0836e185e06b670fd8d4b8c7d47c9b28cb1f8d37b';
+    reserve_function constant oid := to_regprocedure('public.reserve_external_formal_listing(text,text)');
+    has_uncapped boolean;
     admission_function constant oid := to_regprocedure(
         'public.change_external_formal_expansion(uuid,uuid,uuid,text,bigint,bigint,bigint,text,text,text,bigint)');
     predecessor_function constant oid := to_regprocedure('public.retain_catalog_block_predecessors()');
@@ -90,7 +94,8 @@ BEGIN
                        migration.created_at=1794182400068 AND (
                            (created_at=block_migration AND hash IS NOT DISTINCT FROM block_hash) OR
                            (created_at=predecessor_migration AND hash IS NOT DISTINCT FROM predecessor_hash) OR
-                           (created_at=admission_migration AND hash IS NOT DISTINCT FROM admission_hash)
+                           (created_at=admission_migration AND hash IS NOT DISTINCT FROM admission_hash) OR
+                           (created_at=uncapped_migration AND hash IS NOT DISTINCT FROM uncapped_hash)
                        )
                    )), false)
               INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
@@ -210,8 +215,17 @@ BEGIN
         END IF;
         SELECT count(*) FILTER (WHERE created_at=admission_migration),
                count(*) FILTER (WHERE created_at=admission_migration AND hash=admission_hash),
-               coalesce(bool_or(created_at>admission_migration), false)
-          INTO entries, matches, later_entry FROM drizzle.__drizzle_migrations;
+               coalesce(bool_or(created_at>admission_migration AND
+                   (created_at<>uncapped_migration OR hash IS DISTINCT FROM uncapped_hash)), false),
+               count(*) FILTER (WHERE created_at=uncapped_migration)=1
+          INTO entries, matches, later_entry, has_uncapped FROM drizzle.__drizzle_migrations;
+        IF (SELECT count(*) FROM drizzle.__drizzle_migrations WHERE created_at=uncapped_migration)>1
+           OR (has_uncapped AND entries<>1) OR has_uncapped IS DISTINCT FROM EXISTS (
+               SELECT FROM pg_attribute WHERE attrelid=to_regclass('public.external_formal_admission_state')
+                 AND attname='uncapped' AND NOT attisdropped
+           ) THEN
+            RAISE EXCEPTION 'Uncapped admission recovery ledger or policy mismatch';
+        END IF;
         IF entries<>matches OR entries>1 OR later_entry OR NOT EXISTS (
                 SELECT FROM drizzle.__drizzle_migrations
                 WHERE created_at=1794182400055
@@ -233,6 +247,55 @@ BEGIN
             uuid,uuid,uuid,text,bigint,bigint,bigint,text,text,text,bigint) FROM PUBLIC;
         IF has_function_privilege(restricted,admission_function,'EXECUTE') THEN
             RAISE EXCEPTION 'Formal admission recovery retained prohibited EXECUTE';
+        END IF;
+        IF has_uncapped THEN
+            IF EXISTS (
+                SELECT FROM (VALUES
+                    ('public.external_formal_admission_state','uncapped','jsonb',NULL),
+                    ('public.external_formal_admission_state','admission_limit','bigint','150000'),
+                    ('public.external_full_admission_replays','target_rows','bigint',NULL)
+                ) expected(relation,column_name,column_type,default_value)
+                WHERE NOT EXISTS (
+                    SELECT FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+                    LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+                    WHERE c.oid=to_regclass(expected.relation) AND c.relkind='r' AND c.relowner=owner_oid
+                      AND a.attname=expected.column_name AND NOT a.attisdropped AND NOT a.attnotnull
+                      AND a.atttypid=to_regtype(expected.column_type) AND a.attgenerated=''
+                      AND pg_get_expr(d.adbin,d.adrelid) IS NOT DISTINCT FROM expected.default_value
+                )
+            ) OR EXISTS (
+                SELECT FROM (VALUES
+                    ('public.external_formal_admission_state','external_formal_admission_policy',
+                        '49ab38b366e5a270f7716f7cd28fb05cf4d4dd3fd5edc9588287ad9dc5bad783'),
+                    ('public.external_formal_admission_state','external_formal_admission_state_admission_limit_check',
+                        'b66990497b3759a2fd2780fcfd3fc663ee0eb179c9ffb049563647630616bd73'),
+                    ('public.external_full_admission_replays','external_full_admission_replays_target_rows_check',
+                        'a9274ac922ccfa886e0150ce182b53d97e73cf7bb96f9d8457963c561ae99f90')
+                ) expected(relation,constraint_name,digest)
+                WHERE NOT EXISTS (
+                    SELECT FROM pg_constraint c WHERE c.conrelid=to_regclass(expected.relation)
+                      AND c.conname=expected.constraint_name AND c.contype='c' AND c.convalidated
+                      AND encode(sha256(convert_to(pg_get_constraintdef(c.oid,false),'UTF8')),'hex')=expected.digest
+                )
+            ) OR NOT EXISTS (
+                SELECT FROM pg_class v WHERE v.oid=to_regclass('public.external_full_admission_replay_reservations')
+                  AND v.relkind='v' AND v.relowner=owner_oid AND v.reloptions IS NULL
+                  AND encode(sha256(convert_to(pg_get_viewdef(v.oid,false),'UTF8')),'hex')=
+                      '1c85ec00017ee870a1d5c452060222d0421323212beda2e1d251d0afeb644a42'
+            ) OR NOT EXISTS (
+                SELECT FROM pg_proc p WHERE p.oid=reserve_function AND p.proowner=owner_oid
+                  AND p.prokind='f' AND p.prorettype='boolean'::regtype AND NOT p.prosecdef
+                  AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+                  AND p.proconfig=ARRAY['search_path=pg_catalog, public']
+                  AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=
+                      'e21528757b89179f5d6d255d6e297318184452fe94573398184e172f8f11c8a3'
+            ) THEN
+                RAISE EXCEPTION 'Uncapped admission recovery schema mismatch';
+            END IF;
+            REVOKE ALL ON FUNCTION public.reserve_external_formal_listing(text,text) FROM PUBLIC;
+            IF has_function_privilege(restricted,reserve_function,'EXECUTE') THEN
+                RAISE EXCEPTION 'Uncapped admission recovery retained prohibited EXECUTE';
+            END IF;
         END IF;
     END IF;
 

@@ -19,7 +19,7 @@ type FullSyncAdmissionEvidence =
 export async function permitFullSyncAdmission(tx: PoolClient, evidence?: FullSyncAdmissionEvidence) {
   if (evidence) {
     await tx.query(`SELECT set_config('hd.external_full_sync_admission','on',true),
-      set_config('hd.external_formal_admission_context',$1,true)`,[JSON.stringify(evidence)]);
+      set_config('hd.external_formal_admission_context',$1,true)`,[JSON.stringify({...evidence,admissionMode:'uncapped'})]);
   } else {
     await tx.query("SET LOCAL hd.external_full_sync_admission = 'on'");
   }

@@ -18,41 +18,56 @@ export const maxAuditedReplayEvents=4527;
 const unconfirmed='SYNC_REPLAY_SEND_UNCONFIRMED';
 export const AdmissionReplayRequest=z.strictObject({
   id:z.uuid(),snapshotId:z.uuid(),csvSha256:digest,capacityReceipt:digest,
-  expectedAdmitted:z.number().int().nonnegative().max(1_050_000),expectedLimit:capacityRows,targetRows:capacityRows,
+  expectedAdmitted:z.number().int().nonnegative().safe(),expectedLimit:capacityRows.nullable(),targetRows:capacityRows.nullable(),
   eventIds:z.array(eventId).min(1).max(maxAuditedReplayEvents).refine(ids=>new Set(ids).size===ids.length),
-}).refine(input=>input.targetRows<=1_000_000&&input.eventIds.length<=500||
-  input.targetRows===auditedReplayLimit&&input.expectedLimit===input.targetRows);
+}).refine(input=>input.targetRows===null?input.expectedLimit===null:
+  input.expectedLimit!==null&&input.expectedAdmitted<=1_050_000&&(input.targetRows<=1_000_000&&input.eventIds.length<=500||
+  input.targetRows===auditedReplayLimit&&input.expectedLimit===input.targetRows));
 export type AdmissionReplayRequest=z.infer<typeof AdmissionReplayRequest>;
-type Snapshot={id:string;sha256:string;rows:number;active:boolean;target:number};
+type Snapshot={id:string;sha256:string;rows:number;active:boolean;target:number|null};
 export type ReplayEvent={event_id:string;source:Source;external_id:string;business_at:Date;operation:'upsert'|'relist'};
 const operatorQueryLimits="SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='2s'; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL jit=off";
 
 // The delta audit covers the retained export as of its frozen frontier. It
 // cannot supply the current admitted/withdrawn counts of a fresh CSV scan.
-async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot) {
-  const {rows:[proof]}=await tx.query<{reservationId:string;highWater:string}>(`
-    SELECT r.id AS "reservationId",p.high_water::text AS "highWater"
+async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=false) {
+  const {rows:[proof]}=await tx.query<{reservationId:string;highWater:string;fresh:boolean}>(`
+    SELECT r.id AS "reservationId",p.high_water::text AS "highWater",
+      $4::bigint IS NOT NULL OR (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp() AS fresh
     FROM external_full_delta_policy p JOIN external_full_sync w USING(id)
-    JOIN external_formal_expansion_operations r ON r.snapshot_id=p.snapshot_id
+    JOIN external_formal_admission_state cap USING(id)
+    CROSS JOIN LATERAL (SELECT to_jsonb(cap)->'uncapped' AS policy) mode
+    CROSS JOIN external_formal_expansion_operations r
     WHERE p.id=1 AND p.phase='delta' AND p.snapshot_id=$1 AND p.retained_snapshot_id=$1
       AND p.audit_cursor=$2 AND p.audit_missing=0 AND p.audit_capacity_excluded=0
-      AND p.event_audit_cursor=p.high_water AND w.receive_cursor>=r.receive_cursor AND r.receive_cursor>=p.high_water
-      AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
-      AND r.rollback_of IS NULL AND r.closed_at IS NULL AND r.prior_limit=1000000
-      AND r.target_limit=$4 AND r.csv_sha256=$3 AND r.apply_cursor=$2
+      AND p.event_audit_cursor=p.high_water AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
+      AND r.rollback_of IS NULL AND r.closed_at IS NULL AND cap.admission_limit IS NOT DISTINCT FROM $4::bigint
+      AND (($4 IS NOT NULL AND r.snapshot_id=p.snapshot_id AND r.prior_limit=1000000 AND r.target_limit=$4
+        AND r.csv_sha256=$3 AND r.apply_cursor=$2 AND w.receive_cursor>=r.receive_cursor AND r.receive_cursor>=p.high_water
+        AND w.capacity_estimate->'targetRows'=to_jsonb($4::bigint))
+       OR ($4 IS NULL AND mode.policy->>'reservationId'=r.id::text AND mode.policy->>'snapshotId'=p.snapshot_id::text
+        AND mode.policy->>'csvSha256'=$3 AND w.receive_cursor>=(mode.policy->>'receiveCursor')::numeric
+        AND (mode.policy->>'receiveCursor')::numeric>=p.high_water
+        AND w.capacity_estimate->>'admissionMode'='uncapped'
+        AND w.capacity_estimate->'decision'->>'admissionMode'='uncapped'
+        AND w.capacity_estimate->'decision'->>'decision'='allow'
+        AND w.capacity_estimate->'decision'->>'evidenceHash'=w.capacity_estimate->>'evidenceHash'
+        AND w.capacity_estimate->'decision'->'targetRows'=w.capacity_estimate->'targetRows'
+        AND (w.capacity_estimate->>'targetRows')::bigint>cap.admitted_count))
       AND w.enabled AND NOT w.paused AND NOT w.disk_paused AND NOT w.capacity_pending
       AND w.received_events=w.applied_events AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->>'snapshotId'=$1::uuid::text
       AND w.capacity_estimate @> '{"allowed":true,"sampleEvidenceSufficient":true,"sampleRows":10000,
-        "targetRows":1050000,"heavyWorkPausePercent":80,"projectedPeakPausePercent":90}'::jsonb
+        "heavyWorkPausePercent":80,"projectedPeakPausePercent":90}'::jsonb
       AND w.capacity_estimate->>'evidenceHash' ~ '^[a-f0-9]{64}$'
       AND EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number=1)
       AND EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number=$2)
       AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number<1)
       AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number>$2)`,
-    [snapshot.id,snapshot.rows,snapshot.sha256,auditedReplayLimit]);
-  if(!proof)throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
-  return {basis:'audited-delta' as const,rows:snapshot.rows,...proof};
+    [snapshot.id,snapshot.rows,snapshot.sha256,snapshot.target]);
+  if(!proof||(!staging&&!proof.fresh))throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
+  return {basis:'audited-delta' as const,rows:snapshot.rows,reservationId:proof.reservationId,
+    highWater:proof.highWater,...(staging?{fresh:proof.fresh}:{})};
 }
 
 export async function requireAdmissionReplayMigration(db:Database) {
@@ -69,10 +84,11 @@ export async function requireAdmissionReplayMigration(db:Database) {
 export async function eligibleReplayEvents(tx:PoolClient,snapshotId:string,eventIds:string[],replayId?:string) {
   return (await tx.query<ReplayEvent>(`SELECT e.event_id::text,e.source,e.external_id,e.business_at,e.operation
     FROM external_full_events e JOIN external_full_snapshots s ON s.id=$1
+    JOIN external_formal_admission_state cap ON cap.id=1
     WHERE e.event_id=ANY($2::numeric[]) AND e.source IN ('che168','dongchedi')
       AND e.external_id ~ '^[0-9]{1,100}$' AND e.applied_at IS NOT NULL AND e.error_code=$3
       AND e.operation IN ('upsert','relist') AND e.business_at>=s.generated_at
-      AND (s.target_rows<>${auditedReplayLimit} OR (
+      AND (cap.admission_limit IS NOT NULL AND s.target_rows<>${auditedReplayLimit} OR (
         e.source='che168' AND e.source_type='new' AND e.operation='upsert'
         -- The INV-1228 grant is limited to these two received-at intervals.
         AND ((e.received_at>=TIMESTAMPTZ '2026-12-28 04:14:47.468381+00'
@@ -80,9 +96,12 @@ export async function eligibleReplayEvents(tx:PoolClient,snapshotId:string,event
           OR (e.received_at>=TIMESTAMPTZ '2026-12-28 08:23:30.268178+00'
           AND e.received_at<TIMESTAMPTZ '2026-12-28 10:59:41.925079+00'))
         AND e.was_public IS FALSE AND e.public_outcome='not_public' AND e.detail_generation IS NULL
-        AND EXISTS(SELECT FROM external_full_delta_policy p JOIN external_formal_expansion_operations r
-          ON r.snapshot_id=p.snapshot_id WHERE p.id=1 AND p.phase='delta' AND p.snapshot_id=s.id
-          AND e.event_id>p.high_water AND e.event_id<=r.receive_cursor AND r.closed_at IS NULL AND r.rollback_of IS NULL)
+        AND EXISTS(SELECT FROM external_full_delta_policy p CROSS JOIN external_formal_expansion_operations r
+          WHERE p.id=1 AND p.phase='delta' AND p.snapshot_id=s.id
+          AND e.event_id>p.high_water AND r.closed_at IS NULL AND r.rollback_of IS NULL
+          AND CASE WHEN cap.admission_limit IS NULL THEN
+            to_jsonb(cap)#>>'{uncapped,reservationId}'=r.id::text AND e.event_id<=(to_jsonb(cap)#>>'{uncapped,receiveCursor}')::numeric
+           ELSE r.snapshot_id=p.snapshot_id AND e.event_id<=r.receive_cursor END)
         AND NOT EXISTS(SELECT FROM external_full_members m WHERE (m.source,m.external_id)=(e.source,e.external_id))
         AND NOT EXISTS(SELECT FROM external_listings l WHERE l.provider='chinacarapi'
           AND (l.platform_id,l.external_id)=(e.source,e.external_id))
@@ -109,7 +128,9 @@ export async function eligibleReplayEvents(tx:PoolClient,snapshotId:string,event
 }
 
 export async function currentReplaySnapshot(tx:PoolClient) {
-  return (await tx.query<Snapshot>(`SELECT id,sha256,rows::int,coalesce(target_rows,0)::int AS target,
+  return (await tx.query<Snapshot>(`SELECT id,sha256,rows::int,
+      CASE WHEN (SELECT admission_limit IS NULL FROM external_formal_admission_state WHERE id=1)
+       THEN NULL ELSE coalesce(target_rows,0)::int END AS target,
       state='complete' AND apply_cursor=rows AND staged=rows AND rows>0 AND bytes>0
       AND archive_pruned_at IS NULL AND sha256 ~ '^[a-f0-9]{64}$' AS active
     FROM external_full_snapshots WHERE state<>'failed' ORDER BY created_at DESC,id DESC LIMIT 1`)).rows[0];
@@ -149,7 +170,7 @@ async function replayStatusInTransaction(tx:PoolClient,id:string) {
           SELECT 1 FROM external_full_events newer WHERE newer.source=i.source AND newer.external_id=i.external_id
            AND newer.event_id>i.event_id)
         THEN 'superseded'
-      WHEN r.target_rows=${auditedReplayLimit} AND w.last_error_code='SYNC_REPLAY_SEND_UNCONFIRMED' THEN 'send_unconfirmed'
+      WHEN (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit}) AND w.last_error_code='SYNC_REPLAY_SEND_UNCONFIRMED' THEN 'send_unconfirmed'
       WHEN w.attempts>=5 AND w.last_error_code='SYNC_DETAIL_NOT_FOUND' THEN 'unresolved_not_found'
       WHEN w.attempts>=5 AND w.last_error_code='SYNC_REPLAY_STATUS_UNVERIFIED' THEN 'unresolved_unverified'
       WHEN w.attempts>=5 THEN 'retry_limit'
@@ -170,7 +191,7 @@ async function replayStatusInTransaction(tx:PoolClient,id:string) {
     FROM external_full_admission_replays r WHERE r.id=$1`,[id]);
   if(!result.rows[0])throw new FullSyncError('SYNC_REPLAY_NOT_FOUND');
   const status=result.rows[0];
-  if(status.targetRows===auditedReplayLimit&&status.state==='pending'){
+  if((status.targetRows===null||status.targetRows===auditedReplayLimit)&&status.state==='pending'){
     const unqueued=status.coverage.deltaOnly-status.coverage.cursor;
     if(unqueued>0)status.items.pending=(status.items.pending??0)+unqueued;
   }
@@ -185,7 +206,7 @@ export async function admissionReplayStatus(db:Database,id:string) {
   });
 }
 
-type AdmissionState={admitted:number;ceiling:number};
+type AdmissionState={admitted:number;ceiling:number|null};
 type AccountState={
   account:{remainingToday:number|null;dailyLimit:number|null;plan:string;product:string}|null;
   account_checked_at:Date|null;account_reserved_ids:number;bulk_ids:number;quota_day:string|null;checked_now:Date;
@@ -235,16 +256,16 @@ async function replayBasis(tx:PoolClient,input:AdmissionReplayRequest,admission:
   const snapshot=await currentReplaySnapshot(tx);
   if(!snapshot?.active||snapshot.id!==input.snapshotId||snapshot.sha256!==input.csvSha256||snapshot.target!==admission.ceiling)
     throw new FullSyncError('SYNC_REPLAY_SNAPSHOT_CHANGED');
-  const csv=snapshot.target===auditedReplayLimit?
+  const csv=snapshot.target===null||snapshot.target===auditedReplayLimit?
     await auditedReplayCoverage(tx,snapshot):await exactReplayCsvCoverage(tx,snapshot);
-  const size=snapshot.target===auditedReplayLimit?ADMISSION_REPLAY_BATCH:500;
+  const size=snapshot.target===null||snapshot.target===auditedReplayLimit?ADMISSION_REPLAY_BATCH:500;
   for(let start=0;start<input.eventIds.length;start+=size){
     const ids=input.eventIds.slice(start,start+size);
     if((await eligibleReplayEvents(tx,snapshot.id,ids)).length!==ids.length)throw new FullSyncError('SYNC_REPLAY_INELIGIBLE');
   }
-  const targetRows=Math.max(admission.ceiling,admission.admitted+input.eventIds.length);
+  const targetRows=admission.ceiling===null?null:Math.max(admission.ceiling,admission.admitted+input.eventIds.length);
   if(targetRows!==input.targetRows)throw new FullSyncError('SYNC_REPLAY_TARGET_MISMATCH');
-  if(targetRows>admission.ceiling&&(await tx.query(
+  if(targetRows!==null&&admission.ceiling!==null&&targetRows>admission.ceiling&&(await tx.query(
     'SELECT 1 FROM external_formal_expansion_operations WHERE rollback_of IS NULL AND closed_at IS NULL')).rowCount)
    throw new FullSyncError('SYNC_REPLAY_TARGET_MISMATCH');
   return {snapshotId:snapshot.id,csvSha256:snapshot.sha256,csv,admitted:admission.admitted,
@@ -297,7 +318,7 @@ export async function prepareAdmissionReplay(db:Database,actor:Actor,request:Adm
     if((await tx.query("SELECT 1 FROM external_full_admission_replays WHERE state IN ('pending','scheduled')")).rowCount)
       throw new FullSyncError('SYNC_REPLAY_PLAN_PENDING');
     const basis=await replayBasis(tx,input,admission);
-    if(input.targetRows===auditedReplayLimit){
+    if(input.targetRows===null||input.targetRows===auditedReplayLimit){
       requireAuditedApproval(state,approval,input.eventIds.length*3);
       if((await tx.query("SELECT 1 FROM external_full_admission_replays WHERE coverage->>'reference'='INV-1228' LIMIT 1")).rowCount)
         throw new FullSyncError('SYNC_REPLAY_CONFLICT');
@@ -307,7 +328,7 @@ export async function prepareAdmissionReplay(db:Database,actor:Actor,request:Adm
     // Keep the unstarted portion out of the reservation view. The admission
     // trigger reads that view for every ordinary new vehicle.
     const proof=approval?.audited;
-    const coverage=target===auditedReplayLimit&&proof?{...basis,cursor:0,accountAt:proof.accountAt,
+    const coverage=(target===null||target===auditedReplayLimit)&&proof?{...basis,cursor:0,accountAt:proof.accountAt,
       reference:'INV-1228',...('basis' in proof?{quotaBasis:proof.basis}:{}),
       accountPlan:state.account.plan,accountProduct:state.account.product,
       sequence:input.eventIds.slice().sort((a,b)=>BigInt(a)<BigInt(b)?-1:1)}:basis;
@@ -315,10 +336,10 @@ export async function prepareAdmissionReplay(db:Database,actor:Actor,request:Adm
       (id,snapshot_id,csv_sha256,capacity_receipt,requested_by,target_rows,request_hash,coverage)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
     [input.id,snapshotId,csvSha256,input.capacityReceipt,actor.id,target,requestHash,JSON.stringify(coverage)]);
-    if(target!==auditedReplayLimit)await tx.query(`INSERT INTO external_full_admission_replay_items(replay_id,event_id,source,external_id)
+    if(target!==null&&target!==auditedReplayLimit)await tx.query(`INSERT INTO external_full_admission_replay_items(replay_id,event_id,source,external_id)
       SELECT $1,e.event_id,e.source,e.external_id FROM external_full_events e WHERE e.event_id=ANY($2::numeric[])`,
     [input.id,input.eventIds]);
-    if(target>admission.ceiling){
+    if(target!==null&&admission.ceiling!==null&&target>admission.ceiling){
       await tx.query('UPDATE external_formal_admission_state SET admission_limit=$1 WHERE id=1',[target]);
       await tx.query('UPDATE external_full_snapshots SET target_rows=$2 WHERE id=$1',[snapshotId,target]);
       await tx.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');
@@ -337,7 +358,7 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
     EXISTS(SELECT FROM external_full_admission_replay_items WHERE replay_id=r.id AND state IN ('pending','scheduled')) AS busy,
     EXISTS(SELECT FROM external_full_admission_replay_items WHERE replay_id=r.id AND state IN
       ('unresolved_not_found','unresolved_unverified','retry_limit','unresolved_no_work')) AS failed,
-    a.admission_limit-a.admitted_count AS slots
+    coalesce(a.admission_limit,(w.capacity_estimate->>'targetRows')::bigint)-a.admitted_count AS slots
     FROM external_full_admission_replays r CROSS JOIN external_full_sync w CROSS JOIN external_formal_admission_state a
     WHERE r.id=$1 AND w.id=1 AND a.id=1`,[planId]);
   if(!plan||plan.busy||plan.failed||!plan.settled)return false;
@@ -347,12 +368,18 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
       id:planId,snapshotId:snapshot.id,csvSha256:snapshot.sha256,capacityReceipt:plan.capacity_receipt,
       expectedAdmitted:admitted,expectedLimit:priorLimit,targetRows:snapshot.target,eventIds:sequence.slice().sort()}))
     throw new FullSyncError('SYNC_REPLAY_CONFLICT');
-  const ids=sequence.slice(cursor,cursor+ADMISSION_REPLAY_BATCH);
-  if(Number(plan.slots)<ids.length||plan.account?.plan!==plan.coverage.accountPlan||
+  // Near a forecast boundary, schedule only the portion covered by this
+  // measurement. Crossing it requires a new decision for the next batch.
+  const size=snapshot.target===null?Math.min(ADMISSION_REPLAY_BATCH,Number(plan.slots)):ADMISSION_REPLAY_BATCH;
+  if(!Number.isSafeInteger(size)||size<=0)return false;
+  const ids=sequence.slice(cursor,cursor+size);
+  if(plan.slots==null||Number(plan.slots)<ids.length||plan.account?.plan!==plan.coverage.accountPlan||
     plan.account?.product!==plan.coverage.accountProduct||
     !replayQuotaAvailable(plan,accountAt,ids.length*3,plan.coverage.quotaBasis==='account-holder-business-no-daily-limit'&&
       plan.coverage.reference==='INV-1228'))return false;
-  const proof=await auditedReplayCoverage(tx,snapshot);
+  const proof=await auditedReplayCoverage(tx,snapshot,true);
+  // A decision can expire between the host check and taking the admission lock.
+  if(!proof.fresh)return false;
   if(proof.highWater!==csv.highWater||proof.reservationId!==csv.reservationId)throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
   const inserted=await tx.query(`INSERT INTO external_full_admission_replay_items(replay_id,event_id,source,external_id)
     SELECT $1,e.event_id,e.source,e.external_id FROM external_full_events e WHERE e.event_id=ANY($2::numeric[])`,[planId,ids]);
@@ -369,7 +396,7 @@ export async function readAuditedReplayJobs(tx:PoolClient,limit:number) {
     FROM external_full_admission_replays r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
     JOIN external_full_work w ON (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail') AND w.generation=i.detail_generation
     JOIN external_full_members m ON (m.source,m.external_id)=(w.source,w.external_id) AND m.desired_generation=w.generation
-    WHERE r.state IN ('pending','scheduled') AND r.target_rows=${auditedReplayLimit} AND i.state='scheduled'
+    WHERE r.state IN ('pending','scheduled') AND (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit}) AND i.state='scheduled'
       AND w.attempts<5 AND w.due_at<=statement_timestamp() AND w.last_error_code IS DISTINCT FROM $1
       AND NOT EXISTS(SELECT FROM external_full_admission_replay_items x
         LEFT JOIN external_full_work d ON (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
@@ -410,19 +437,23 @@ export async function markAuditedReplayRequest(tx:PoolClient,planId:string,ids:s
 export async function checkScheduledReplayDetail(tx:PoolClient,source:Source,id:string,generation:string) {
   const item=(await tx.query<{replay_id:string;event_id:string;business_at:Date;operation:'upsert'|'relist';placeholder_created:boolean;stillCurrent:boolean;canApply:boolean;audited:boolean}>(`
     SELECT item.replay_id,item.event_id::text,denial.business_at,denial.operation,item.placeholder_created,
-      plan.target_rows=${auditedReplayLimit} AS audited,
-      (SELECT s.id=plan.snapshot_id AND s.sha256=plan.csv_sha256 AND s.state='complete' AND s.target_rows=plan.target_rows
+      (plan.target_rows IS NULL OR plan.target_rows=${auditedReplayLimit}) AS audited,
+      (SELECT s.id=plan.snapshot_id AND s.sha256=plan.csv_sha256 AND s.state='complete' AND (plan.target_rows IS NULL OR s.target_rows=plan.target_rows)
         AND s.archive_pruned_at IS NULL FROM external_full_snapshots s WHERE s.state<>'failed'
         ORDER BY s.created_at DESC,s.id DESC LIMIT 1) IS TRUE
-      AND EXISTS (SELECT 1 FROM external_formal_admission_state a WHERE a.id=1 AND a.admission_limit=plan.target_rows)
+      AND EXISTS (SELECT 1 FROM external_formal_admission_state a WHERE a.id=1 AND a.admission_limit IS NOT DISTINCT FROM plan.target_rows)
       AND (plan.target_rows<>${auditedReplayLimit} OR EXISTS (
-        SELECT FROM external_full_delta_policy p JOIN external_formal_expansion_operations r ON r.snapshot_id=p.snapshot_id
+        SELECT FROM external_full_delta_policy p CROSS JOIN external_formal_expansion_operations r
         WHERE p.id=1 AND p.phase='delta' AND p.snapshot_id=plan.snapshot_id AND p.retained_snapshot_id=plan.snapshot_id
           AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
           AND p.high_water::text=plan.coverage#>>'{csv,highWater}' AND p.event_audit_cursor=p.high_water
           AND p.audit_missing=0 AND p.audit_capacity_excluded=0 AND r.closed_at IS NULL AND r.rollback_of IS NULL
-          AND r.id::text=plan.coverage#>>'{csv,reservationId}' AND r.target_limit=plan.target_rows
-          AND r.csv_sha256=plan.csv_sha256 AND denial.source='che168' AND denial.source_type='new'
+          AND r.id::text=plan.coverage#>>'{csv,reservationId}'
+          AND ((r.snapshot_id=p.snapshot_id AND r.target_limit=plan.target_rows AND r.csv_sha256=plan.csv_sha256)
+           OR (plan.target_rows IS NULL AND EXISTS (SELECT FROM external_formal_admission_state cap WHERE cap.id=1
+            AND to_jsonb(cap)#>>'{uncapped,reservationId}'=r.id::text AND to_jsonb(cap)#>>'{uncapped,snapshotId}'=plan.snapshot_id::text
+            AND to_jsonb(cap)#>>'{uncapped,csvSha256}'=plan.csv_sha256)))
+          AND denial.source='che168' AND denial.source_type='new'
           AND denial.operation='upsert' AND denial.error_code='SYNC_LISTING_LIMIT'
           AND denial.public_outcome='not_public' AND denial.was_public IS FALSE AND denial.detail_generation IS NULL))
       AND NOT EXISTS (SELECT 1 FROM external_full_events newer WHERE newer.source=item.source AND newer.external_id=item.external_id
@@ -439,7 +470,9 @@ export async function checkScheduledReplayDetail(tx:PoolClient,source:Source,id:
         AND (plan.target_rows<>${auditedReplayLimit} OR (sync.received_events=sync.applied_events
           AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
           AND sync.capacity_estimate->>'snapshotId'=plan.snapshot_id::text
-          AND sync.capacity_estimate->'targetRows'=to_jsonb(plan.target_rows)
+          AND (sync.capacity_estimate->'targetRows'=to_jsonb(plan.target_rows)
+           OR (plan.target_rows IS NULL AND sync.capacity_estimate->>'admissionMode'='uncapped'
+            AND (sync.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp()))
           AND sync.capacity_estimate->'allowed'='true'::jsonb))) AS "canApply"
     FROM external_full_admission_replay_items item JOIN external_full_admission_replays plan ON plan.id=item.replay_id
     JOIN external_full_events denial ON denial.event_id=item.event_id

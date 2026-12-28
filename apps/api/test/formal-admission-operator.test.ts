@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import test from 'node:test';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {capacitySample,capacityBinding} from '../src/external/full-sync/capacity.js';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {admitFormalListing,permitFullSyncAdmission} from '../src/external/formal-admission.js';
@@ -11,7 +15,7 @@ import {FullSyncError,type Locale} from '../src/external/full-sync/types.js';
 import type {FullSyncClient} from '../src/external/full-sync/client.js';
 import {reserveBulkQuota} from '../src/external/full-sync/quota.js';
 
-test('operator binds native evidence, preserves both cursors and retrieves committed operations',async()=>{
+for(const uncapped of [false,true])test(`operator binds native evidence, preserves both cursors and retrieves committed operations (uncapped=${uncapped})`,async()=>{
  const address=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
  if(!['postgres:','postgresql:'].includes(address.protocol)||address.hostname!=='127.0.0.1'||
    address.pathname!=='/postgres'||address.search||address.hash)throw new Error('This test requires isolated loopback PostgreSQL.');
@@ -119,8 +123,37 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   await changeAdmissionLimit(db,undo,'admission-admin',unexpectedProof);
   assert.deepEqual(await active(),[{id:prior.id,admitted:1000000,ceiling:1000000,target:1000000,pending:true}]);
   await db.pool.query("UPDATE external_full_sync SET capacity_pending=false WHERE id=1");
-  next.id=randomUUID();
-  await extend();
+  const expiresAt=new Date(Date.now()+300000).toISOString();
+  const decision={decision:'allow',expiresAt,evidenceHash:sourceEvidenceHash};
+  const native={...current,admissionMode:'uncapped',targetRows:1010000,
+    decision:{...decision,admissionMode:'uncapped',targetRows:1010000}};
+  if(uncapped){
+   const change=AdmissionChangeRequest.parse({...next,id:randomUUID(),targetRows:null});
+   await db.pool.query("UPDATE external_full_sync SET capacity_estimate=$1 WHERE id=1",[{...current,decision}]);
+   const preview=await inspectAdmissionChange(db,change);
+   assert.ok("forecastTargetRows" in preview);
+   assert.equal(preview.forecastTargetRows,1010000);
+   await db.pool.query("UPDATE external_full_sync SET capacity_estimate=$1 WHERE id=1",
+    [{...current,decision:{...decision,expiresAt:new Date(0).toISOString()}}]);
+   await assert.rejects(inspectAdmissionChange(db,change),/SYNC_ADMISSION_BASIS_CHANGED/);
+   await db.pool.query("UPDATE external_full_sync SET capacity_estimate=$1 WHERE id=1",[{...current,decision}]);
+   const activate=(forecastTargetRows:number)=>changeAdmissionLimit(db,change,'admission-admin',()=>validateAdmissionApproval(JSON.stringify({
+    kind:'formal-admission-capacity-v1',release,request:change,sourceEvidenceHash,sourceTargetRows:1000000,forecastTargetRows,
+    sampleRows:10000,measuredAt:new Date().toISOString(),sourceNativeExpiresAt:expiresAt,heavyWorkPausePercent:80,
+    projectedPeakPausePercent:90,currentUsedBytes:72,diskTotalBytes:100,projectedPeakBytes:86,ioSafe:true,
+   }),change,release,80,0,undefined,90));
+   await assert.rejects(activate(1000000),/SYNC_ADMISSION_BASIS_CHANGED/);
+   await db.pool.query("INSERT INTO backup_gc_leases(reference) VALUES ('backup:renew')");
+   await assert.rejects(activate(1010000),/SYNC_ADMISSION_BACKUP_ACTIVE/);
+   await db.pool.query("DELETE FROM backup_gc_leases WHERE reference='backup:renew'");
+   const saved=await activate(1010000);
+   assert.deepEqual(await changeAdmissionLimit(db,change,'admission-admin',unexpectedProof),saved);
+   assert.deepEqual(await active(),[{id:prior.id,admitted:1000000,ceiling:null,target:1000000,pending:true}]);
+  }else{
+   next.id=randomUUID();
+   await extend();
+  }
+  const reservationId=uncapped?prior.id:next.id;
   await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash)
    VALUES(778,'dongchedi','102','upsert',now(),'[]','fixture')`);
   const claim=()=>db.transaction(async tx=>{
@@ -130,17 +163,27 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   assert.equal(await claim(),false);
   // Simulate the worker accepting a fresh, matching native approval in this isolated fixture.
   await db.pool.query("UPDATE external_full_sync SET capacity_pending=false WHERE id=1");
+  if(uncapped){
+   assert.equal(await claim(),false);
+   for(const invalid of [{...native,decision:{...native.decision,expiresAt:new Date(0).toISOString()}},
+    {...native,targetRows:1000000,decision:{...native.decision,targetRows:1000000}},
+    {...native,decision:{...native.decision,admissionMode:undefined}}]){
+    await db.pool.query("UPDATE external_full_sync SET capacity_estimate=$1 WHERE id=1",[invalid]);
+    assert.equal(await claim(),false);
+   }
+   await db.pool.query("UPDATE external_full_sync SET capacity_estimate=$1 WHERE id=1",[native]);
+  }
   assert.equal(await claim(),true);
   assert.equal(await claim(),true);
-  assert.deepEqual(await active(),[{id:next.id,admitted:1000001,ceiling:1050000,target:1050000,pending:false}]);
-  assert.equal((await db.pool.query("SELECT 1 FROM external_formal_expansion_admissions WHERE reservation_id=$1 AND event_id=778",[next.id])).rowCount,1);
+  assert.deepEqual(await active(),[{id:reservationId,admitted:1000001,ceiling:uncapped?null:1050000,target:uncapped?1000000:1050000,pending:false}]);
+  assert.equal((await db.pool.query("SELECT 1 FROM external_formal_expansion_admissions WHERE reservation_id=$1 AND event_id=778",[reservationId])).rowCount,1);
   assert.equal(AdmissionChangeRequest.safeParse({...undo,rollbackOf:next.id,expectedAdmitted:1_000_001}).success,false);
   await assert.rejects(changeAdmissionLimit(db,{...undo,id:randomUUID(),rollbackOf:next.id},'admission-admin',unexpectedProof),/SYNC_ADMISSION_BASIS_CHANGED/);
   // A fresh 105w native decision and a same-day synthetic account, after the
   // reservation. Exercise the real worker queue and 0055 admission triggers.
   const accountAt=new Date();
   const account={plan:'business',product:'chinacarapi',sources:['che168'],dailyLimit:null,remainingToday:20000};
-  const capacity={...current,targetRows:1050000};
+  const capacity=uncapped?native:{...current,targetRows:1050000};
   await db.pool.query(`UPDATE external_full_sync SET account=$1,account_checked_at=$2,capacity_estimate=$3,
     received_events=1,applied_events=1 WHERE id=1`,[account,accountAt,capacity]);
   await db.pool.query(`UPDATE external_full_events SET applied_at=now() WHERE event_id=778;
@@ -148,10 +191,10 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
       applied_at,error_code,source_type,public_outcome,was_public,received_at)
     SELECT n,'che168',n::text,'upsert',clock_timestamp(),'[]','fixture',now(),'SYNC_LISTING_LIMIT','new','not_public',false,
       CASE WHEN n<2900 THEN TIMESTAMPTZ '2026-12-28 04:14:47.468381+00' ELSE TIMESTAMPTZ '2026-12-28 08:23:30.268178+00' END
-    FROM generate_series(1001,5496) n`);
+    FROM generate_series(1001,5527) n`);
   const actor={id:'admission-admin',requestId:'replay-audit'};
-  const ids=Array.from({length:4496},(_,i)=>String(i+1001));
-  const plan={id:randomUUID(),snapshotId,csvSha256,expectedAdmitted:1000001,expectedLimit:1050000,targetRows:1050000,
+  const ids=Array.from({length:uncapped?4527:4496},(_,i)=>String(i+1001));
+  const plan={id:randomUUID(),snapshotId,csvSha256,expectedAdmitted:1000001,expectedLimit:uncapped?null:1050000,targetRows:uncapped?null:1050000,
     capacityReceipt:'c'.repeat(64),eventIds:ids};
   const approval={workerFence:'7',expiresAt:Date.now()+60000,heavyWorkPausePercent:80 as const,projectedPeakPausePercent:90 as const,
     audited:{nativeEvidenceHash:sourceEvidenceHash,accountAt:accountAt.getTime(),verifiedRemaining:20000,required:ids.length*3,projectedPeakBytes:86}};
@@ -160,8 +203,8 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   await assert.rejects(inspect(),/SYNC_REPLAY_AUDIT_REQUIRED/);
   await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=2 WHERE id=1');
   const start=performance.now();
-  assert.deepEqual((await inspect()).csv,{basis:'audited-delta',rows:2,reservationId:next.id,highWater:'777'});
-  console.info('audited 4496 point checks ms',Math.round(performance.now()-start));
+  assert.deepEqual((await inspect()).csv,{basis:'audited-delta',rows:2,reservationId,highWater:'777'});
+  console.info('audited ' + ids.length + ' point checks ms',Math.round(performance.now()-start));
   await assert.rejects(inspectAdmissionReplay(db,{...plan,eventIds:['778']}),/SYNC_REPLAY_INELIGIBLE/);
   await db.pool.query("UPDATE external_full_events SET received_at='2026-12-28 06:09:09.285272+00' WHERE event_id=1001");
   await assert.rejects(inspectAdmissionReplay(db,{...plan,eventIds:['1001']}),/SYNC_REPLAY_INELIGIBLE/);
@@ -178,7 +221,7 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   await db.pool.query("UPDATE external_full_sync SET account=account||'{\"plan\":\"business\"}'::jsonb WHERE id=1");
   const prepared=await prepareAdmissionReplay(db,actor,plan,confirmed);
   assert.equal(prepared.coverage.quotaBasis,confirmed.audited.basis);
-  assert.deepEqual(prepared.items,{pending:4496});
+  assert.deepEqual(prepared.items,{pending:ids.length});
   assert.equal(prepared.coverage.sequence,undefined);
   assert.deepEqual(await prepareAdmissionReplay(db,actor,plan,confirmed),prepared);
   const calls=new Set<string>();
@@ -195,7 +238,7 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
     const body=JSON.stringify({results,notFound:[]});
     yield {results,notFound:[],rawResponse:{hash:createHash('sha256').update(body).digest('hex'),body}};
   }} as unknown as FullSyncClient;
-  const worker=new FullSyncWorker(db,client,'/fixture',async()=>{});
+  const worker=new FullSyncWorker(db,client,'/fixture',async()=>{},undefined,80,90);
   // The fixture uses a synthetic native receipt. No external client,
   // filesystem or provider is involved in the test.
   worker.heavy=async()=>{};
@@ -208,13 +251,13 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
   try{
     assert.equal(await worker.replayAdmissions(),25);
     assert.equal(await worker.replayAdmissions(),0);
-    assert.deepEqual((await status()).items,{pending:4471,scheduled:25});
+    assert.deepEqual((await status()).items,{pending:ids.length-25,scheduled:25});
     await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash,
       applied_at,source_type,public_outcome,was_public)
       VALUES(6000,'che168','1026','withdraw',now(),'[]','fixture',now(),'removed','not_public',false)`);
     for(let i=0;i<4;i++)await turn();
     assert.equal(calls.size,75);
-    assert.deepEqual((await status()).items,{pending:4471,verified_active:25});
+    assert.deepEqual((await status()).items,{pending:ids.length-25,verified_active:25});
     await db.pool.query('UPDATE external_full_sync SET received_events=2 WHERE id=1');
     assert.equal(await worker.replayAdmissions(),0);
     assert.equal((await status()).coverage.cursor,25);
@@ -223,8 +266,44 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
     await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":75}'::jsonb WHERE id=1");
     assert.equal(await worker.replayAdmissions(),0);
     await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":null}'::jsonb WHERE id=1");
-    assert.equal(await worker.replayAdmissions(),24);
-    assert.deepEqual((await status()).items,{pending:4446,scheduled:24,verified_active:25,superseded:1});
+    if(uncapped){
+      // A bound host renewal must reach SQL before the next slice, even if the
+      // previous receipt expired between ticks. No end-of-tick gate runs here.
+      await db.pool.query(`INSERT INTO external_formal_admissions(source,external_id)
+        SELECT 'dongchedi',g::text FROM generate_series(200001,210000) g;
+        INSERT INTO external_full_members(source,external_id,canonical_id,state,sampled,last_detail_at,locales,report_state)
+        SELECT 'dongchedi',g::text,'sample:'||g,'active',true,now(),ARRAY['zh','en','ru'],'no_report'
+        FROM generate_series(200001,210000) g`);
+      const sample=await capacitySample(db),at=new Date(Date.now()-120000).toISOString();
+      const prior={model:'measured-cohort-v2' as const,cohortHash:sample.cohort_hash,stateHash:sample.state_hash,
+        sampleRows:sample.details,snapshotId,targetRows:1010000,bytesPerDetail:100,at};
+      const binding=capacityBinding(snapshotId,1010000,sample,prior,null,true);
+      const renewal={...binding,decision:'allow',reason:'SYNC_CAPACITY_VERIFIED',schemaVersion:1,
+        model:'hd-ext09-daily-two-v1',diskTotalBytes:100,currentUsedBytes:70,projectedPeakBytes:85,components:{},
+        heavyWorkPausePercent:80,projectedPeakPausePercent:90,measuredAt:new Date().toISOString(),expiresAt};
+      await db.pool.query('UPDATE external_full_sync SET capacity_baseline=$1,capacity_estimate=$2 WHERE id=1',
+        [{detailSample:prior},{...native,...binding,at,decision:{...renewal,expiresAt:at}}]);
+      // Simulate expiry after the preflight, before SQL stages the next batch.
+      assert.equal(await worker.replayAdmissions(),0);
+      assert.equal((await status()).coverage.cursor,25);
+      const directory=await mkdtemp(path.join(tmpdir(),'hd-renew-')),previous=process.env.FULL_SYNC_CAPACITY_DECISION_FILE;
+      try{
+        process.env.FULL_SYNC_CAPACITY_DECISION_FILE=path.join(directory,'ticket.json');
+        await writeFile(process.env.FULL_SYNC_CAPACITY_DECISION_FILE,JSON.stringify(renewal),{mode:0o600});
+        worker.space=async()=>({total:100,available:30,used:.7});
+        worker.heavy=FullSyncWorker.prototype.heavy.bind(worker);
+        assert.equal(await worker.replayAdmissions(),24);
+        const saved=(await worker.state()).capacity_estimate;
+        assert.equal(saved.at,at);
+        assert.deepEqual(saved.decision,renewal);
+      }finally{
+        worker.heavy=async()=>{};
+        if(previous===undefined)delete process.env.FULL_SYNC_CAPACITY_DECISION_FILE;
+        else process.env.FULL_SYNC_CAPACITY_DECISION_FILE=previous;
+        await rm(directory,{recursive:true,force:true});
+      }
+    }else assert.equal(await worker.replayAdmissions(),24);
+    assert.deepEqual((await status()).items,{pending:ids.length-50,scheduled:24,verified_active:25,superseded:1});
     interrupt=true;
     await assert.rejects(turn(),/SYNC_TIMEOUT/);
     assert.equal(calls.size,83);
@@ -233,7 +312,7 @@ test('operator binds native evidence, preserves both cursors and retrieves commi
     assert.equal(await worker.replayAdmissions(),0);
     await turn();
     assert.equal(calls.size,83);
-    assert.deepEqual((await status()).items,{pending:4446,scheduled:16,send_unconfirmed:8,verified_active:25,superseded:1});
+    assert.deepEqual((await status()).items,{pending:ids.length-50,scheduled:16,send_unconfirmed:8,verified_active:25,superseded:1});
     assert.ok([...calls].every(key=>!key.startsWith('1026')));
     // A mixed maintenance page must still advance an ordinary low-priority job.
     await db.transaction(async tx=>{

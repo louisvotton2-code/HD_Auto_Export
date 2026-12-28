@@ -20,10 +20,11 @@ const decisionSchema=z.strictObject({schemaVersion:z.literal(1),model:z.enum(['h
  projectedPeakBytes:bytes.nullable(),diskTotalBytes:bytes.positive(),currentUsedBytes:bytes,
  heavyWorkPausePercent:heavyWorkPausePercentSchema.optional(),
  projectedPeakPausePercent:projectedPeakPausePercentSchema.optional(),
+ admissionMode:z.literal('uncapped').optional(),
  components:z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),z.union([bytes,token])).refine(value=>Object.keys(value).length<=64),
 }).refine(value=>value.decision==='allow'?value.reason==='SYNC_CAPACITY_VERIFIED':value.decision==='blocked'?value.reason==='SYNC_CAPACITY_LIMIT':value.reason==='SYNC_CAPACITY_INSUFFICIENT_SAMPLE'||value.reason==='SYNC_CAPACITY_WAITING_MEASUREMENT');
 export type CapacityDecision=z.infer<typeof decisionSchema>;
-export type CapacityBinding={snapshotId:string;targetRows:number;sampleRows:number;evidenceHash:string};
+export type CapacityBinding={snapshotId:string;targetRows:number;sampleRows:number;evidenceHash:string;admissionMode?:'uncapped'};
 export type CapacityDisk={total:number;available:number;used:number};
 export type CapacityResult={allowed:boolean;code:string|null;decision:CapacityDecision|null};
 /** Private, bounded, one-inode read. Atomic host rename cannot expose a half-written file. */
@@ -47,7 +48,7 @@ export async function readCapacityDecision(file:string|undefined,binding:Capacit
   if(measured>now+60_000||expires<=now||expires<=measured||expires-measured>600_000||d.currentUsedBytes>d.diskTotalBytes||d.diskTotalBytes!==disk.total||d.projectedPeakBytes!==null&&d.projectedPeakBytes<d.currentUsedBytes)return wait;
   const actualThreshold=d.heavyWorkPausePercent??defaultHeavyWorkPausePercent;
   const forecastThreshold=d.projectedPeakPausePercent??actualThreshold;
-  if(d.snapshotId!==binding.snapshotId||d.targetRows!==binding.targetRows||d.sampleRows!==binding.sampleRows||d.evidenceHash!==binding.evidenceHash||
+  if(d.admissionMode!==binding.admissionMode||d.snapshotId!==binding.snapshotId||d.targetRows!==binding.targetRows||d.sampleRows!==binding.sampleRows||d.evidenceHash!==binding.evidenceHash||
    actualThreshold!==heavyWorkPausePercent||forecastThreshold!==projectedPeakPausePercent)return wait;
   if((d.projectedPeakBytes!==null&&reachedDiskPercent(d.projectedPeakBytes,d.diskTotalBytes,projectedPeakPausePercent))||
    reachedHeavyWorkPause(d.currentUsedBytes,d.diskTotalBytes,heavyWorkPausePercent))return {...wait,decision:d,code:'SYNC_CAPACITY_LIMIT'};
@@ -79,11 +80,12 @@ export function validMeasuredCohort(value:unknown,sample:CapacitySample):value i
  if(!value||typeof value!=='object')return false;const p=value as Partial<MeasuredCohort>;
  return p.model==='measured-cohort-v2'&&p.cohortHash===sample.cohort_hash&&p.sampleRows===sample.details&&typeof p.stateHash==='string'&&/^[a-f0-9]{64}$/.test(p.stateHash)&&typeof p.snapshotId==='string'&&typeof p.targetRows==='number'&&Number.isSafeInteger(p.targetRows)&&p.targetRows>0&&typeof p.bytesPerDetail==='number'&&Number.isFinite(p.bytesPerDetail)&&p.bytesPerDetail>0;
 }
-export function capacityBinding(snapshotId:string,targetRows:number,sample:CapacitySample,baseline:MeasuredCohort|null,lifecycleEpoch:string|null=null):CapacityBinding{
+export function capacityBinding(snapshotId:string,targetRows:number,sample:CapacitySample,baseline:MeasuredCohort|null,lifecycleEpoch:string|null=null,uncapped=false):CapacityBinding{
  // A checked same-shape refresh can reuse a receipt. Lifecycle changes still
  // retire the old receipt even if the sampled vehicle later has the same shape.
  const history=baseline?{model:baseline.model,cohortHash:baseline.cohortHash,stateHash:baseline.stateHash,sampleRows:baseline.sampleRows,snapshotId:baseline.snapshotId,targetRows:baseline.targetRows,bytesPerDetail:baseline.bytesPerDetail}:null;
- return {snapshotId,targetRows,sampleRows:sample.details,evidenceHash:jsonHash({model:'hd-ext07-evidence-v2',snapshotId,targetRows,cohortHash:sample.cohort_hash,stateHash:sample.state_hash,lifecycleEpoch,history})};
+ const mode=uncapped?{admissionMode:'uncapped' as const}:{};
+ return {snapshotId,targetRows,sampleRows:sample.details,...mode,evidenceHash:jsonHash({model:'hd-ext07-evidence-v2',snapshotId,targetRows,cohortHash:sample.cohort_hash,stateHash:sample.state_hash,lifecycleEpoch,history,...mode})};
 }
 
 export async function advanceCapacitySampleLifecycle(tx:PoolClient) {
@@ -104,17 +106,24 @@ export async function verifiedSnapshotTarget(tx:PoolClient,snapshotId:string) {
          AND i.withdrawn AND i.business_at>=snapshot.generated_at)
       AND NOT EXISTS(SELECT 1 FROM external_full_members m WHERE m.source=s.source AND m.external_id=s.external_id
         AND m.state='withdrawn' AND m.business_at>=snapshot.generated_at)
-    ORDER BY s.row_number LIMIT greatest(0,a.admission_limit-a.admitted_count)
+    ORDER BY s.row_number LIMIT CASE WHEN a.admission_limit IS NOT NULL THEN greatest(0,a.admission_limit-a.admitted_count) END
    ) eligible
   ) END AS target_rows FROM external_formal_admission_state a
   CROSS JOIN external_full_snapshots snapshot WHERE a.id=1 AND snapshot.id=$1`,[snapshotId,DEFAULT_FORMAL_LISTING_LIMIT]);
  return result.rows[0]!.target_rows;
 }
 
-export function capacityTarget(snapshot:{rows:string|number;target_rows:string|number|null;admitted_count:string|number;admission_limit:string|number}) {
+/** Forecast enough growth for one more measurement band. Its end triggers a
+ * fresh byte estimate, never a permanent denial of a supplier identity. */
+export function uncappedForecastRows(admitted:number,rows:number,previous:number){
+ return Math.max(rows,previous,(Math.floor(admitted/10000)+1)*10000);
+}
+
+export function capacityTarget(snapshot:{rows:string|number;target_rows:string|number|null;admitted_count:string|number;admission_limit:string|number|null}) {
  // Older snapshots have only the raw CSV count. Preserve the format and use a
  // capped interpretation until a fresh verified snapshot supplies a bound.
  const admitted=Number(snapshot.admitted_count);
+ if(snapshot.admission_limit===null)return uncappedForecastRows(admitted,Number(snapshot.rows),Number(snapshot.target_rows));
  const fallback=Math.min(Number(snapshot.admission_limit), Number(snapshot.rows));
  return Math.max(admitted, snapshot.target_rows===null ? fallback : Number(snapshot.target_rows));
 }

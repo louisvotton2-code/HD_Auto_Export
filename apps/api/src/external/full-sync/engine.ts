@@ -162,10 +162,31 @@ export class FullSyncWorker{
   const snapshot=await this.capacitySnapshot();
   const sample=await capacitySample(this.db),prior=state.capacity_baseline?.detailSample;
   const enough=snapshot&&completeCapacitySample(snapshot,sample)&&validMeasuredCohort(prior,sample);
-  const result=enough?await this.readHostCapacityDecision(
-   capacityBinding(snapshot.id,capacityTarget(snapshot),sample,prior,state.capacity_baseline?.sampleLifecycleEpoch??null),
-   disk):{allowed:false,code:'SYNC_CAPACITY_INSUFFICIENT_SAMPLE'};
+  const result:Awaited<ReturnType<typeof readCapacityDecision>>=enough?await this.readHostCapacityDecision(
+   capacityBinding(snapshot.id,capacityTarget(snapshot),sample,prior,state.capacity_baseline?.sampleLifecycleEpoch??null,snapshot.admission_limit===null),
+   disk):{allowed:false,code:'SYNC_CAPACITY_INSUFFICIENT_SAMPLE',decision:null};
   if(!result.allowed){await this.db.pool.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');throw new FullSyncError(result.code!);}
+  // Replay precedes the end-of-tick capacity gate. Persist an independently
+  // validated renewal before SQL gates look at the previous, possibly expired
+  // decision. Do not refresh measurement age or clear a concurrent pause.
+  const decision=result.decision,estimate=state.capacity_estimate;
+  if(decision?.admissionMode==='uncapped'&&estimate?.decision?.expiresAt!==decision.expiresAt){
+   const renewed=await this.transaction(async tx=>{
+    const changed=await tx.query(`UPDATE external_full_sync SET capacity_estimate=capacity_estimate||$1::jsonb
+     WHERE id=1 AND enabled AND NOT paused AND NOT disk_paused AND NOT capacity_pending
+       AND capacity_estimate=$2::jsonb AND capacity_baseline=$3::jsonb
+       AND capacity_estimate @> $4::jsonb AND last_capacity_sample=$5
+       AND $6::timestamptz>clock_timestamp()`,
+    [{decision,estimatedBytes:decision.projectedPeakBytes},estimate,state.capacity_baseline,
+     {admissionMode:'uncapped',allowed:true,sampleEvidenceSufficient:true,snapshotId:decision.snapshotId,
+      targetRows:decision.targetRows,sampleRows:decision.sampleRows,evidenceHash:decision.evidenceHash,
+      heavyWorkPausePercent:80,projectedPeakPausePercent:90},decision.sampleRows,decision.expiresAt]);
+    if(changed.rowCount===1)return true;
+    await tx.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');
+    return false;
+   });
+   if(!renewed)throw new FullSyncError('SYNC_CAPACITY_PENDING');
+  }
  }
  private async capacitySnapshot(id?:string):Promise<CapacitySnapshot|undefined>{
   return (await this.db.pool.query<CapacitySnapshot>(`SELECT s.id,s.rows,s.target_rows,s.bytes,a.admitted_count,a.admission_limit
@@ -266,7 +287,7 @@ export class FullSyncWorker{
    ), eligible AS (SELECT e.*,a.external_id IS NOT NULL AS admitted,
    coalesce(e.event_id<=boundary.high_water,false) AS in_boundary,
    coalesce((e.operation='upsert' AND f.active AND f.locale_mask=7) OR (e.operation='relist' AND l.published_at IS NOT NULL),false) AS urgent,
-   admission.admitted_count >= admission.admission_limit AS at_limit FROM external_full_events e
+   coalesce(admission.admitted_count >= admission.admission_limit,false) AS at_limit FROM external_full_events e
    CROSS JOIN external_formal_admission_state admission CROSS JOIN boundary
    LEFT JOIN external_formal_admissions a USING(source,external_id)
    LEFT JOIN external_listings l ON l.provider='chinacarapi' AND l.platform_id=e.source AND l.external_id=e.external_id
@@ -297,8 +318,8 @@ export class FullSyncWorker{
      WHERE l.provider='chinacarapi' AND l.platform_id=$1 AND l.external_id=$2`,[event.source,event.external_id])).rows[0];
     if(!known&&withdraw)await rememberFormalWithdrawal(tx,event.source,event.external_id,event.event_id,at);
     if(!known&&!withdraw&&!blockedByWithdrawal){
-     const gates=(await tx.query(`SELECT admitted_count >= admission_limit AS at_limit,
-        (admission_limit>$1 OR EXISTS(SELECT 1 FROM external_full_delta_policy)) AND
+     const gates=(await tx.query(`SELECT coalesce(admitted_count >= admission_limit,false) AS at_limit,
+        (admission_limit IS NULL OR admission_limit>$1 OR EXISTS(SELECT 1 FROM external_full_delta_policy)) AND
           EXISTS (SELECT 1 FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))
           OR EXISTS(SELECT 1 FROM external_full_delta_policy WHERE phase='recovery' OR cursor_invalid) AS snapshot_first,
         enabled AND NOT paused AND NOT disk_paused AND NOT capacity_pending AS can_expand
@@ -354,10 +375,10 @@ export class FullSyncWorker{
   const pending=await this.transaction(async tx=>{
    await tx.query('SELECT pg_advisory_xact_lock(78291332)');
    const snapshot=await currentReplaySnapshot(tx);
-   const plan=(await tx.query(`SELECT r.*,a.admission_limit=r.target_rows AS ceiling_matches FROM external_full_admission_replays r
+   const plan=(await tx.query(`SELECT r.*,a.admission_limit IS NOT DISTINCT FROM r.target_rows AS ceiling_matches FROM external_full_admission_replays r
     CROSS JOIN external_formal_admission_state a WHERE r.id=$1 AND a.id=1 FOR UPDATE OF r`,[prepared.id])).rows[0]!;
    const scopeCurrent=snapshot?.active&&snapshot.id===plan.snapshot_id&&snapshot.sha256===plan.csv_sha256
-    &&snapshot.target===Number(plan.target_rows)&&plan.ceiling_matches;
+    &&snapshot.target===(plan.target_rows===null?null:Number(plan.target_rows))&&plan.ceiling_matches;
    const stopped=(await tx.query(`SELECT i.*,i.detail_generation::text AS generation,
      CASE WHEN w.attempts>=5 AND w.last_error_code='SYNC_DETAIL_NOT_FOUND' THEN 'unresolved_not_found'
           WHEN w.attempts>=5 AND w.last_error_code='SYNC_REPLAY_STATUS_UNVERIFIED' THEN 'unresolved_unverified'
@@ -380,7 +401,7 @@ export class FullSyncWorker{
    if(prepared.state!=='pending')return false;
    // Do not repeat the expensive capacity check while a previous slice is
    // still in flight or requires reconciliation.
-   if(Number(plan.target_rows)===auditedReplayLimit&&
+   if((plan.target_rows===null||Number(plan.target_rows)===auditedReplayLimit)&&
       (await tx.query(`SELECT 1 FROM external_full_admission_replay_items WHERE replay_id=$1
         AND state NOT IN ('superseded','verified_active','verified_withdrawn','already_admitted') LIMIT 1`,[plan.id])).rowCount)
      return false;
@@ -390,11 +411,11 @@ export class FullSyncWorker{
   await this.heavy();
   return this.transaction(async tx=>{
    await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-   const plan=(await tx.query<{id:string;snapshot_id:string;csv_sha256:string;target_rows:number}>(
+   const plan=(await tx.query<{id:string;snapshot_id:string;csv_sha256:string;target_rows:number|null}>(
     "SELECT id,snapshot_id,csv_sha256,target_rows::int FROM external_full_admission_replays WHERE id=$1 AND state='pending' FOR UPDATE",[prepared.id])).rows[0];
    if(!plan)return 0;
    const snapshot=await currentReplaySnapshot(tx);
-   const {ceiling,canAdmit}=(await tx.query<{ceiling:number;canAdmit:boolean}>(`SELECT admission_limit::int AS ceiling,
+   const {ceiling,canAdmit}=(await tx.query<{ceiling:number|null;canAdmit:boolean}>(`SELECT admission_limit::int AS ceiling,
     enabled AND NOT paused AND NOT disk_paused AND NOT capacity_pending AND last_capacity_sample>0 AS "canAdmit"
     FROM external_full_sync s CROSS JOIN external_formal_admission_state a WHERE s.id=1 AND a.id=1`)).rows[0]!;
    if(!snapshot?.active||snapshot.id!==plan.snapshot_id||snapshot.sha256!==plan.csv_sha256||
@@ -404,7 +425,7 @@ export class FullSyncWorker{
     return 0;
    }
    if(!canAdmit||!await physicalCleanupAllowed(tx))return 0;
-   if(plan.target_rows===auditedReplayLimit&&!await stageAuditedReplayBatch(tx,snapshot,plan.id))return 0;
+   if((plan.target_rows===null||plan.target_rows===auditedReplayLimit)&&!await stageAuditedReplayBatch(tx,snapshot,plan.id))return 0;
    const requested=(await tx.query<{event_id:string;source:Source;external_id:string}>(`SELECT event_id::text,source,external_id
      FROM external_full_admission_replay_items WHERE replay_id=$1 AND state='pending' ORDER BY event_id LIMIT $2`,
     [plan.id,ADMISSION_REPLAY_BATCH])).rows;
@@ -555,7 +576,7 @@ export class FullSyncWorker{
   const enoughSample=ready&&measuredSample!==null;
   const actualPerDetail=enoughSample?mean:null;
   const projectedBytesPerDetail=enoughSample?Math.max(mean,measuredSample!.bytesPerDetail):null;
-  const fixedBytes=sqlStagingBytes+archiveBytes+Number(wal),binding=capacityBinding(snapshotId,rows,sample,measuredSample,state.capacity_baseline?.sampleLifecycleEpoch??null);
+  const fixedBytes=sqlStagingBytes+archiveBytes+Number(wal),binding=capacityBinding(snapshotId,rows,sample,measuredSample,state.capacity_baseline?.sampleLifecycleEpoch??null,snapshot?.admission_limit===null);
   const approved=Number(process.env.FULL_SYNC_CAPACITY_APPROVED_BYTES??0);
   const admission=enoughSample?await this.readHostCapacityDecision(binding,disk,approved):{allowed:false,code:'SYNC_CAPACITY_INSUFFICIENT_SAMPLE',decision:null};
   const allowed=admission.allowed&&state.enabled&&!state.paused;
@@ -589,7 +610,7 @@ export class FullSyncWorker{
    const snap=(await tx.query("SELECT * FROM external_full_snapshots WHERE id=$1 AND state IN('verified','applying') FOR UPDATE",[id])).rows[0];if(!snap)return 0;
    await tx.query('SELECT pg_advisory_xact_lock(78291332)');
    const {reached:atLimit,expanded}=(await tx.query<{reached:boolean;expanded:boolean}>(`SELECT
-    admitted_count >= admission_limit AS reached, admission_limit > $1 AS expanded
+    coalesce(admitted_count >= admission_limit,false) AS reached, admission_limit IS NULL OR admission_limit > $1 AS expanded
     FROM external_formal_admission_state WHERE id=1`,[DEFAULT_FORMAL_LISTING_LIMIT])).rows[0]!;
    // When full, jump over unadmitted rows but still refresh every admitted
    // member in the export, including those after the initial CSV rows.
@@ -607,7 +628,7 @@ export class FullSyncWorker{
     // At the ceiling the SELECT has already checked the retained admission ledger.
     const admitted=!withdrawn&&(atLimit||await admitFormalListing(tx,entry.source,entry.external_id));
     if(!withdrawn&&!admitted&&!ceilingReached){
-     ceilingReached=(await tx.query<{reached:boolean}>('SELECT admitted_count >= admission_limit AS reached FROM external_formal_admission_state WHERE id=1')).rows[0]!.reached;
+     ceilingReached=(await tx.query<{reached:boolean}>('SELECT coalesce(admitted_count >= admission_limit,false) AS reached FROM external_formal_admission_state WHERE id=1')).rows[0]!.reached;
      if(!ceilingReached)break; // Retry this row when the temporary capacity gate reopens.
     }
     last=entry.row_number;processed++;
@@ -1267,14 +1288,14 @@ export class FullSyncWorker{
   const estimate=state.capacity_estimate,age=Date.now()-Date.parse(estimate?.at);
   if(ready&&validMeasuredCohort(prior,sample)&&(sample.withdrawn>0||prior.stateHash===sample.state_hash)
     &&estimate?.sampleEvidenceSufficient===true&&age>=0&&age<capacityMeasurementMaxAgeMs) {
-   const binding=capacityBinding(snapshot.id,capacityTarget(snapshot),sample,prior,state.capacity_baseline?.sampleLifecycleEpoch??null);
+   const binding=capacityBinding(snapshot.id,capacityTarget(snapshot),sample,prior,state.capacity_baseline?.sampleLifecycleEpoch??null,snapshot.admission_limit===null);
    if(estimate.evidenceHash===binding.evidenceHash) {
     const approval=await this.readHostCapacityDecision(binding,disk);
     const allowed=approval.allowed&&state.enabled&&!state.paused;
     const reason=!state.enabled||state.paused?'SYNC_HEAVY_PAUSED':approval.code;
     const estimatedBytes=approval.decision?.projectedPeakBytes??null;
     // Keep the physical observation timestamp. Rechecking a receipt is not a measurement.
-    if(state.capacity_pending===allowed||estimate.allowed!==allowed||estimate.reason!==reason||estimate.estimatedBytes!==estimatedBytes||
+    if(estimate.decision?.expiresAt!==approval.decision?.expiresAt||state.capacity_pending===allowed||estimate.allowed!==allowed||estimate.reason!==reason||estimate.estimatedBytes!==estimatedBytes||
       estimate.heavyWorkPausePercent!==this.heavyWorkPausePercent||estimate.projectedPeakPausePercent!==this.projectedPeakPausePercent||
       (allowed&&Number(state.last_capacity_sample)!==sample.details)) {
      await this.db.pool.query(`UPDATE external_full_sync SET capacity_estimate=capacity_estimate||$1::jsonb,capacity_pending=NOT $2,

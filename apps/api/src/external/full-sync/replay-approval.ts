@@ -15,7 +15,7 @@ const quotaBasis={requiredInitialDetailIds:count,operatorApprovedRetryIds:count,
 const holderBasis='account-holder-business-no-daily-limit';
 const batch = z.strictObject({
   id: z.uuid(), snapshotId: z.uuid(), csvSha256: digest,
-  expectedAdmitted: count, expectedLimit: count, targetRows: count,
+  expectedAdmitted: count, expectedLimit: count.nullable(), targetRows: count.nullable(),
   eventCount: count.min(1).max(maxAuditedReplayEvents), eventSetSha256: digest,
 });
 const prospective = z.object({
@@ -67,7 +67,7 @@ export function validateReplayApproval(plan: AdmissionReplayRequest, expectedRel
     // An older receipt bound both checks below the same limit using the peak.
     // Split policies need an independent observation of physical disk usage.
     const currentUsedBytes = forecast.currentUsedBytes ?? (split ? null : forecast.estimatedPeakBytes);
-    const audited = targetRows===auditedReplayLimit;
+    const audited = targetRows===null||targetRows===auditedReplayLimit;
     const required=quota.requiredInitialDetailIds+quota.operatorApprovedRetryIds;
     const quotaProof='basis' in quota?{basis:quota.basis,reference:quota.reference}:
       {verifiedRemaining:quota.verifiedRemainingDetailIds};

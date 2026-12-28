@@ -27,6 +27,21 @@ class CapacityDecisionTests(unittest.TestCase):
         self.assertEqual(result['evidenceHash'], 'a'*64)
         self.assertEqual(result['expiresAt'], '2026-11-14T00:10:00Z')
 
+    def test_uncapped_receipt_has_explicit_binding_and_keeps_physical_limits(self):
+        active = dict(self.input, admissionMode='uncapped', targetRows=1_060_000,
+                      heavyWorkPausePercent=80, projectedPeakPausePercent=90,
+                      currentUsedBytes=799, projectedPeakBytes=899)
+        result = m.decision(active, self.now)
+        self.assertEqual(result['decision'], 'allow')
+        self.assertEqual(result['admissionMode'], 'uncapped')
+        self.assertEqual(result['targetRows'], 1_060_000)
+        for change in ({'currentUsedBytes':800}, {'projectedPeakBytes':900}):
+            self.assertEqual(m.decision(active | change, self.now)['decision'], 'blocked')
+        for change in ({'admissionMode':None}, {'sampleRows':10001}, {'admissionTargetRows':1000000},
+                       {'projectedPeakPausePercent':80}, {'heavyWorkPausePercent':70}):
+            with self.assertRaises(ValueError):
+                m.decision(active | change, self.now)
+
     def test_exact_threshold_blocks(self):
         self.input['projectedPeakBytes'] = 700
         self.assertEqual(m.decision(self.input, self.now)['decision'], 'blocked')

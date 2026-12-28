@@ -247,6 +247,35 @@ class StaffCatalogRestoreAcl(unittest.TestCase):
         self.assertIn("has_function_privilege(restricted,admission_function,'EXECUTE')", sql)
 
 
+    def test_recovery_binds_uncapped_ledger_policy_and_reservation_function(self):
+        sql = (restore.HERE/'restore-staff-catalog-acl.sql').read_text()
+        migration = (restore.HERE.parents[2]/'apps/api/migrations/0072_uncapped_admission.sql').read_bytes()
+        source, = re.findall(rb'CREATE OR REPLACE FUNCTION public\.reserve_external_formal_listing\(.*?AS \$\$(.*?)\$\$;',
+                             migration, re.DOTALL)
+        for raw in (migration, source):
+            self.assertIn(hashlib.sha256(raw).hexdigest(), sql)
+        self.assertIn('created_at=uncapped_migration AND hash IS NOT DISTINCT FROM uncapped_hash', sql)
+        self.assertIn('external_formal_admission_policy', sql)
+        self.assertIn('REVOKE ALL ON FUNCTION public.reserve_external_formal_listing(text,text) FROM PUBLIC', sql)
+        self.assertIn("has_function_privilege(restricted,reserve_function,'EXECUTE')", sql)
+        # First-party recovery only restores the retained identities, never a live supplier grant.
+        copies = {name: cols for name, cols, _ in data._copy_tables(True)}
+        self.assertEqual(copies['external_formal_admission_state'], 'id,admitted_count')
+        self.assertEqual(copies['external_full_sync'], 'id,enabled,paused')
+        self.assertNotIn('external_full_admission_replays', copies)
+
+    def test_uncapped_first_party_restore_rejects_active_grants(self):
+        for responses, count in [([b'f'],1), ([b't',b't'],2), ([b't',b'f'],2)]:
+            with self.subTest(responses=responses):
+                read = unittest.mock.Mock(side_effect=responses)
+                if responses[-1] == b'f' and count == 2:
+                    with self.assertRaisesRegex(ValueError, 'active supplier policy'):
+                        restore.verify_uncapped_recovery(read)
+                else:
+                    restore.verify_uncapped_recovery(read)
+                self.assertEqual(read.call_count,count)
+
+
 class FirstPartyPixelSettings(unittest.TestCase):
     def test_supplier_settings_are_staged_and_staff_settings_remain_in_the_dump(self):
         options = data.dump_options()
