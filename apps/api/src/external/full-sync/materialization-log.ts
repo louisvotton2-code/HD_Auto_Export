@@ -6,7 +6,7 @@ type ObservedDetailLane=ReservedDetailLane|'price';
 
 export type FormalWriteStage='listing_lookup'|'listing_upsert'|'listing_same_material'|'public_projection'|'listing_binding';
 export type DetailWriteStage=FormalWriteStage|'source_heads'|'load_source_documents'|'media_and_segments'|'representative';
-type Stage=DetailWriteStage|'lock_job'|'load_pending_refs'|'prepare_member'|'finish_job'|'commit';
+type Stage=DetailWriteStage|'lock_job'|'load_pending_refs'|'first_eligibility'|'prepare_member'|'finish_job'|'commit';
 type Result='applied'|'skipped'|'failed';
 type Breakdown=Partial<Record<Stage,number>>;
 export type DetailMaterializationObservation={

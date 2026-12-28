@@ -2,7 +2,9 @@ import type {PoolClient} from 'pg';
 import {loadSourceDocumentRefs,type SourceDocument,type SourceDocumentReference} from '../sources/index.js';
 import {jsonHash} from '../normalize.js';
 import {positiveCny} from './relist-audit-evidence.js';
-import {FullSyncError,type Source} from './types.js';
+import type {Source} from './types.js';
+
+export const aliasReviewCode='SYNC_NEW_ONLY_ALIAS_REVIEW';
 
 // Only the two explicit operator actions set this marker. A normal pause,
 // resume, a process restart or an idempotent retry cannot change the policy.
@@ -91,7 +93,7 @@ export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Sou
 // For a first listing, never bind an existing group or merge an older head.
 // Preserve the archived job if any language is missing or conflicts.
 export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
- docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'> {
+ docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'|'alias_review'> {
  const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean;event_id:string;source_type:string;
   document_refs:SourceDocumentReference[];payload_hash:string}>(`SELECT e.business_at,e.event_id::text,e.source_type,e.document_refs,e.payload_hash,
    ${completedInputSql('w')} AS ready FROM external_full_members member
@@ -115,27 +117,9 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
     `,[source,id,generation,replayEvent??null,held]);
  if(!proof)return 'conflict';
  if(!proof.ready)return 'defer';
- if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return 'conflict';
- // Only a never-admitted denial may be retired without a public write. The
- // existing replay branch archives the evidence and records a tombstone.
- const removed=replayEvent!==undefined&&docs.every(doc=>{
-  const status=(doc.payload as {status?:string}|null)?.status;
-  return status==='removed'||status==='withdrawn';
- });
- let price:bigint|null=null,updatedAt:string|null=null;
- for(const doc of docs){
-  const payload=doc.payload as Record<string,unknown>;
-  if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
-    doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||(!removed&&payload.status!=='active')||
-    payload.duplicate_of||payload.duplicateOf||payload.alsoListedOn&&(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.length))return 'conflict';
-  const amount=removed?null:positiveCny((payload.price as {cny?:unknown}|null)?.cny);
-  const stamp=doc.sourceUpdatedAt;
-  if((!removed&&amount===null)||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
-    !Number.isFinite(Date.parse(doc.observedAt))||Date.parse(stamp)>Date.parse(doc.observedAt)||
-    price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
-  price=amount;updatedAt=stamp;
- }
- if(removed)return 'verified';
+ const verdict=checkFirstDocuments(docs,source,id,proof.business_at,held&&proof.source_type==='new',replayEvent!==undefined);
+ if(verdict.result!=='verified')return verdict.result;
+ const price=verdict.price;
  // A fresh price or relist can supersede the first event while the hold is
  // active. Three agreeing translations are insufficient if they all contain
  // the same stale price. Use the archived event bound to this generation.
@@ -149,4 +133,37 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
     jsonHash(event)!==proof.payload_hash||positiveCny(event.newPrice?.cny)!==price)return 'conflict';
  }
  return 'verified';
+}
+
+// The alias exception is a review outcome, never permission to publish.
+export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:string,businessAt:Date,
+ held:boolean,replay:boolean):{result:'verified'|'conflict'|'alias_review';price?:bigint|null} {
+ const conflict={result:'conflict'} as const;
+ if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return conflict;
+ // Only a never-admitted denial may be retired without a public write. The
+ // existing replay branch archives the evidence and records a tombstone.
+ const removed=replay&&docs.every(doc=>{
+  const status=(doc.payload as {status?:string}|null)?.status;
+  return status==='removed'||status==='withdrawn';
+ });
+ let price:bigint|null=null,updatedAt:string|null=null;
+ let hasAlias=false;
+ for(const doc of docs){
+  const payload=doc.payload as Record<string,unknown>;
+  if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
+    doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||(!removed&&payload.status!=='active')||
+    payload.duplicate_of||payload.duplicateOf)return conflict;
+  if(payload.alsoListedOn!=null){
+   if(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.some(link=>!link||typeof link!=='object'||Array.isArray(link)))return conflict;
+   if(payload.alsoListedOn.length)hasAlias=true;
+  }
+  const amount=removed?null:positiveCny((payload.price as {cny?:unknown}|null)?.cny);
+  const stamp=doc.sourceUpdatedAt;
+  if((!removed&&amount===null)||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<businessAt.getTime()||
+    !Number.isFinite(Date.parse(doc.observedAt))||Date.parse(stamp)>Date.parse(doc.observedAt)||
+    price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return conflict;
+  price=amount;updatedAt=stamp;
+ }
+ if(hasAlias)return held&&!removed?{result:'alias_review'}:conflict;
+ return {result:'verified',price};
 }

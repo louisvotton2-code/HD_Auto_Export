@@ -1,7 +1,7 @@
 import type {PoolClient} from 'pg';
 import type {QueuedDetail} from './delta-census.js';
 import type {Source} from './types.js';
-import {firstListingSql} from './supplier-changes.js';
+import {aliasReviewCode,firstListingSql} from './supplier-changes.js';
 
 export type ReservedDetailLane='new'|'maintenance';
 export type DetailCandidate=QueuedDetail&{desired_generation:string};
@@ -47,7 +47,7 @@ const newDetailCandidates=(newOnly:boolean)=>`SELECT w.source,w.external_id,w.ki
  LEFT JOIN LATERAL (${publicRepresentative} LIMIT 1) representative(found) ON true
  LEFT JOIN LATERAL (${newerPendingDetailEvent} LIMIT 1) newer(found) ON true
  WHERE replay.found IS NULL AND prior.found IS NULL AND representative.found IS NULL AND newer.found IS NULL
- ${newOnly?`AND m.state='pending' AND m.applied_generation=0 AND ${firstListingSql}`:''}`;
+ ${newOnly?`AND w.last_error_code IS DISTINCT FROM '${aliasReviewCode}' AND m.state='pending' AND m.applied_generation=0 AND ${firstListingSql}`:''}`;
 
 const maintenanceDetailCandidates=`SELECT w.source,w.external_id,w.kind,w.generation::text,w.locales,w.priority,i.replay_id::text,
  m.desired_generation::text
