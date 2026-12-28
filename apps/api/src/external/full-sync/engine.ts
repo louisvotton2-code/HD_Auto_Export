@@ -902,7 +902,7 @@ export class FullSyncWorker{
    if(wanted.some(job=>job.replay_id))await this.heavy();
    if(auditedJobs.size&&!await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale);
+    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale,source);
    }))return 0;
    const outstanding=new Map<string,DetailJobKey>(wanted.map(job=>[job.external_id,job]));
    let receiving=true,archiveJob:DetailJobKey|undefined;

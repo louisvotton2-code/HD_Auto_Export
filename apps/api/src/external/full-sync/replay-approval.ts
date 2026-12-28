@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { readLocalSecret } from '../../local-secrets.js';
 import { jsonHash } from '../normalize.js';
-import { auditedReplayLimit, maxAuditedReplayEvents, type AdmissionReplayRequest } from './admission-replay.js';
+import { auditedReplayLimit, maxAuditedReplayEvents, supplementSourceSchema, type AdmissionReplayRequest } from './admission-replay.js';
 import { FullSyncError } from './types.js';
 import { defaultHeavyWorkPausePercent, heavyWorkPausePercentSchema, projectedPeakPausePercentSchema,
   reachedDiskPercent, reachedHeavyWorkPause, type HeavyWorkPausePercent, type ProjectedPeakPausePercent } from './disk-policy.js';
@@ -16,6 +16,7 @@ const holderBasis='account-holder-business-no-daily-limit';
 const batch = z.strictObject({
   id: z.uuid(), snapshotId: z.uuid(), csvSha256: digest,
   expectedAdmitted: count, expectedLimit: count.nullable(), targetRows: count.nullable(),
+  supplementSource:supplementSourceSchema,
   eventCount: count.min(1).max(maxAuditedReplayEvents), eventSetSha256: digest,
 });
 const prospective = z.object({
@@ -39,7 +40,7 @@ const checked = z.strictObject({
 export type ReplayOperatorApproval = {
   workerFence: string; expiresAt: number; heavyWorkPausePercent: HeavyWorkPausePercent;
   projectedPeakPausePercent?: ProjectedPeakPausePercent;
-  audited?: {nativeEvidenceHash:string; accountAt:number; required:number; projectedPeakBytes:number} &
+  audited?: {supplementSource?:AdmissionReplayRequest['supplementSource'];nativeEvidenceHash:string; accountAt:number; required:number; projectedPeakBytes:number} &
     ({verifiedRemaining:number}|{basis:typeof holderBasis;reference:'INV-1228'});
 };
 
@@ -53,8 +54,10 @@ export function validateReplayApproval(plan: AdmissionReplayRequest, expectedRel
     const proof = checked.parse(JSON.parse(checkedRaw));
     const eventSetSha256 = jsonHash([...plan.eventIds].sort());
     const { id, snapshotId, csvSha256, expectedAdmitted, expectedLimit, targetRows } = plan;
+    const scope=plan.supplementSource?{supplementSource:plan.supplementSource}:{};
+    if(plan.supplementSource&&(expectedLimit!==null||targetRows!==null))throw new FullSyncError('SYNC_REPLAY_APPROVAL_INVALID');
     const expected = jsonHash({ id, snapshotId, csvSha256, expectedAdmitted, expectedLimit, targetRows,
-      eventCount: plan.eventIds.length, eventSetSha256 });
+      ...scope,eventCount: plan.eventIds.length, eventSetSha256 });
     const hash = createHash('sha256').update(raw).digest('hex');
     const preflight = Date.parse(forecast.preflightAt);
     const confirmed = Date.parse(proof.checkedAt);
@@ -89,7 +92,7 @@ export function validateReplayApproval(plan: AdmissionReplayRequest, expectedRel
         !reachedDiskPercent(forecast.estimatedPeakBytes,forecast.diskTotalBytes,projectedPeakPausePercent)) {
       return { workerFence: String(forecast.workerFence), expiresAt, heavyWorkPausePercent,
         ...(split ? { projectedPeakPausePercent } : {}),
-        ...(audited ? {audited:{nativeEvidenceHash:forecast.nativeEvidenceHash!,accountAt,
+        ...(audited ? {audited:{...scope,nativeEvidenceHash:forecast.nativeEvidenceHash!,accountAt,
           ...quotaProof,required,projectedPeakBytes:forecast.estimatedPeakBytes}} : {}) };
     }
   } catch { /* Operator evidence is private. Do not report the payload or parser details. */ }
