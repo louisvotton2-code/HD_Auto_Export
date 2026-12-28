@@ -117,7 +117,7 @@ async function main(){
   if(command==='replay-check'||command==='replay-prepare'){
    const plan=need('--plan');
    if(!path.isAbsolute(plan)||(production&&plan!=='/private/replay/plan.json'))throw new FullSyncError('SYNC_USAGE');
-   const request=AdmissionReplayRequest.safeParse(JSON.parse(readLocalSecret(plan,32*1024)));
+   const request=AdmissionReplayRequest.safeParse(JSON.parse(readLocalSecret(plan,160*1024)));
    if(!request.success)throw new FullSyncError('SYNC_REPLAY_PLAN_INVALID');
    const result=command==='replay-check'?await inspectAdmissionReplay(db,request.data):
     await prepareAdmissionReplay(db,{id:need('--actor'),requestId:'full-sync:replay-prepare'},request.data,

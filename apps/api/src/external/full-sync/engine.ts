@@ -20,7 +20,8 @@ import {defaultHeavyWorkPausePercent,reachedHeavyWorkPause,type HeavyWorkPausePe
 import {recordReceiveObservation,recordDetailTiming,recordWithdrawalTiming,supersedeTiming} from './timing.js';
 import {FullSyncClient} from './client.js';
 import {applyFullSource,ensureMember,bindAlias,lockMember,parseAlias} from './apply.js';
-import {ADMISSION_REPLAY_BATCH, checkScheduledReplayDetail, currentReplaySnapshot, eligibleReplayEvents} from './admission-replay.js';
+import {ADMISSION_REPLAY_BATCH, auditedReplayLimit, checkScheduledReplayDetail, currentReplaySnapshot, eligibleReplayEvents,
+ readAuditedReplayJobs,markAuditedReplayRequest,stageAuditedReplayBatch} from './admission-replay.js';
 import {observeMaterialization,type DetailMaterializationObserver} from './materialization-log.js';
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
@@ -74,6 +75,7 @@ async function queue(tx:PoolClient,source:Source,id:string,kind:'detail'|'report
 }
 async function finishReplayPlan(tx:PoolClient,replayId:string){
  await tx.query(`UPDATE external_full_admission_replays r SET state='finished' WHERE id=$1 AND state IN ('pending','scheduled')
+  AND (r.target_rows<>${auditedReplayLimit} OR r.state='scheduled')
   AND NOT EXISTS (SELECT 1 FROM external_full_admission_replay_items i WHERE i.replay_id=r.id AND i.state IN ('pending','scheduled'))`,[replayId]);
 }
 async function retireReplayDetail(tx:PoolClient,replay:{replay_id:string;event_id:string;placeholder_created:boolean},
@@ -375,7 +377,14 @@ export class FullSyncWorker{
      SELECT 1 FROM external_full_admission_replay_items i WHERE i.replay_id=r.id AND i.state='scheduled')`,[prepared.id]);
     return false;
    }
-   return prepared.state==='pending';
+   if(prepared.state!=='pending')return false;
+   // Do not repeat the expensive capacity check while a previous slice is
+   // still in flight or requires reconciliation.
+   if(Number(plan.target_rows)===auditedReplayLimit&&
+      (await tx.query(`SELECT 1 FROM external_full_admission_replay_items WHERE replay_id=$1
+        AND state NOT IN ('superseded','verified_active','verified_withdrawn','already_admitted') LIMIT 1`,[plan.id])).rowCount)
+     return false;
+   return true;
   });
   if(!pending)return 0;
   await this.heavy();
@@ -395,10 +404,11 @@ export class FullSyncWorker{
     return 0;
    }
    if(!canAdmit||!await physicalCleanupAllowed(tx))return 0;
+   if(plan.target_rows===auditedReplayLimit&&!await stageAuditedReplayBatch(tx,snapshot,plan.id))return 0;
    const requested=(await tx.query<{event_id:string;source:Source;external_id:string}>(`SELECT event_id::text,source,external_id
      FROM external_full_admission_replay_items WHERE replay_id=$1 AND state='pending' ORDER BY event_id LIMIT $2`,
     [plan.id,ADMISSION_REPLAY_BATCH])).rows;
-   const events=new Map((await eligibleReplayEvents(tx,snapshot.id,requested.map(row=>row.event_id))).map(event=>[event.event_id,event]));
+   const events=new Map((await eligibleReplayEvents(tx,snapshot.id,requested.map(row=>row.event_id),plan.id)).map(event=>[event.event_id,event]));
    let scheduled=0;
    // Serialize temporary work and permanent allocations under the same ledger lock.
    await tx.query('SELECT 1 FROM external_formal_admission_state WHERE id=1 FOR UPDATE');
@@ -423,7 +433,8 @@ export class FullSyncWorker{
     await queue(tx,item.source,item.external_id,'detail',generation,45);
     scheduled++;
    }
-   await tx.query(`UPDATE external_full_admission_replays r SET state='scheduled' WHERE id=$1 AND NOT EXISTS(
+   await tx.query(`UPDATE external_full_admission_replays r SET state='scheduled' WHERE id=$1
+    AND (r.target_rows<>${auditedReplayLimit} OR r.coverage->'cursor'=r.coverage->'deltaOnly') AND NOT EXISTS(
     SELECT 1 FROM external_full_admission_replay_items item WHERE item.replay_id=r.id AND item.state='pending')`,[plan.id]);
    await finishReplayPlan(tx,plan.id);
    return scheduled;
@@ -701,6 +712,17 @@ export class FullSyncWorker{
   }
  }
  private async reservedDetailBatch(lane:ReservedDetailLane,turn:number,remaining:number){
+  if(lane==='new'&&turn%16===3){
+   try{
+    const jobs=await this.db.transaction(async tx=>{
+     await tx.query("SET LOCAL statement_timeout='250ms'");
+     return readAuditedReplayJobs(tx,Math.min(detailLaneBatchSize,remaining));
+    });
+    if(jobs.length)return {jobs,advance:()=>{}};
+   }catch(error){
+    if(classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
+   }
+  }
   const che168First=lane==='maintenance'?Math.floor(turn/8)%2!==0:Math.floor(turn/4)%2===0;
   // On the additional turns Che168 retains first choice. Only a proved empty
   // page lends that turn to Dongchedi, with the same per-batch request budget.
@@ -817,17 +839,23 @@ export class FullSyncWorker{
   if(readyPrices.length&&(await this.applyEvents(true))>0)await this.heavy();
   const auditAssist=!reserved&&!restrictToSample&&turn%8===0&&await this.preferDeltaAuditDetails(selectedSource,candidates);
   const jobs:DetailCandidate[]=[];
+  const auditedJobs=new Set<DetailCandidate>();
   for(const job of readyPrices.length?readyPrices:candidates){
    if(!job.replay_id){jobs.push(job);continue;}
    const usable=await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
     const item=await checkScheduledReplayDetail(tx,job.source,job.external_id,String(job.generation));
     if(item&&!item.stillCurrent)await retireReplayDetail(tx,item,job.source,job.external_id,String(job.generation));
+    if(item?.audited&&!(reserved&&lane==='new'&&turn%16===3))return false;
+    if(item?.audited&&item.stillCurrent&&item.canApply)auditedJobs.add(job);
     return item?.stillCurrent&&item.canApply;
    });
    if(usable)jobs.push(job);
   }
   if(!jobs.length){reserved?.advance();return 0;}
+  // Only the dedicated first-publication turn can issue a single-use request.
+  // Empty or mixed maintenance pages must still advance the ordinary cursor.
+  if(auditedJobs.size&&auditedJobs.size!==jobs.length)throw new FullSyncError('SYNC_REPLAY_CONFLICT');
   const failed=new Set<string>(),stoppedReplay=new Set<string>();
   const jobKey=(job:DetailJobKey)=>`${job.source}:${job.external_id}:${job.generation}`;
   const failOnce=async(job:DetailJobKey,code:string)=>{
@@ -851,9 +879,13 @@ export class FullSyncWorker{
     if(!wanted.length)continue;
    }
    if(wanted.some(job=>job.replay_id))await this.heavy();
+   if(auditedJobs.size&&!await this.transaction(async tx=>{
+    await tx.query('SELECT pg_advisory_xact_lock(78291332)');
+    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale);
+   }))return 0;
    const outstanding=new Map<string,DetailJobKey>(wanted.map(job=>[job.external_id,job]));
    let receiving=true,archiveJob:DetailJobKey|undefined;
-   try{for await(const response of this.client.bulk(source,wanted.map(j=>j.external_id),locale,{splitOnFailure:!auditAssist})){
+   try{for await(const response of this.client.bulk(source,wanted.map(j=>j.external_id),locale,{splitOnFailure:!auditAssist&&!auditedJobs.size})){
     receiving=false;
     await this.heavy(sampleOnly);
     if(await this.applyEvents(true))withdrawalsChangedBatch=true;
@@ -865,7 +897,8 @@ export class FullSyncWorker{
       if(!current||String(current.generation)!==String(job.generation))return;
       const at=new Date().toISOString(),doc:SourceDocument={identity:identity(source,payload.id),kind:'detail',locale,observedAt:at,sourceUpdatedAt:typeof payload.updatedAt==='string'?payload.updatedAt:null,payload,rawResponse:{hash:response.rawResponse.hash}};
       const refs=await archiveSourceDocuments(tx,[doc],workRef(source,payload.id,'detail'));
-      await tx.query(`UPDATE external_full_work SET document_refs=document_refs||$3::jsonb,locales=ARRAY(SELECT DISTINCT unnest(locales||$4::text[])) WHERE source=$1 AND external_id=$2 AND kind='detail'`,[source,payload.id,JSON.stringify(refs),[locale]]);
+      await tx.query(`UPDATE external_full_work SET document_refs=document_refs||$3::jsonb,locales=ARRAY(SELECT DISTINCT unnest(locales||$4::text[])),
+       last_error_code=CASE WHEN $5 THEN NULL ELSE last_error_code END WHERE source=$1 AND external_id=$2 AND kind='detail'`,[source,payload.id,JSON.stringify(refs),[locale],auditedJobs.size>0]);
      });
      outstanding.delete(payload.id);
      archiveJob=undefined;
@@ -877,6 +910,7 @@ export class FullSyncWorker{
     }
     receiving=true;
    }}catch(error){
+    if(auditedJobs.size)throw error;
     if(error instanceof FullSyncError&&(error.code==='SYNC_LEASE_LOST'||error.code==='SYNC_HEAVY_PAUSED'||error.code.startsWith('SYNC_CAPACITY_')))throw error;
     if(classifyCapacityFailure(error).code==='SQL_STATEMENT_CANCELLED'){
      if(archiveJob)await failOnce(archiveJob,detailMaterializationTimeout);
@@ -1102,6 +1136,10 @@ export class FullSyncWorker{
    if(!replay)return true;
    if(!replay.stillCurrent){
     await retireReplayDetail(tx,replay,job.source,job.external_id,String(job.generation));
+    return true;
+   }
+   if(replay.audited&&code==='SYNC_DETAIL_NOT_FOUND'){
+    await retireReplayDetail(tx,replay,job.source,job.external_id,String(job.generation),'unresolved_not_found');
     return true;
    }
    const attempts=await this.failWork(job.source,job.external_id,'detail',code,{tx,generation:String(job.generation)});
