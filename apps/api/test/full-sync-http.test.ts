@@ -1,7 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import {createDatabase} from '../src/db/index.js';
@@ -14,6 +18,80 @@ import {makeExternalImportFixture} from '@hd/contracts/fixtures';
 import {PublicVehicleInlineResponseSchema,PublicVehicleResponseSchema,PublicVehicleInspectionResponseSchema,PublicVehiclePriceHistoryResponseSchema} from '@hd/contracts/public';
 import {projectInspectionReport} from '../src/external/sources/inspection-projection.js';
 import {refreshInspectionEvidence} from '../src/external/sources/public-evidence.js';
+import {fullSyncStatus} from '../src/external/full-sync/status.js';
+
+// Block the expensive rollup without blocking the worker's ordinary delta joins.
+// The short lock timeout belongs only to this disposable database.
+async function verifyWorkerControl(db:ReturnType<typeof createDatabase>,url:URL,directory:string,version:number){
+ const keyFile=path.join(directory,'synthetic-key');
+ await writeFile(keyFile,'isolated-no-provider',{mode:0o600});
+ const cli=fileURLToPath(new URL('../src/external/full-sync/cli.ts',import.meta.url));
+ const launch=(...args:string[])=>{
+  const child=spawn(process.execPath,['--import','tsx',cli,...args],{
+   env:{PATH:process.env.PATH,NODE_ENV:'test',DATABASE_URL:url.href,FULL_SYNC_ARCHIVE_ROOT:directory,CHINACARAPI_KEY_FILE:keyFile},
+   stdio:['ignore','pipe','pipe'],
+  });
+  let stdout='';
+  child.stdout.on('data',chunk=>{stdout+=String(chunk);});
+  let stderr='';
+  child.stderr.on('data',chunk=>{stderr+=String(chunk);});
+  const finished=once(child,'close').then(([code])=>{
+   assert.equal(code,0);
+   assert.doesNotMatch(stderr,/"code":"SYNC_|"phase":/);
+   return JSON.parse(stdout);
+  });
+  return {child,finished};
+ };
+ const actor=(await db.pool.query("SELECT id FROM staff WHERE role='admin' AND NOT banned")).rows[0].id;
+ const args=['control','--action','pause','--version',String(version),'--key',randomUUID(),'--actor',actor];
+ const blocker=await db.pool.connect();
+ const blockStatistics=async()=>{
+  await blocker.query('BEGIN');
+  await blocker.query('LOCK TABLE external_full_members,external_full_work IN ACCESS EXCLUSIVE MODE');
+ };
+ try{
+  await blockStatistics();
+  await assert.rejects(fullSyncStatus(db),{code:'55P03'});
+  const paused=await launch(...args).finished;
+  assert.deepEqual(paused,{version:version+1,paused:true});
+  await blocker.query('ROLLBACK');
+  assert.deepEqual(await launch(...args).finished,paused);
+  const {child,finished}=launch('serve');
+  try{
+   const deadline=performance.now()+10000;
+   while(!(await db.pool.query(`SELECT FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+     WHERE l.locktype='advisory' AND l.objid=78291333 AND l.granted AND a.datname=current_database()
+       AND a.query='SELECT 1'`)).rowCount){
+    if(performance.now()>deadline||child.exitCode!==null)throw new Error('No worker lease');
+    await delay(50);
+   }
+   await blockStatistics();
+   assert.equal(child.kill('SIGTERM'),true);
+   const receipt=await finished;
+   await blocker.query('ROLLBACK');
+   assert.equal(receipt.event,'external.full_sync.shutdown');
+   assert.equal(receipt.version,paused.version);
+   assert.equal(receipt.paused,true);
+   assert.equal(receipt.receivedEvents,receipt.appliedEvents);
+   assert.equal(receipt.counts,undefined);
+   assert.equal((await db.pool.query('SELECT last_error_code FROM external_full_sync WHERE id=1')).rows[0].last_error_code,null);
+   assert.equal((await db.pool.query(`SELECT FROM pg_locks WHERE locktype='advisory' AND objid=78291333
+     AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND granted`)).rowCount,0);
+   assert.equal((await db.pool.query("SELECT count(*)::int AS n FROM audit_events WHERE operation='external.sync.pause'")).rows[0].n,2);
+  }finally{
+   if(child.exitCode===null&&child.signalCode===null)child.kill('SIGTERM');
+   await finished;
+  }
+  await blockStatistics();
+  const resumed=await launch('control','--action','resume','--version',String(paused.version),'--key',randomUUID(),'--actor',actor).finished;
+  await blocker.query('ROLLBACK');
+  const guards=(await db.pool.query('SELECT paused,disk_paused,capacity_pending FROM external_full_sync WHERE id=1')).rows[0];
+  assert.equal(guards.paused,false);
+  assert.deepEqual(resumed,{version:paused.version+1,paused:guards.disk_paused||guards.capacity_pending});
+  assert.deepEqual(await launch(...args).finished,paused);
+  return resumed;
+ }finally{await blocker.query('ROLLBACK');blocker.release();}
+}
 test('full sync HTTP controls require an admin and preserve versioned idempotent status receipts',async()=>{
  const url=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
  if(!['postgres:','postgresql:'].includes(url.protocol)||!['127.0.0.1','localhost'].includes(url.hostname)||url.pathname!=='/postgres'||url.search||url.hash)throw new Error('Isolated local maintenance database only');
@@ -52,6 +130,15 @@ test('full sync HTTP controls require an admin and preserve versioned idempotent
   assert.equal((await app.inject({...request,payload:{version:paused.version,action:'resume'}})).statusCode,409);
   const resumed=await app.inject({...request,headers:{...request.headers,'idempotency-key':randomUUID()},payload:{version:paused.version,action:'resume'}});assert.equal(resumed.statusCode,200,resumed.body);assert.equal(resumed.json().data.paused,false);
   assert.equal((await runtime.db.pool.query("SELECT count(*)::int AS n FROM audit_events WHERE operation IN ('external.sync.pause','external.sync.resume')")).rows[0].n,2);
+  await runtime.db.pool.query(`ALTER DATABASE "${name}" SET lock_timeout='150ms'`);
+  const controlDb=createDatabase(url.href,3);
+  let nativeResume;
+  try{nativeResume=await verifyWorkerControl(controlDb,url,media,resumed.json().data.version);}
+  finally{await controlDb.close();}
+  const afterControl=ExternalFullSyncStatusResponseSchema.parse((await app.inject({url:statusUrl,headers:{origin,cookie:cookies.admin}})).json()).data;
+  assert.equal(afterControl.paused,nativeResume.paused);
+  assert.equal(afterControl.version,resumed.json().data.version+2);
+  assert.deepEqual(afterControl.counts,paused.counts);
   // Public evidence reads remain paged and bind every continuation to identity, language and visible revision.
   const imported=await app.inject({method:'POST',url:'/api/v1/admin/external/batches',headers:{origin,cookie:cookies.admin,'idempotency-key':randomUUID()},payload:makeExternalImportFixture(1)});
   assert.equal(imported.statusCode,201,imported.body);

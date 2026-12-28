@@ -3,10 +3,9 @@ import type {PoolClient} from 'pg';
 import type {Database} from '../../db/index.js';
 import {ApiError,conflict} from '../../errors.js';
 import {recordAudit} from '../../activity/service.js';
-import type {Actor} from './types.js';
+import {FullSyncError,type Actor} from './types.js';
 const iso=(value:Date|string|null)=>value?new Date(value).toISOString():null;
-async function statusInTransaction(tx:PoolClient){
-  const state=(await tx.query('SELECT *,clock_timestamp() AS as_of FROM external_full_sync WHERE id=1')).rows[0]!;
+async function readTotals(tx:PoolClient){
   const snap=(await tx.query('SELECT * FROM external_full_snapshots ORDER BY created_at DESC LIMIT 1')).rows[0];
   const counts=(await tx.query(`SELECT count(*)::integer AS raw,count(DISTINCT canonical_id)::integer AS canonical,
    count(*) FILTER(WHERE state='withdrawn')::integer AS withdrawn,count(*) FILTER(WHERE state<>'withdrawn' AND applied_generation<desired_generation)::integer AS pending_details,
@@ -19,6 +18,9 @@ async function statusInTransaction(tx:PoolClient){
    LEFT JOIN external_listing_overrides o ON o.listing_id=l.id
    WHERE f.active AND f.locale_mask<>0 AND l.upstream_state='active' AND l.formal_primary
      AND NOT coalesce((o.data->>'hidden')::boolean,false)`)).rows[0]!.n;
+  return {snap,counts,work,visible};
+}
+function statusFrom(state:Record<string,any>,{snap,counts,work,visible}:Awaited<ReturnType<typeof readTotals>>){
   const pending=counts.pending_details>0||counts.pending_locales>0||work.reports>0||work.failed>0||Number(state.received_events)!==Number(state.applied_events);
   return {version:state.version,mode:state.mode,state:!state.enabled?'disabled':state.paused||state.disk_paused||state.capacity_pending?'paused':state.last_error_code?'error':snap&&!['complete','failed'].includes(snap.state)?'snapshot':pending?'syncing':state.mode==='full'&&snap?.state==='complete'&&Number(state.received_events)===Number(state.applied_events)?'complete':'idle',
    asOf:iso(state.as_of)!,lastSuccessAt:iso(state.last_success_at),lastError:state.last_error_code?{code:state.last_error_code,message:'Synchronization requires attention.',at:iso(state.last_error_at)!}:null,
@@ -26,20 +28,75 @@ async function statusInTransaction(tx:PoolClient){
    snapshot:snap?{id:snap.id,generatedAt:iso(snap.generated_at),rows:Number(snap.rows),staged:Number(snap.staged),complete:snap.state==='complete'}:null,
    receivedEvents:Number(state.received_events),appliedEvents:Number(state.applied_events),nextRunAt:state.enabled?iso(state.next_delta_at):null,paused:state.paused||state.disk_paused||state.capacity_pending};
 }
-export async function fullSyncStatus(db:Database){return db.transaction(async tx=>{await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');return statusInTransaction(tx);});}
-export async function setFullSyncPaused(db:Database,input:{version:number;action:'pause'|'resume'},actor:Actor,key:string){
+export async function fullSyncStatus(db:Database){
+ return db.transaction(async tx=>{
+  await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  const state=(await tx.query('SELECT *,clock_timestamp() AS as_of FROM external_full_sync WHERE id=1')).rows[0]!;
+  return statusFrom(state,await readTotals(tx));
+ });
+}
+
+/** Only the worker's own final checkpoint is needed for a clean exit. */
+export async function workerExitReceipt(db:Database,fence:string){
+ const {rows:[state]}=await db.pool.query(`SELECT version,paused,disk_paused,capacity_pending,
+   receive_cursor::text,received_events::text,applied_events::text,clock_timestamp() AS as_of
+   FROM external_full_sync WHERE id=1 AND worker_fence=$1`,[fence]);
+ if(!state)throw new FullSyncError('SYNC_LEASE_LOST');
+ return {event:'external.full_sync.shutdown',asOf:iso(state.as_of),workerFence:fence,version:state.version,
+   paused:state.paused||state.disk_paused||state.capacity_pending,cursor:state.receive_cursor,
+   receivedEvents:state.received_events,appliedEvents:state.applied_events};
+}
+
+type ControlInput={version:number;action:'pause'|'resume'};
+type ControlReceipt={version:number;paused:boolean};
+type Status=ReturnType<typeof statusFrom>;
+async function control(db:Database,input:ControlInput,actor:Actor,key:string,full:boolean){
  if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(key)||!Number.isSafeInteger(input.version)||!['pause','resume'].includes(input.action))throw new ApiError(400,'INVALID_REQUEST','Invalid synchronization control.');
  const digest=createHash('sha256').update(JSON.stringify(input)).digest('hex');
- return db.transaction(async tx=>{
+ const check=async(tx:PoolClient,lock:boolean)=>{
   const admin=await tx.query("SELECT id FROM staff WHERE id=$1 AND role='admin' AND NOT banned",[actor.id]);if(!admin.rowCount)throw new ApiError(403,'FORBIDDEN','Administrator access required.');
-  const state=(await tx.query('SELECT * FROM external_full_sync WHERE id=1 FOR UPDATE')).rows[0]!;
-  const previous=(await tx.query('SELECT * FROM external_full_controls WHERE actor_id=$1 AND key=$2',[actor.id,key])).rows[0];
-  if(previous){if(previous.request_hash!==digest)throw conflict();return previous.response;}
+  const state=(await tx.query('SELECT *,clock_timestamp() AS as_of FROM external_full_sync WHERE id=1'+(lock?' FOR UPDATE':''))).rows[0]!;
+  const previous=(await tx.query<{request_hash:string;response:Status|ControlReceipt}>(
+    'SELECT request_hash,response FROM external_full_controls WHERE actor_id=$1 AND key=$2',[actor.id,key])).rows[0];
+  if(previous){
+    if(previous.request_hash!==digest||full&&!('counts' in previous.response))throw conflict();
+    return {state,previous:previous.response};
+  }
   if(state.version!==input.version)throw conflict();
   if(!state.enabled)throw new ApiError(409,'SYNC_NOT_CONFIGURED','Configure the formal synchronization worker before resuming.');
+  return {state};
+ };
+ // The admin response includes exact statistics. Take their read-only snapshot
+ // before taking the worker's row lock. The native CLI needs only its receipt.
+ const preview=full?await db.transaction(async tx=>{
+  await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  const {state,previous}=await check(tx,false);
+  if(previous)return {previous};
+  return {state,totals:await readTotals(tx)};
+ }):undefined;
+ if(preview?.previous)return preview.previous;
+ return db.transaction(async tx=>{
+  const {state,previous}=await check(tx,true);
+  if(previous)return previous;
   const paused=input.action==='pause',version=state.version+1;
   await tx.query('UPDATE external_full_sync SET paused=$1,version=$2,updated_at=clock_timestamp() WHERE id=1',[paused,version]);
   await recordAudit(tx,actor,`external.sync.${input.action}`,null,state.version,version,[{path:'sync.paused',before:state.paused,after:paused,beforePresent:true,afterPresent:true}]);
-  const result=await statusInTransaction(tx);await tx.query('INSERT INTO external_full_controls VALUES($1,$2,$3,$4)',[actor.id,key,digest,JSON.stringify(result)]);return result;
+  // Keep counts, counters and asOf from the same read snapshot. The control
+  // version and effective pause flags are the values confirmed under lock.
+  const result=preview?.totals?statusFrom({...preview.state,paused,version,
+    disk_paused:state.disk_paused,capacity_pending:state.capacity_pending},preview.totals):
+    {version,paused:paused||state.disk_paused||state.capacity_pending};
+  await tx.query('INSERT INTO external_full_controls VALUES($1,$2,$3,$4)',[actor.id,key,digest,JSON.stringify(result)]);
+  return result;
  });
+}
+
+export async function setFullSyncPaused(db:Database,input:ControlInput,actor:Actor,key:string){
+ const result=await control(db,input,actor,key,true);
+ if(!('counts' in result))throw conflict();
+ return result;
+}
+
+export async function setWorkerPaused(db:Database,input:ControlInput,actor:Actor,key:string){
+ return control(db,input,actor,key,false);
 }

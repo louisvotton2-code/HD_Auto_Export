@@ -10,7 +10,7 @@ import {priceRecoveryArchive,priceRecoveryPermit,priceRecoveryPermitPath,readPri
 import {reserveBulkQuota} from './quota.js';
 import {FullSyncClient} from './client.js';
 import {FullSyncWorker,configureFullSync} from './engine.js';
-import {fullSyncStatus,setFullSyncPaused} from './status.js';
+import {fullSyncStatus,setWorkerPaused,workerExitReceipt} from './status.js';
 import {AdmissionReplayRequest,admissionReplayStatus,inspectAdmissionReplay,prepareAdmissionReplay,requireAdmissionReplayMigration} from './admission-replay.js';
 import {readReplayApproval} from './replay-approval.js';
 import {readHeavyWorkPausePercent,readProjectedPeakPausePercent} from './disk-policy.js';
@@ -35,6 +35,7 @@ async function main(){
  const heavyWorkPausePercent=readHeavyWorkPausePercent(env.FULL_SYNC_HEAVY_WORK_PAUSE_PERCENT);
  const projectedPeakPausePercent=readProjectedPeakPausePercent(env.FULL_SYNC_PROJECTED_PEAK_PAUSE_PERCENT,heavyWorkPausePercent);
  const db=createDatabase(env.DATABASE_URL,2);let worker:FullSyncWorker|undefined;
+ let exitReceipt:Awaited<ReturnType<typeof workerExitReceipt>>|undefined;
  try{
   if(delta){
    try{
@@ -135,7 +136,7 @@ async function main(){
    });console.log(JSON.stringify(result));return;
   }else if(command==='configure'){const mode=need('--mode');if(!['full','continuous'].includes(mode))throw new FullSyncError('SYNC_USAGE');await configureFullSync(db,{id:need('--actor'),requestId:'full-sync:configure'},mode as 'full'|'continuous');}
   else if(command==='control'){const action=need('--action');if(!['pause','resume'].includes(action))throw new FullSyncError('SYNC_USAGE');
-   console.log(JSON.stringify(await setFullSyncPaused(db,{version:Number(need('--version')),action:action as 'pause'|'resume'},{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
+   console.log(JSON.stringify(await setWorkerPaused(db,{version:Number(need('--version')),action:action as 'pause'|'resume'},{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
   }else if(command!=='status'){
    const directory=env.FULL_SYNC_ARCHIVE_ROOT;if(!directory||!path.isAbsolute(directory))throw new FullSyncError('SYNC_ARCHIVE_ROOT_REQUIRED');await mkdir(directory,{recursive:true,mode:0o700});
    if(!env.CHINACARAPI_KEY_FILE)throw new FullSyncError('SYNC_KEY_FILE_REQUIRED');
@@ -187,7 +188,15 @@ async function main(){
     if(command==='serve')await delay(5000);
    }
   }
-  const status=await fullSyncStatus(db);console.log(JSON.stringify(status));if(command==='run'&&!['complete','idle'].includes(status.state))process.exitCode=2;
- }finally{await worker?.close();await db.close();}
+  if(command==='serve'&&worker){
+   const {fence}=await worker.verifyRuPilotLease();
+   exitReceipt=await workerExitReceipt(db,fence);
+  }else{
+   const status=await fullSyncStatus(db);console.log(JSON.stringify(status));if(command==='run'&&!['complete','idle'].includes(status.state))process.exitCode=2;
+  }
+ }finally{
+  try{await worker?.close();}finally{await db.close();}
+ }
+ if(exitReceipt)console.log(JSON.stringify(exitReceipt));
 }
 try{await main();}catch(error){console.error(JSON.stringify({code:error instanceof FullSyncError?error.code:'SYNC_FAILED'}));process.exitCode=1;}
