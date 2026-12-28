@@ -20,7 +20,7 @@ ROOT = Path('/srv/hd-auto')
 STATE = ROOT/'data/full-sync-capacity'
 CONFIG = Path('/etc/hd-auto/capacity.json')
 MODEL = 'hd-ext09-daily-two-v1'
-MAX_ADMISSION_TARGET_ROWS = 1_000_000  # Same bound as the database admission policy.
+MAX_ADMISSION_TARGET_ROWS = 1_050_000  # Maximum verified target, independent of the active configured quota.
 # Exact host controls used by the release/backup configuration. Do not admit
 # arbitrary /etc or /usr trees merely because the private config names them.
 SYSTEM_CONTROL_ROOTS = frozenset(map(Path, (
