@@ -14,7 +14,7 @@ import {SERVICE_ACTOR} from '../ingestion/worker.js';
 import {jsonHash} from '../normalize.js';
 import {admitFormalListing,clearFormalWithdrawal,formalAdmissionInstalled,formalWithdrawal,isFormalListingAdmitted,permitFullSyncAdmission,rememberFormalWithdrawal,DEFAULT_FORMAL_LISTING_LIMIT,FORMAL_LISTING_LIMIT_CODE} from '../formal-admission.js';
 import {runSourceMaintenance} from './maintenance.js';
-import {completedInputSql,eligibleFirstEvent,firstPublicationAllowed,pendingNewPageSql,releasedThroughSql,supplierChangeHoldSql} from './supplier-changes.js';
+import {aliasReviewCode,completedInputSql,eligibleFirstEvent,firstPublicationAllowed,pendingNewPageSql,releasedThroughSql,supplierChangeHoldSql} from './supplier-changes.js';
 import {syncAccount} from './quota.js';
 import {advanceCapacitySampleLifecycle,capacitySample,capacityBinding,capacityTarget,capacitySampleTarget,verifiedSnapshotTarget,validMeasuredCohort,readCapacityDecision,type CapacityBinding,type MeasuredCohort,type CapacityDisk,type CapacitySample} from './capacity.js';
 import {defaultHeavyWorkPausePercent,reachedHeavyWorkPause,type HeavyWorkPausePercent,type ProjectedPeakPausePercent} from './disk-policy.js';
@@ -22,7 +22,7 @@ import {recordReceiveObservation,recordDetailTiming,recordWithdrawalTiming,super
 import {FullSyncClient} from './client.js';
 import {applyFullSource,ensureMember,bindAlias,lockMember,parseAlias} from './apply.js';
 import {ADMISSION_REPLAY_BATCH, auditedReplayLimit, checkScheduledReplayDetail, currentReplaySnapshot, eligibleReplayEvents,
- readAuditedReplayJobs,markAuditedReplayRequest,stageAuditedReplayBatch} from './admission-replay.js';
+ readAuditedReplayJobs,markAuditedReplayRequest,stageAuditedReplayBatch,pinAliasReview,reviewArchivedAlias,replayFailureSql,unconfirmed} from './admission-replay.js';
 import {observeMaterialization,type DetailMaterializationObserver} from './materialization-log.js';
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
@@ -81,6 +81,9 @@ async function finishReplayPlan(tx:PoolClient,replayId:string){
 }
 async function retireReplayDetail(tx:PoolClient,replay:{replay_id:string;event_id:string;placeholder_created:boolean},
  source:Source,id:string,generation:string,state:'superseded'|'verified_withdrawn'|'unresolved_not_found'|'unresolved_unverified'|'retry_limit'|'unresolved_no_work'='superseded'){
+ // A later event may invalidate the listing, but cannot resolve a send.
+ if(state==='superseded'&&(await tx.query(`SELECT 1 FROM external_full_work
+   WHERE (source,external_id,kind,generation)=($1,$2,'detail',$3) AND last_error_code=$4`,[source,id,generation,unconfirmed])).rowCount)return;
  await tx.query("UPDATE external_full_admission_replay_items SET state=$3,processed_at=clock_timestamp() WHERE replay_id=$1 AND event_id=$2",
   [replay.replay_id,replay.event_id,state]);
  const deleted=await tx.query("DELETE FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail' AND generation=$3",[source,id,generation]);
@@ -428,11 +431,12 @@ export class FullSyncWorker{
    // Reconcile scheduled jobs first. Only the next slice waits for the
    // operator's durable hold; a restart after that control resumes the grant.
    if(!this.newOnly&&prepared.id===this.drainReplayId)return false;
+   if(this.newOnly&&plan.target_rows===null&&snapshot)await reviewArchivedAlias(tx,plan.id,snapshot.id);
    // Do not repeat the expensive capacity check while a previous slice is
    // still in flight or requires reconciliation.
    if((plan.target_rows===null||Number(plan.target_rows)===auditedReplayLimit)&&
-      (await tx.query(`SELECT 1 FROM external_full_admission_replay_items WHERE replay_id=$1
-        AND state NOT IN ('superseded','verified_active','verified_withdrawn','already_admitted') LIMIT 1`,[plan.id])).rowCount)
+      (await tx.query(`SELECT 1 FROM external_full_admission_replay_items i JOIN external_full_admission_replays r ON r.id=i.replay_id
+        WHERE i.replay_id=$1 AND (i.state IN ('pending','scheduled') OR ${replayFailureSql('i')}) LIMIT 1`,[plan.id])).rowCount)
      return false;
    return true;
   });
@@ -1133,8 +1137,20 @@ export class FullSyncWorker{
   const eventOrder=BigInt(replay?.event_id??member.event_order);
   const heldFirst=eventOrder>0n&&eventOrder<=this.releasedThrough&&member.last_detail_at===null&&BigInt(member.applied_generation)===0n;
   if(this.newOnly||heldFirst){
+   attempt?.enter('first_eligibility');
    const gate=await firstPublicationAllowed(tx,job.source,job.external_id,String(current.generation),docs,this.newOnly,replay?.event_id);
    if(gate==='defer')return;
+   if(gate==='alias_review'){
+    if(replay){
+     if(!await pinAliasReview(tx,replay.replay_id,replay.event_id,current.document_refs,docs,false))
+      throw new FullSyncError('SYNC_REPLAY_STATUS_UNVERIFIED');
+     await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation),'unresolved_unverified');
+    }else{
+     await tx.query(`UPDATE external_full_work SET last_error_code=$4 WHERE (source,external_id,kind,generation)=($1,$2,'detail',$3)`,
+      [job.source,job.external_id,current.generation,aliasReviewCode]);
+    }
+    return;
+   }
    if(gate==='conflict')throw new FullSyncError(replay?'SYNC_REPLAY_STATUS_UNVERIFIED':'SYNC_NEW_ONLY_UNVERIFIED');
   }
   attempt?.enter('prepare_member');

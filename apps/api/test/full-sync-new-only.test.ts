@@ -11,7 +11,7 @@ import {setWorkerPaused} from '../src/external/full-sync/status.js';
 import type {FullSyncClient} from '../src/external/full-sync/client.js';
 import type {Change,Locale,Source} from '../src/external/full-sync/types.js';
 import {firstPublicationAllowed,replayInputSettledSql} from '../src/external/full-sync/supplier-changes.js';
-import type {SourceDocument} from '../src/external/sources/index.js';
+import {persistSourceDocument,persistSourceResponse,type SourceDocument} from '../src/external/sources/index.js';
 import {admissionReplayStatus,prepareAdmissionReplay} from '../src/external/full-sync/admission-replay.js';
 
 test('a durable new-only control keeps the change stream intact, isolates first listings and resumes normally',async t=>{
@@ -37,7 +37,7 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   },
   async *bulk(source:Source,ids:string[],locale:Locale){
    requests.push(...ids.map(id=>id+locale));
-   const results=ids.map(id=>Number(id)>=500029&&Number(id)<500054?
+   const results=ids.map(id=>Number(id)>=500031&&Number(id)<500054?
     {id,source,status:locale==='zh'?'removed':'withdrawn',updatedAt:later}:
     {id,source,status:id==='305'&&locale==='ru'?'removed':'active',
     updatedAt:id==='100'||id==='101'?at:later,
@@ -46,7 +46,7 @@ test('a durable new-only control keeps the change stream intact, isolates first 
     make:{id:'fixture-make',name:'Example',nameZh:'示例'},model:{id:'fixture-model',name:'Model',nameZh:'车型'},
     price:{cny:id==='306'&&locale==='ru'?69000:70000},modelYear:2024,mileageKm:10000,fuel:'Petrol',
     transmission:'Automatic',photos:['https://erscglobal2.autoimg.cn/synthetic-new-only.jpg'],hasInspectionReport:false,
-    ...(id==='307'?{alsoListedOn:[{source:'che168',id:'100'}]}:{})});
+    ...(['307','500029','500030'].includes(id)?{alsoListedOn:[{source:'dongchedi',id:'100'}]}:{})});
    const data={results,notFound:[]};yield {...data,rawResponse:raw(data)};
   },
  } as unknown as FullSyncClient;
@@ -204,25 +204,87 @@ test('a durable new-only control keeps the change stream intact, isolates first 
    assert.equal(await check([...docs.slice(0,2),{...docs[2]!,payload:{...docs[2]!.payload as object,status:'active'}}]),'conflict');
    assert.equal(await check([...docs.slice(0,2),{...docs[2]!,identity:{...docs[2]!.identity,externalId:'100'}}]),'conflict');
    assert.equal(await check([...docs.slice(0,2),{...docs[2]!,sourceUpdatedAt:at}]),'conflict');
+   const alias=docs.map(doc=>({...doc,payload:{source:'che168',id:'500029',status:'active',updatedAt:later,
+    price:{cny:70000},alsoListedOn:[{source:'dongchedi',id:'100'}]}}));
+   assert.equal(await check(alias),'alias_review');
+   for(const alsoListedOn of [[],[{}],[{source:'che168',id:'100'}],[{source:'dongchedi',id:'101'}]]){
+    assert.equal(await check([...alias.slice(0,2),{...alias[2]!,payload:{...alias[2]!.payload,alsoListedOn}}]),'conflict');
+   }
+   assert.equal(await check([...alias.slice(0,2),{...alias[2]!,payload:{...alias[2]!.payload,price:{cny:69000}}}]),'conflict');
    const published=docs.map(doc=>({...doc,identity:{...doc.identity,externalId:'100'},
     payload:{source:'che168',id:'100',status:'withdrawn',updatedAt:later}}));
    assert.equal(await firstPublicationAllowed(tx,'che168','100','2',published,true,'3'),'conflict');
   });
+  // A v41 failure retained the three archived responses and the item, but
+  // retired the work row and temporary member. No network retry is allowed.
+  await db.transaction(async tx=>{
+   for(const locale of ['en','ru','zh'] as const){
+    for await(const page of client.bulk('che168',['500029'],locale)){
+     await persistSourceResponse(tx,page.rawResponse);
+     await persistSourceDocument(tx,{identity:{provider:'chinacarapi',source:'che168',externalId:'500029'},
+      kind:'detail',locale,observedAt:new Date().toISOString(),sourceUpdatedAt:later,payload:page.results[0],
+      rawResponse:{hash:page.rawResponse.hash}},false);
+    }
+   }
+   await tx.query("DELETE FROM external_full_work WHERE source='che168' AND external_id='500029'");
+   await tx.query("DELETE FROM external_full_members WHERE source='che168' AND external_id='500029'");
+   await tx.query("UPDATE external_full_admission_replay_items SET state='unresolved_unverified',processed_at=clock_timestamp() WHERE replay_id=$1 AND event_id=29",[replay]);
+  });
+  await active.close();active=await start();
+  const requestsBefore=requests.length;
+  // An incomplete historical archive must leave the original plan blocked.
+  const rows=await db.pool.query("SELECT id,response_hash,last_observed_at FROM external_source_documents WHERE external_id='500029' AND kind='detail' AND locale='zh'");
+  const missing=rows.rows[0];
+  await db.pool.query("DELETE FROM external_source_responses WHERE document_id=$1",[missing.id]);
+  assert.equal(await active.replayAdmissions(),0);
+  await replayTurn();
+  assert.equal((await admissionReplayStatus(db,replay)).items.unresolved_unverified,1);
+  assert.equal(requests.length,requestsBefore);
+  await db.pool.query("INSERT INTO external_source_responses(document_id,response_hash,observed_at) VALUES($1,$2,$3)",[missing.id,missing.response_hash,missing.last_observed_at]);
+  const extra=randomUUID();
+  await db.pool.query(`INSERT INTO external_source_documents(id,provider,source,external_id,kind,locale,hash,presence,
+    first_observed_at,last_observed_at,source_updated_at)
+    SELECT $1,provider,source,external_id,kind,locale,response_hash,presence,first_observed_at,last_observed_at,source_updated_at
+    FROM external_source_documents WHERE id=$2`,[extra,missing.id]);
+  assert.equal(await active.replayAdmissions(),0);
+  assert.equal((await admissionReplayStatus(db,replay)).items.unresolved_unverified,1);
+  await db.pool.query('DELETE FROM external_source_documents WHERE id=$1',[extra]);
+  await db.pool.query('UPDATE external_source_blobs SET raw_exact=false WHERE hash=$1',[missing.response_hash]);
+  assert.equal(await active.replayAdmissions(),0);
+  assert.equal((await admissionReplayStatus(db,replay)).items.unresolved_unverified,1);
+  await db.pool.query('UPDATE external_source_blobs SET raw_exact=true WHERE hash=$1',[missing.response_hash]);
+  await db.pool.query("UPDATE external_full_work SET last_error_code='SYNC_REPLAY_SEND_UNCONFIRMED' WHERE source='che168' AND external_id='500030'");
+  assert.equal(await active.replayAdmissions(),0);
+  await replayTurn();
+  assert.equal(requests.length,requestsBefore);
+  assert.equal((await admissionReplayStatus(db,replay)).items.send_unconfirmed,1);
+  assert.equal((await admissionReplayStatus(db,replay)).items.alias_review,1);
+  await db.pool.query("UPDATE external_full_work SET last_error_code=NULL WHERE source='che168' AND external_id='500030'");
   await finishSlice();
-  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:25,verified_withdrawn:25,pending:4446});
+  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:25,verified_withdrawn:23,alias_review:2,pending:4446});
+  const reviewed=(await grant()).coverage.aliasReview;
+  assert.equal(reviewed['29'].historical,true);
+  assert.equal(reviewed['30'].historical,false);
+  assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_source_document_refs WHERE kind='audit' AND reference LIKE 'full-alias:%'")).rows[0].n,6);
+  assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_admission_replay_items WHERE replay_id=$1 AND state='unresolved_unverified'",[replay])).rows[0].n,2);
+  assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE external_id IN ('500029','500030')")).rows[0].n,0);
   assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_ingestion_identity_state
-    WHERE source='che168' AND withdrawn AND business_order BETWEEN 29 AND 53`)).rows[0].n,25);
+    WHERE source='che168' AND withdrawn AND business_order BETWEEN 29 AND 53`)).rows[0].n,23);
   assert.equal(await admitted(),before);
   assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_listings
     WHERE platform_id='che168' AND external_id BETWEEN '500029' AND '500053'`)).rows[0].n,0);
   assert.equal(await active.replayAdmissions(),25);
   await replayTurn();
-  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:33,verified_withdrawn:25,scheduled:17,pending:4421});
+  // One five-second slice may yield before the whole eight-car batch commits.
+  const continued=(await admissionReplayStatus(db,replay)).items;
+  const published=continued.verified_active-25;
+  assert.ok(published>0&&published<=8);
+  assert.deepEqual(continued,{verified_active:25+published,verified_withdrawn:23,alias_review:2,scheduled:25-published,pending:4421});
   assert.equal((await grant()).request_hash,checkpoint.request_hash);
   assert.equal((await grant()).coverage.cursor,75);
-  assert.equal(await admitted(),before+8);
+  assert.equal(await admitted(),before+published);
   assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_catalog_filter f JOIN external_listings l ON l.id=f.listing_id
-    WHERE l.platform_id='che168' AND l.external_id BETWEEN '500054' AND '500061' AND f.active AND f.locale_mask=7`)).rows[0].n,8);
+    WHERE l.platform_id='che168' AND l.external_id BETWEEN '500054' AND '500061' AND f.active AND f.locale_mask=7`)).rows[0].n,published);
   assert.equal(requests.length,6+59*3);
   assert.equal(new Set(requests).size,requests.length);
   requests.length=0;
@@ -247,8 +309,13 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   assert.equal((await active.state()).applied_events,'39916');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_events WHERE applied_at IS NULL AND error_code IS NULL")).rows[0].n,8);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE kind='detail' AND external_id IN ('100','305','306','307')")).rows[0].n,4);
+  const archivedJob=async()=>(await db.pool.query("SELECT attempts,last_error_code,document_refs FROM external_full_work WHERE external_id='307' AND kind='detail'")).rows[0];
+  const isolated=await archivedJob();
+  assert.equal(isolated.last_error_code,'SYNC_NEW_ONLY_ALIAS_REVIEW');
+  assert.equal(isolated.document_refs.length,3);
   await active.close();active=await start();assert.equal(active.newOnly,true);
   await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'39916');
+  assert.deepEqual(await archivedJob(),isolated);
   assert.deepEqual((await publicRows()).slice(0,2),original);
   // A later supplier event can arrive with an older business clock. Releasing
   // the hold must never publish the queued first listing on that evidence.
