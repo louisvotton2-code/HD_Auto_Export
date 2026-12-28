@@ -1,5 +1,6 @@
 import type {PoolClient} from 'pg';
-import type {SourceDocument} from '../sources/index.js';
+import {loadSourceDocumentRefs,type SourceDocument,type SourceDocumentReference} from '../sources/index.js';
+import {jsonHash} from '../normalize.js';
 import {positiveCny} from './relist-audit-evidence.js';
 import {FullSyncError,type Source} from './types.js';
 
@@ -112,7 +113,8 @@ export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Sou
 // Preserve the archived job if any language is missing or conflicts.
 export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
  docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'> {
- const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean}>(`SELECT e.business_at,
+ const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean;event_id:string;source_type:string;
+  document_refs:SourceDocumentReference[];payload_hash:string}>(`SELECT e.business_at,e.event_id::text,e.source_type,e.document_refs,e.payload_hash,
    ${completedInputSql('w')} AS ready FROM external_full_members member
    JOIN external_full_events e ON (e.source,e.external_id)=(member.source,member.external_id)
     AND e.event_id=coalesce($4::numeric,member.event_order)
@@ -143,6 +145,18 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
   if(amount===null||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
     Date.parse(stamp)>Date.parse(doc.observedAt)||price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
   price=amount;updatedAt=stamp;
+ }
+ // A fresh price or relist can supersede the first event while the hold is
+ // active. Three agreeing translations are insufficient if they all contain
+ // the same stale price. Use the archived event bound to this generation.
+ if(proof.source_type!=='new'){
+  if(!Array.isArray(proof.document_refs)||proof.document_refs.length!==1)return 'conflict';
+  const [doc]=await loadSourceDocumentRefs(tx,proof.document_refs);
+  const event=doc?.payload as {id?:number;vehicleId?:string;type?:string;source?:string;at?:string;newPrice?:{cny?:unknown}}|undefined;
+  if(!event||doc?.kind!=='event'||doc.locale!=='und'||doc.identity.source!==source||doc.identity.externalId!==id||
+    doc.eventSequence!==proof.event_id||String(event.id)!==proof.event_id||event.source!==source||event.vehicleId!==id||
+    event.type!==proof.source_type||event.at!==doc.sourceUpdatedAt||Date.parse(event.at??'')!==proof.business_at.getTime()||
+    jsonHash(event)!==proof.payload_hash||positiveCny(event.newPrice?.cny)!==price)return 'conflict';
  }
  return 'verified';
 }
