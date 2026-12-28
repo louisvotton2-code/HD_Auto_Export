@@ -50,8 +50,8 @@ test('a durable new-only control keeps the change stream intact, isolates first 
    const data={results,notFound:[]};yield {...data,rawResponse:raw(data)};
   },
  } as unknown as FullSyncClient;
- const start=async()=>{
-  worker=new FullSyncWorker(db,client,directory);
+ const start=async(drainReplayId?:string)=>{
+  worker=new FullSyncWorker(db,client,directory,undefined,undefined,80,90,drainReplayId);
   assert.equal(await worker.acquire(),true);
   // Isolate the policy from host hardware. SQL still checks the native
   // decision on every new identity, including after a process restart.
@@ -135,10 +135,30 @@ test('a durable new-only control keeps the change stream intact, isolates first 
    }
    throw new Error('Replay slice did not drain in eight dedicated turns');
   };
-  active=await start();
+  // The ordinary worker can stop with an already scheduled slice. A wrong
+  // plan is rejected before taking a new fence. The exact one drains in place.
+  const fence=(await active.state()).worker_fence;
+  await assert.rejects(start(randomUUID()),/SYNC_REPLAY_CONFLICT/);
+  assert.equal((await active.state()).worker_fence,fence);
+  active=await start(replay);
+  assert.equal(active.newOnly,false);
+  await replayTurn();
+  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:8,scheduled:17,pending:4471});
+  await active.close();
+  active=await start(replay);
   await finishSlice();
+  assert.equal(await active.replayAdmissions(),0);
+  // Normal intake and publication are still available with the gate armed.
+  feed=[event(39911,'850000','new','dongchedi')];
+  await active.receiveDelta();
+  assert.equal(await active.applyEvents(),1);
+  await db.pool.query('UPDATE external_full_sync SET detail_turn=1 WHERE id=1');
+  await active.details();
+  assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_catalog_filter f JOIN external_listings l ON l.id=f.listing_id
+    WHERE l.platform_id='dongchedi' AND l.external_id='850000' AND f.active AND f.locale_mask=7`)).rows[0].n,1);
+  assert.equal(await active.replayAdmissions(),0);
   assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:25,pending:4471});
-  assert.equal(requests.length,6+25*3);
+  assert.equal(requests.length,6+26*3);
   await active.close();
   const grant=async()=>(await db.pool.query('SELECT request_hash,coverage FROM external_full_admission_replays WHERE id=$1',[replay])).rows[0];
   const checkpoint=await grant();
@@ -166,7 +186,7 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   assert.deepEqual(audit.rows[0].changes[1].after,{replayId:replay,requestHash:checkpoint.request_hash,cursor:25,total:4496});
   await setWorkerPaused(db,{action:'pause',version:version+1},actor,randomUUID());
   await setWorkerPaused(db,{action:'resume',version:version+2},actor,randomUUID());
-  active=await start();assert.equal(active.newOnly,true);
+  active=await start(replay);assert.equal(active.newOnly,true);
   assert.deepEqual(await grant(),checkpoint);
   const admitted=async()=>(await db.pool.query('SELECT admitted_count::int n FROM external_formal_admission_state')).rows[0].n;
   const before=await admitted();
@@ -203,18 +223,18 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   assert.equal(await admitted(),before+8);
   assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_catalog_filter f JOIN external_listings l ON l.id=f.listing_id
     WHERE l.platform_id='che168' AND l.external_id BETWEEN '500054' AND '500061' AND f.active AND f.locale_mask=7`)).rows[0].n,8);
-  assert.equal(requests.length,6+58*3);
+  assert.equal(requests.length,6+59*3);
   assert.equal(new Set(requests).size,requests.length);
   requests.length=0;
-  feed=[event(39911,'101','removed'),event(39912,'100','price'),event(39913,'302','new'),event(39914,'303','new'),
-    event(39915,'303','removed','che168',at),event(39916,'304','removed'),event(39917,'304','new'),
-    event(39918,'305','new'),event(39919,'306','new'),event(39920,'307','new'),event(39921,'308','new','dongchedi')];
+  feed=[event(39912,'101','removed'),event(39913,'100','price'),event(39914,'302','new'),event(39915,'303','new'),
+    event(39916,'303','removed','che168',at),event(39917,'304','removed'),event(39918,'304','new'),
+    event(39919,'305','new'),event(39920,'306','new'),event(39921,'307','new'),event(39922,'308','new','dongchedi')];
   more=true;await active.receiveDelta();assert.equal(await settled(),false);
   assert.equal(await active.applyEvents(),0);
   assert.equal(await active.details(),0);
-  more=false;feed=[event(39922,'302','removed'),event(39923,'309','new')];await active.receiveDelta();
+  more=false;feed=[event(39923,'302','removed'),event(39924,'309','new')];await active.receiveDelta();
   assert.equal(await settled(),true);
-  await active.receiveDelta();assert.equal((await active.state()).received_events,'39923');
+  await active.receiveDelta();assert.equal((await active.state()).received_events,'39924');
   assert.equal(await active.applyEvents(true),0);
   assert.equal(await active.applyEvents(),5);
   assert.equal(await active.applyEvents(),0);
@@ -224,26 +244,26 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   assert.deepEqual((await publicRows()).slice(0,2),original);
   assert.ok(requests.every(id=>!['100','101','302','303','304'].includes(id.slice(0,3))));
   assert.equal(new Set(requests).size,requests.length);
-  assert.equal((await active.state()).applied_events,'39915');
+  assert.equal((await active.state()).applied_events,'39916');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_events WHERE applied_at IS NULL AND error_code IS NULL")).rows[0].n,8);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE kind='detail' AND external_id IN ('100','305','306','307')")).rows[0].n,4);
   await active.close();active=await start();assert.equal(active.newOnly,true);
-  await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'39915');
+  await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'39916');
   assert.deepEqual((await publicRows()).slice(0,2),original);
   // A later supplier event can arrive with an older business clock. Releasing
   // the hold must never publish the queued first listing on that evidence.
-  feed=[event(39924,'310','new'),event(39925,'311','new'),event(39926,'312','new'),event(39927,'313','new')];await active.receiveDelta();
+  feed=[event(39925,'310','new'),event(39926,'311','new'),event(39927,'312','new'),event(39928,'313','new')];await active.receiveDelta();
   assert.equal(await active.applyEvents(),4);
-  feed=[event(39928,'310','removed','che168',at),event(39929,'311','price','che168',at),
-   {...event(39930,'312','price'),oldPrice:{cny:70000},newPrice:{cny:68000}},
-   {...event(39931,'313','price'),oldPrice:{cny:68000},newPrice:{cny:70000}}];
+  feed=[event(39929,'310','removed','che168',at),event(39930,'311','price','che168',at),
+   {...event(39931,'312','price'),oldPrice:{cny:70000},newPrice:{cny:68000}},
+   {...event(39932,'313','price'),oldPrice:{cny:68000},newPrice:{cny:70000}}];
   await active.receiveDelta();assert.equal(await active.applyEvents(),0);
   await active.details();
   await active.close();
   const released=await setWorkerPaused(db,{action:'release-changes',version:version+3},actor,randomUUID());
-  assert.deepEqual(released,{version:version+4,paused:false,supplierChanges:'normal',releasedThrough:'39931'});
+  assert.deepEqual(released,{version:version+4,paused:false,supplierChanges:'normal',releasedThrough:'39932'});
   active=await start();assert.equal(active.newOnly,false);
-  await active.applyEvents();assert.equal((await active.state()).applied_events,'39931');
+  await active.applyEvents();assert.equal((await active.state()).applied_events,'39932');
   assert.equal((await db.pool.query("SELECT state FROM external_full_members WHERE source='che168' AND external_id='101'")).rows[0].state,'withdrawn');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_members WHERE external_id IN ('302','303','304')")).rows[0].n,0);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE external_id='100' AND kind='detail'")).rows[0].n,1);

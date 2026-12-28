@@ -23,9 +23,12 @@ async function main(){
   'admission-check','admission-change','admission-receipt','delta-prepare','delta-arm','delta-reconcile','delta-resume-audit','delta-status'].includes(command??'')||args.length%2)throw new FullSyncError('SYNC_USAGE');
  const delta=command?.startsWith('delta-')??false;
  const allowedFlags=delta?['--actor','--snapshot','--evidence','--since','--anchor-cursor','--snapshot-sha256','--high-water','--event-audit-cursor']:
-  ['--mode','--actor','--max-ticks','--action','--version','--key','--reference','--plan','--replay-id'];
+  ['--mode','--actor','--max-ticks','--action','--version','--key','--reference','--plan','--replay-id','--drain-replay-id'];
  for(let i=0;i<args.length;i+=2){const key=args[i]!,value=args[i+1]!;if(!allowedFlags.includes(key)||flags.has(key))throw new FullSyncError('SYNC_USAGE');flags.set(key,value);}
  const need=(key:string)=>{const value=flags.get(key);if(!value)throw new FullSyncError('SYNC_USAGE');return value;};
+ const drainId=flags.get('--drain-replay-id');
+ if(drainId!==undefined&&(command!=='serve'||flags.size!==1||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(drainId)))
+   throw new FullSyncError('SYNC_USAGE');
  const env=readDatabaseEnvironment();if(!env.DATABASE_URL)throw new FullSyncError('SYNC_DATABASE_REQUIRED');
  const production=env.NODE_ENV==='production'||env.HD_DEPLOYMENT_ENV==='production';
  const replay=command?.startsWith('replay-')??false;
@@ -155,8 +158,9 @@ async function main(){
     beforeBulk:(count,source)=>reserveBulkQuota(db,count,source),
     onBulkAttempt:observation=>console.info(JSON.stringify({event:'external.full_sync.bulk_attempt',...observation}))
    });
-   worker=new FullSyncWorker(db,client,directory,undefined,observation=>console.info(JSON.stringify(observation)),heavyWorkPausePercent,projectedPeakPausePercent);
+   worker=new FullSyncWorker(db,client,directory,undefined,observation=>console.info(JSON.stringify(observation)),heavyWorkPausePercent,projectedPeakPausePercent,drainId);
    if(!await worker.acquire()){process.exitCode=75;return;}
+   if(drainId)console.info(JSON.stringify({event:'external.full_sync.replay_drain',replayId:drainId,enabled:!worker.newOnly}));
 
    const russianPilotRoot=env.FULL_SYNC_RU_PILOT_ROOT;
    const russianCampaignRoot=env.FULL_SYNC_RU_CAMPAIGN_ROOT;
