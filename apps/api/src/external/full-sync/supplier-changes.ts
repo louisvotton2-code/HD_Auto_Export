@@ -147,16 +147,23 @@ export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:strin
   return status==='removed'||status==='withdrawn';
  });
  let price:bigint|null=null,updatedAt:string|null=null;
- let hasAlias=false;
+ let aliases:string|undefined;
  for(const doc of docs){
   const payload=doc.payload as Record<string,unknown>;
   if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
     doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||(!removed&&payload.status!=='active')||
     payload.duplicate_of||payload.duplicateOf)return conflict;
-  if(payload.alsoListedOn!=null){
-   if(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.some(link=>!link||typeof link!=='object'||Array.isArray(link)))return conflict;
-   if(payload.alsoListedOn.length)hasAlias=true;
+  const links=payload.alsoListedOn??[];
+  if(!Array.isArray(links)||links.length>500)return conflict;
+  const keys=new Set<string>();
+  for(const link of links){
+   if(!link||typeof link!=='object'||Array.isArray(link)||!['che168','dongchedi'].includes(link.source)||
+     link.source===source||typeof link.id!=='string'||!/^\d{1,100}$/.test(link.id))return conflict;
+   keys.add(link.source+':'+link.id);
   }
+  const signature=[...keys].sort().join(',');
+  if(keys.size!==links.length||aliases!==undefined&&aliases!==signature)return conflict;
+  aliases=signature;
   const amount=removed?null:positiveCny((payload.price as {cny?:unknown}|null)?.cny);
   const stamp=doc.sourceUpdatedAt;
   if((!removed&&amount===null)||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<businessAt.getTime()||
@@ -164,6 +171,6 @@ export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:strin
     price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return conflict;
   price=amount;updatedAt=stamp;
  }
- if(hasAlias)return held&&!removed?{result:'alias_review'}:conflict;
+ if(aliases)return held&&!removed?{result:'alias_review'}:conflict;
  return {result:'verified',price};
 }

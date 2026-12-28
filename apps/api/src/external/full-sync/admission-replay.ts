@@ -8,7 +8,7 @@ import type {ReplayOperatorApproval} from './replay-approval.js';
 import {defaultHeavyWorkPausePercent} from './disk-policy.js';
 import {checkBulkQuota} from './quota.js';
 import {checkFirstDocuments,completedInputSql,replayFirstListingSql,replayInputSettledSql,supplierChangeHoldSql} from './supplier-changes.js';
-import {decodeSourceBlob,loadSourceDocumentRefs,protectSourceBlob,type SourceDocumentReference} from '../sources/index.js';
+import {decodeSourceBlob,loadSourceDocumentRefs,protectSourceBlob,type SourceDocument,type SourceDocumentReference} from '../sources/index.js';
 import {FullSyncError, type Actor, type Source} from './types.js';
 
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
@@ -513,8 +513,9 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
 
 // Preserve the evidence separately from the queue, which is retired after
 // a decision. Neither the original request hash nor the approved IDs change.
-export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,refs:SourceDocumentReference[],historical:boolean){
-  if(refs.length!==3||new Set(refs.map(ref=>ref.id)).size!==3||refs.some(ref=>!ref.responseHash))return false;
+export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,refs:SourceDocumentReference[],documents:SourceDocument[],historical:boolean){
+  if(refs.length!==3||new Set(refs.map(ref=>ref.id)).size!==3||new Set(refs.map(ref=>ref.responseHash)).size!==3||
+    refs.some(ref=>!ref.responseHash))return false;
   const {rows:[item]}=await tx.query(`SELECT i.source,i.external_id,i.detail_generation::text AS generation,r.request_hash
     FROM external_full_admission_replays r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
     WHERE r.id=$1 AND i.event_id=$2 AND i.state=$3 AND i.placeholder_created
@@ -528,15 +529,27 @@ export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,
         AND w.last_error_code=$4)`,[planId,eventId,historical?'unresolved_unverified':'scheduled',unconfirmed]);
   if(!item)return false;
   const owner='full-alias:'+planId+':'+eventId;
-  const {rows:docs}=await tx.query<{id:string;hash:string;response_hash:string}>(`
-    SELECT d.id,d.hash,d.response_hash FROM external_source_documents d JOIN external_source_responses r
+  const {rows:docs}=await tx.query(`
+    SELECT d.id,d.hash AS document_hash,d.response_hash,b.hash,b.payload,b.raw_text,b.compressed,b.raw_exact
+    FROM external_source_documents d JOIN external_source_responses r
       ON r.document_id=d.id AND r.response_hash=d.response_hash
+    JOIN external_source_blobs b ON b.hash=r.response_hash AND b.raw_exact AND b.compressed IS NOT NULL
     WHERE d.id=ANY($1::uuid[]) AND (d.provider,d.source,d.external_id,d.kind)=('chinacarapi',$2,$3,'detail')
-      AND d.last_observed_at=r.observed_at`,[refs.map(ref=>ref.id),item.source,item.external_id]);
-  if(docs.length!==3||docs.some(d=>!refs.some(ref=>ref.id===d.id&&ref.responseHash===d.response_hash)))return false;
+      AND d.last_observed_at=r.observed_at
+      AND NOT EXISTS(SELECT FROM external_source_responses other WHERE other.document_id=d.id AND other.response_hash<>r.response_hash)`,
+      [refs.map(ref=>ref.id),item.source,item.external_id]);
+  if(docs.length!==3)return false;
+  for(const d of docs){
+    const index=refs.findIndex(ref=>ref.id===d.id&&ref.responseHash===d.response_hash);
+    if(index<0||jsonHash(documents[index]?.payload)!==d.document_hash)return false;
+    const body=decodeSourceBlob(d).payload as {results?:unknown[];notFound?:string[]};
+    if(!Array.isArray(body?.results)||!Array.isArray(body.notFound)||body.notFound.includes(item.external_id))return false;
+    const matches=body.results.filter(value=>(value as {id?:string})?.id===item.external_id);
+    if(matches.length!==1||jsonHash(matches[0])!==d.document_hash)return false;
+  }
   for(const d of docs){
     await tx.query("INSERT INTO external_source_document_refs(document_id,kind,reference) VALUES($1,'audit',$2) ON CONFLICT DO NOTHING",[d.id,owner]);
-    await protectSourceBlob(tx,d.hash,{kind:'audit',reference:owner});
+    await protectSourceBlob(tx,d.document_hash,{kind:'audit',reference:owner});
     await protectSourceBlob(tx,d.response_hash,{kind:'audit',reference:owner});
   }
   const receipt={reason:'alsoListedOn',source:item.source,externalId:item.external_id,generation:item.generation,
@@ -563,28 +576,17 @@ export async function reviewArchivedAlias(tx:PoolClient,planId:string,snapshotId
   if(!item||!await physicalCleanupAllowed(tx))return;
   const [event]=await eligibleReplayEvents(tx,snapshotId,[item.event_id],planId);
   if(!event||event.source!==item.source||event.external_id!==item.external_id)return;
-  const {rows}=await tx.query(`SELECT d.id,d.hash AS document_hash,d.last_observed_at,d.source_updated_at,
-     b.hash,b.payload,b.raw_text,b.compressed,b.raw_exact
-    FROM external_source_documents d JOIN external_source_responses r
-      ON r.document_id=d.id AND r.response_hash=d.response_hash AND r.observed_at=d.last_observed_at
-    JOIN external_source_blobs b ON b.hash=r.response_hash
+  const {rows}=await tx.query(`SELECT d.id,d.last_observed_at,d.source_updated_at,d.response_hash,
+     d.first_observed_at>=$3 AND d.last_observed_at<=$4 AND d.first_observed_at=d.last_observed_at AS unique_observation
+    FROM external_source_documents d
     WHERE d.provider='chinacarapi' AND (d.source,d.external_id,d.kind)=($1,$2,'detail')
-      AND d.first_observed_at>=$3 AND d.last_observed_at<=$4 AND d.first_observed_at=d.last_observed_at
-      AND b.raw_exact AND b.compressed IS NOT NULL
-      AND NOT EXISTS(SELECT FROM external_source_responses other WHERE other.document_id=d.id AND other.response_hash<>r.response_hash)
     LIMIT 4`,[item.source,item.external_id,item.created_at,item.processed_at]);
-  if(rows.length!==3||new Set(rows.map(row=>row.hash)).size!==3)return;
+  if(rows.length!==3||rows.some(row=>!row.unique_observation))return;
   const refs=rows.map(row=>({id:row.id,observedAt:row.last_observed_at.toISOString(),
-    sourceUpdatedAt:row.source_updated_at?.toISOString()??null,responseHash:row.hash}));
+    sourceUpdatedAt:row.source_updated_at?.toISOString()??null,responseHash:row.response_hash}));
   const docs=await loadSourceDocumentRefs(tx,refs);
   if(checkFirstDocuments(docs,item.source,item.external_id,event.business_at,true,true).result!=='alias_review')return;
-  for(const [index,row] of rows.entries()){
-    const body=decodeSourceBlob(row).payload as {results?:unknown[];notFound?:string[]};
-    if(!Array.isArray(body?.results)||!Array.isArray(body.notFound)||body.notFound.includes(item.external_id))return;
-    const matches=body.results.filter(value=>(value as {id?:string})?.id===item.external_id);
-    if(matches.length!==1||jsonHash(matches[0])!==row.document_hash||jsonHash(docs[index]!.payload)!==row.document_hash)return;
-  }
-  await pinAliasReview(tx,planId,item.event_id,refs,true);
+  await pinAliasReview(tx,planId,item.event_id,refs,docs,true);
 }
 
 /** A replay can borrow a Che168 new-car turn, never a withdrawal or price turn. */

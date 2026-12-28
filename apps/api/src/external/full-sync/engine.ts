@@ -1142,7 +1142,7 @@ export class FullSyncWorker{
    if(gate==='defer')return;
    if(gate==='alias_review'){
     if(replay){
-     if(!await pinAliasReview(tx,replay.replay_id,replay.event_id,current.document_refs,false))
+     if(!await pinAliasReview(tx,replay.replay_id,replay.event_id,current.document_refs,docs,false))
       throw new FullSyncError('SYNC_REPLAY_STATUS_UNVERIFIED');
      await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation),'unresolved_unverified');
     }else{
