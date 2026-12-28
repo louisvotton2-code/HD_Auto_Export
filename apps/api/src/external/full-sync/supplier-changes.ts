@@ -15,27 +15,6 @@ export const supplierChangeHoldSql=`coalesce((
 export const releasedThroughSql=`(SELECT response->>'releasedThrough' FROM external_full_controls
  WHERE response->>'supplierChanges'='normal' ORDER BY (response->>'version')::int DESC LIMIT 1)`;
 
-export async function requireCompletedReplay(tx:PoolClient,replayId:string) {
- const {rows:[state]}=await tx.query(`SELECT
-  EXISTS(SELECT FROM external_full_delta_policy p JOIN external_full_sync w USING(id)
-   JOIN external_formal_admission_state a USING(id)
-   WHERE p.id=1 AND p.phase='delta' AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
-    AND a.admission_limit IS NULL AND w.enabled AND NOT w.paused AND NOT w.disk_paused
-    AND NOT w.capacity_pending AND w.last_capacity_sample=10000 AND w.receive_cursor IS NOT NULL
-    AND w.capacity_estimate->>'admissionMode'='uncapped' AND w.capacity_estimate->'allowed'='true'::jsonb
-    AND (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp())
-  AND NOT EXISTS(SELECT FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))
-  AND NOT EXISTS(SELECT FROM external_full_admission_replays WHERE state IN ('pending','scheduled'))
-  AND EXISTS(SELECT FROM external_full_admission_replays r
-   WHERE r.id=$1 AND r.coverage->>'reference'='INV-1228' AND NOT (r.coverage ? 'supplementSource')
-    AND r.target_rows IS NULL AND r.state='finished'
-    AND r.coverage->'cursor'=r.coverage->'deltaOnly'
-    AND (SELECT count(*) FROM external_full_admission_replay_items i WHERE i.replay_id=r.id
-      AND i.state IN ('verified_active','verified_withdrawn','already_admitted','superseded'))=(r.coverage->>'deltaOnly')::int
-  ) AS ready`,[replayId]);
- if(!state?.ready)throw new FullSyncError('SYNC_NEW_ONLY_NOT_READY');
-}
-
 // A page can be committed in chunks. The last cursor is only advanced once
 // every chunk is archived. A continuation or a partial page cannot authorize
 // publication even when the currently visible rows look unambiguous.
@@ -123,6 +102,9 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
    WHERE (member.source,member.external_id)=($1,$2) AND member.desired_generation=$3
     AND member.state='pending' AND member.last_detail_at IS NULL AND member.applied_generation=0
     AND e.applied_at IS NOT NULL
+    AND ($4::numeric IS NULL OR (e.was_public IS FALSE AND e.public_outcome='not_public'
+      AND e.error_code='SYNC_LISTING_LIMIT' AND e.detail_generation IS NULL
+      AND NOT EXISTS(SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))))
     AND ((e.source_type='new' AND e.operation='upsert' AND ${firstListingSql})
      OR (NOT $5::boolean AND $4::numeric IS NULL AND ${unusedIdentitySql}
        AND ((e.source_type='price' AND e.operation='upsert' AND NOT EXISTS(${conflictingNewEventSql}))
@@ -134,18 +116,26 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
  if(!proof)return 'conflict';
  if(!proof.ready)return 'defer';
  if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return 'conflict';
+ // Only a never-admitted denial may be retired without a public write. The
+ // existing replay branch archives the evidence and records a tombstone.
+ const removed=replayEvent!==undefined&&docs.every(doc=>{
+  const status=(doc.payload as {status?:string}|null)?.status;
+  return status==='removed'||status==='withdrawn';
+ });
  let price:bigint|null=null,updatedAt:string|null=null;
  for(const doc of docs){
   const payload=doc.payload as Record<string,unknown>;
-  if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.source!==source||
-    doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||payload.status!=='active'||
+  if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
+    doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||(!removed&&payload.status!=='active')||
     payload.duplicate_of||payload.duplicateOf||payload.alsoListedOn&&(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.length))return 'conflict';
-  const amount=positiveCny((payload.price as {cny?:unknown}|null)?.cny);
+  const amount=removed?null:positiveCny((payload.price as {cny?:unknown}|null)?.cny);
   const stamp=doc.sourceUpdatedAt;
-  if(amount===null||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
-    Date.parse(stamp)>Date.parse(doc.observedAt)||price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
+  if((!removed&&amount===null)||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
+    !Number.isFinite(Date.parse(doc.observedAt))||Date.parse(stamp)>Date.parse(doc.observedAt)||
+    price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
   price=amount;updatedAt=stamp;
  }
+ if(removed)return 'verified';
  // A fresh price or relist can supersede the first event while the hold is
  // active. Three agreeing translations are insufficient if they all contain
  // the same stale price. Use the archived event bound to this generation.

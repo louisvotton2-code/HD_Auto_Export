@@ -7,7 +7,7 @@ import {jsonHash} from '../normalize.js';
 import type {ReplayOperatorApproval} from './replay-approval.js';
 import {defaultHeavyWorkPausePercent} from './disk-policy.js';
 import {checkBulkQuota} from './quota.js';
-import {replayFirstListingSql,replayInputSettledSql} from './supplier-changes.js';
+import {completedInputSql,replayFirstListingSql,replayInputSettledSql} from './supplier-changes.js';
 import {FullSyncError, type Actor, type Source} from './types.js';
 
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
@@ -34,7 +34,7 @@ const operatorQueryLimits="SET LOCAL lock_timeout='200ms'; SET LOCAL statement_t
 
 // The delta audit covers the retained export as of its frozen frontier. It
 // cannot supply the current admitted/withdrawn counts of a fresh CSV scan.
-async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=false) {
+async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=false,enteringHold=false) {
   const {rows:[proof]}=await tx.query<{reservationId:string;highWater:string;fresh:boolean}>(`
     SELECT r.id AS "reservationId",p.high_water::text AS "highWater",
       $4::bigint IS NOT NULL OR (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp() AS fresh
@@ -59,7 +59,7 @@ async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=fal
         AND w.capacity_estimate->'decision'->'targetRows'=w.capacity_estimate->'targetRows'
         AND (w.capacity_estimate->>'targetRows')::bigint>cap.admitted_count))
       AND w.enabled AND NOT w.paused AND NOT w.disk_paused AND NOT w.capacity_pending
-      AND ${replayInputSettledSql('w')}
+      AND ${enteringHold?completedInputSql('w'):replayInputSettledSql('w')}
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->>'snapshotId'=$1::uuid::text
       AND w.capacity_estimate @> '{"allowed":true,"sampleEvidenceSufficient":true,"sampleRows":10000,
         "heavyWorkPausePercent":80,"projectedPeakPausePercent":90}'::jsonb
@@ -74,6 +74,95 @@ async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=fal
     highWater:proof.highWater,...(staging?{fresh:proof.fresh}:{})};
 }
 
+// The original grant is the eligible subset of two closed receipt windows.
+// Read each range through the received_at index with a hard bound on input.
+const originalWindows=[
+  {start:'2026-12-28 04:14:47.468381+00',end:'2026-12-28 06:09:09.285272+00',received:17197,denied:1931},
+  {start:'2026-12-28 08:23:30.268178+00',end:'2026-12-28 10:59:41.925079+00',received:22679,denied:2596},
+] as const;
+async function originalGrantComplete(tx:PoolClient,sequence:string[]) {
+  const remaining=new Set(sequence),identities=new Set<string>();
+  for(const window of originalWindows){
+    const {rows}=await tx.query<{event_id:string;external_id:string;superseded:boolean}>(`
+      WITH page AS MATERIALIZED (
+        SELECT event_id,source,external_id,source_type,operation,error_code,applied_at,was_public,public_outcome,detail_generation
+        FROM external_full_events WHERE received_at>=$1 AND received_at<$2
+        ORDER BY received_at LIMIT $3
+      )
+      SELECT e.event_id::text,e.external_id,EXISTS(SELECT FROM external_full_events later
+        WHERE (later.source,later.external_id)=(e.source,e.external_id) AND later.event_id>e.event_id) AS superseded
+      FROM page e WHERE (SELECT count(*) FROM page)=$5
+        AND e.source='che168' AND e.source_type='new' AND e.operation='upsert'
+        AND e.error_code=$4 AND e.applied_at IS NOT NULL AND e.was_public IS FALSE
+        AND e.public_outcome='not_public' AND e.detail_generation IS NULL`,
+      [window.start,window.end,window.received+1,FORMAL_LISTING_LIMIT_CODE,window.received]);
+    if(rows.length!==window.denied)return false;
+    for(const row of rows){
+      if(identities.has(row.external_id)||(!remaining.delete(row.event_id)&&!row.superseded))return false;
+      identities.add(row.external_id);
+    }
+  }
+  return remaining.size===0;
+}
+
+// The signed sequence is durable. A clean slice boundary can change the work
+// policy without issuing a new grant, advancing the plan or replaying a send.
+export async function requireReplayCheckpoint(tx:PoolClient,replayId:string) {
+  const invalid=()=>new FullSyncError('SYNC_NEW_ONLY_NOT_READY');
+  await tx.query(operatorQueryLimits);
+  const {rows:[plan]}=await tx.query(`SELECT r.id,r.snapshot_id,r.csv_sha256,r.capacity_receipt,r.coverage,r.request_hash,r.state,
+    w.account,w.account_checked_at,w.account_reserved_ids,w.bulk_ids,clock_timestamp() AS checked_now,
+    to_char(w.bulk_day,'YYYY-MM-DD') AS quota_day
+    FROM external_full_admission_replays r JOIN external_full_sync w ON w.id=1
+    WHERE r.id=$1 AND r.target_rows IS NULL AND r.coverage->>'reference'='INV-1228'
+      AND NOT (r.coverage ? 'supplementSource') AND r.state IN ('pending','finished')
+      AND NOT EXISTS(SELECT FROM external_full_admission_replays other WHERE other.id<>r.id
+        AND other.state IN ('pending','scheduled'))
+      AND NOT EXISTS(SELECT FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))`,[replayId]);
+  if(!plan||!await physicalCleanupAllowed(tx))throw invalid();
+  const {sequence,cursor,deltaOnly,admitted,priorLimit,csv,accountAt,accountPlan,accountProduct,quotaBasis}=plan.coverage;
+  const request=AdmissionReplayRequest.safeParse({id:plan.id,snapshotId:plan.snapshot_id,csvSha256:plan.csv_sha256,
+    capacityReceipt:plan.capacity_receipt,expectedAdmitted:admitted,expectedLimit:priorLimit,targetRows:null,eventIds:sequence});
+  if(!request.success||!Number.isSafeInteger(cursor)||cursor<1||cursor>deltaOnly||deltaOnly!==sequence.length||
+    (plan.state==='finished')!==(cursor===deltaOnly)||!Number.isSafeInteger(accountAt)||
+    accountPlan!==plan.account?.plan||accountProduct!==plan.account?.product||!accountPlan||!accountProduct||
+    plan.coverage.snapshotId!==plan.snapshot_id||plan.coverage.csvSha256!==plan.csv_sha256||
+    plan.coverage.targetRows!==null||csv?.basis!=='audited-delta'||
+    sequence.some((id:string,index:number)=>index>0&&BigInt(id)<=BigInt(sequence[index-1]))||
+    jsonHash({...request.data,eventIds:sequence.slice().sort()})!==plan.request_hash)throw invalid();
+  const snapshot=await currentReplaySnapshot(tx);
+  if(!snapshot?.active||snapshot.id!==plan.snapshot_id||snapshot.sha256!==plan.csv_sha256||snapshot.target!==null)throw invalid();
+  const proof=await auditedReplayCoverage(tx,snapshot,false,true);
+  if(csv.highWater!==proof.highWater||csv.reservationId!==proof.reservationId||csv.rows!==proof.rows)throw invalid();
+  if(plan.state==='pending'&&!replayQuotaAvailable(plan,accountAt,3*Math.min(ADMISSION_REPLAY_BATCH,deltaOnly-cursor),
+    quotaBasis==='account-holder-business-no-daily-limit','che168'))throw invalid();
+  if(!await originalGrantComplete(tx,sequence))throw invalid();
+  const {rows:items}=await tx.query<{event_id:string;state:string;valid:boolean}>(`
+    SELECT i.event_id::text,i.state,
+      (i.source='che168' AND i.processed_at IS NOT NULL AND (i.source,i.external_id)=(e.source,e.external_id)
+       AND e.error_code=$2 AND e.was_public IS FALSE AND e.public_outcome='not_public'
+       AND e.applied_at IS NOT NULL AND e.source_type='new' AND e.operation='upsert'
+       AND NOT EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
+          AND (w.generation=i.detail_generation OR w.last_error_code=$3))
+       AND CASE WHEN i.state='verified_active' THEN
+         EXISTS(SELECT FROM external_formal_admissions a JOIN external_full_members m USING(source,external_id)
+           WHERE (a.source,a.external_id)=(i.source,i.external_id) AND m.applied_generation>=i.detail_generation
+            AND m.last_detail_at IS NOT NULL)
+        WHEN i.state='already_admitted' THEN
+         EXISTS(SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(i.source,i.external_id))
+        WHEN i.state='verified_withdrawn' THEN i.detail_generation IS NOT NULL AND EXISTS(SELECT FROM external_ingestion_identity_state t
+          WHERE t.provider='chinacarapi' AND (t.source,t.external_id)=(i.source,i.external_id)
+            AND (t.business_order>i.event_id OR t.business_order=i.event_id AND t.withdrawn))
+        WHEN i.state='superseded' THEN EXISTS(SELECT FROM external_full_events newer
+          WHERE (newer.source,newer.external_id)=(i.source,i.external_id) AND newer.event_id>i.event_id)
+        ELSE false END) AS valid
+    FROM external_full_admission_replay_items i JOIN external_full_events e USING(event_id)
+    WHERE i.replay_id=$1 ORDER BY i.event_id`,[plan.id,FORMAL_LISTING_LIMIT_CODE,unconfirmed]);
+  if(items.length!==cursor||items.some((item,index)=>!item.valid||item.event_id!==sequence[index])||
+    !items.some(item=>item.state==='verified_active'||item.state==='verified_withdrawn'))throw invalid();
+  return {replayId,requestHash:plan.request_hash,cursor,total:deltaOnly};
+}
+
 export async function requireAdmissionReplayMigration(db:Database) {
   const result=await db.pool.query(`SELECT to_regclass('public.external_full_admission_replays') IS NOT NULL
    AND to_regclass('public.external_full_admission_replay_items') IS NOT NULL
@@ -86,14 +175,12 @@ export async function requireAdmissionReplayMigration(db:Database) {
 // New approvals cover the complement of the old grant, bounded by both
 // the measured activation timestamp and the activation receive cursor.
 function replayWindow(event:'e'|'denial',supplement:'scope.supplement'|"plan.coverage->>'supplementSource'"){
-  const original=`(${event}.source='che168' AND (
-    (${event}.received_at>=TIMESTAMPTZ '2026-12-28 04:14:47.468381+00'
-      AND ${event}.received_at<TIMESTAMPTZ '2026-12-28 06:09:09.285272+00')
-    OR (${event}.received_at>=TIMESTAMPTZ '2026-12-28 08:23:30.268178+00'
-      AND ${event}.received_at<TIMESTAMPTZ '2026-12-28 10:59:41.925079+00')))`;
+  const windows=originalWindows.map(({start,end})=>`(${event}.received_at>=TIMESTAMPTZ '${start}'
+    AND ${event}.received_at<TIMESTAMPTZ '${end}')`).join(' OR ');
+  const original=`(${event}.source='che168' AND (${windows}))`;
   return `(CASE WHEN ${supplement} IS NULL THEN ${original} ELSE
     cap.admission_limit IS NULL AND ${event}.source=${supplement} AND NOT ${original}
-    AND ${event}.received_at>=TIMESTAMPTZ '2026-12-28 04:14:47.468381+00'
+    AND ${event}.received_at>=TIMESTAMPTZ '${originalWindows[0].start}'
     AND ${event}.received_at<(to_jsonb(cap)#>>'{uncapped,activatedAt}')::timestamptz
     AND ${event}.event_id<=(to_jsonb(cap)#>>'{uncapped,receiveCursor}')::numeric END)`;
 }

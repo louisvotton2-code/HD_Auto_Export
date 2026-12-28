@@ -10,7 +10,9 @@ import {FullSyncWorker,configureFullSync} from '../src/external/full-sync/engine
 import {setWorkerPaused} from '../src/external/full-sync/status.js';
 import type {FullSyncClient} from '../src/external/full-sync/client.js';
 import type {Change,Locale,Source} from '../src/external/full-sync/types.js';
-import {replayInputSettledSql} from '../src/external/full-sync/supplier-changes.js';
+import {firstPublicationAllowed,replayInputSettledSql} from '../src/external/full-sync/supplier-changes.js';
+import type {SourceDocument} from '../src/external/sources/index.js';
+import {admissionReplayStatus,prepareAdmissionReplay} from '../src/external/full-sync/admission-replay.js';
 
 test('a durable new-only control keeps the change stream intact, isolates first listings and resumes normally',async t=>{
  const url=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
@@ -35,14 +37,16 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   },
   async *bulk(source:Source,ids:string[],locale:Locale){
    requests.push(...ids.map(id=>id+locale));
-   const results=ids.map(id=>({id,source,status:id==='305'&&locale==='ru'?'removed':'active',
+   const results=ids.map(id=>Number(id)>=500029&&Number(id)<500054?
+    {id,source,status:locale==='zh'?'removed':'withdrawn',updatedAt:later}:
+    {id,source,status:id==='305'&&locale==='ru'?'removed':'active',
     updatedAt:id==='100'||id==='101'?at:later,
     url:source==='che168'?`https://www.che168.com/dealer/1/${id}.html`:`https://www.dongchedi.com/usedcar/${id}`,
     title:locale==='zh'?'合成车':locale==='ru'?'Тестовый автомобиль':'Synthetic listing',
     make:{id:'fixture-make',name:'Example',nameZh:'示例'},model:{id:'fixture-model',name:'Model',nameZh:'车型'},
     price:{cny:id==='306'&&locale==='ru'?69000:70000},modelYear:2024,mileageKm:10000,fuel:'Petrol',
     transmission:'Automatic',photos:['https://erscglobal2.autoimg.cn/synthetic-new-only.jpg'],hasInspectionReport:false,
-    ...(id==='307'?{alsoListedOn:[{source:'che168',id:'100'}]}:{})}));
+    ...(id==='307'?{alsoListedOn:[{source:'che168',id:'100'}]}:{})});
    const data={results,notFound:[]};yield {...data,rawResponse:raw(data)};
   },
  } as unknown as FullSyncClient;
@@ -56,7 +60,7 @@ test('a durable new-only control keeps the change stream intact, isolates first 
  };
  const publicRows=async()=>(await db.pool.query(`SELECT l.external_id,f.locale_mask,c.price_cny::int AS price
     FROM external_listings l JOIN external_catalog_filter f ON f.listing_id=l.id
-    JOIN external_catalog c ON c.listing_id=l.id WHERE f.active ORDER BY l.external_id`)).rows;
+    JOIN external_catalog c ON c.listing_id=l.id WHERE f.active AND l.external_id::bigint<500000 ORDER BY l.external_id`)).rows;
  const settled=async()=>(await db.pool.query(`SELECT ${replayInputSettledSql('w')} AS ready FROM external_full_sync w`)).rows[0].ready;
  try{
   await maintenance.pool.query(`CREATE DATABASE "${name}"`);created=true;await migrateDatabase(db);
@@ -82,38 +86,135 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   await db.pool.query(`INSERT INTO external_full_stage VALUES ($1,1,'che168','100','{}')`,[snapshot]);
   await db.pool.query(`INSERT INTO external_full_delta_policy(id,phase,snapshot_id,retained_snapshot_id,high_water,
    audit_cursor,event_audit_cursor,last_terminal_cursor,last_terminal_at,requested_by,transitioned_at)
-   VALUES(1,'delta',$1,$1,1,1,1,3,now(),$2,now())`,[snapshot,actor.id]);
+   VALUES(1,'delta',$1,$1,1,1,1,39910,now(),$2,now())`,[snapshot,actor.id]);
   await db.pool.query(`INSERT INTO external_formal_expansion_operations
    (id,snapshot_id,csv_sha256,requested_by,request_hash,capacity_receipt,prior_limit,target_limit,admitted_count,
     worker_fence,receive_cursor,apply_cursor,result) VALUES($1,$2,$3,$4,$3,$3,150000,1000000,2,1,1,0,'{}')`,[reservation,snapshot,sha,actor.id]);
   await db.pool.query(`UPDATE external_formal_admission_state SET admission_limit=NULL,uncapped=$1 WHERE id=1`,
-   [{id:randomUUID(),reservationId:reservation,snapshotId:snapshot,csvSha256:sha,receiveCursor:'3',actor:actor.id,
-     requestHash:sha,capacityReceipt:sha,admitted:2,forecastTargetRows:1010000,activatedAt:at}]);
+   [{id:randomUUID(),reservationId:reservation,snapshotId:snapshot,csvSha256:sha,receiveCursor:'39910',actor:actor.id,
+     requestHash:sha,capacityReceipt:sha,admitted:2,forecastTargetRows:1010000,activatedAt:'2026-12-28T16:00:00Z'}]);
   await db.pool.query(`UPDATE external_full_sync SET last_capacity_sample=10000,capacity_estimate=$1 WHERE id=1`,[estimate]);
-  await db.pool.query(`INSERT INTO external_full_admission_replays(id,snapshot_id,csv_sha256,capacity_receipt,requested_by,
-   target_rows,request_hash,coverage,state) VALUES($1,$2,$3,$3,$4,NULL,$3,$5,'scheduled')`,[replay,snapshot,sha,actor.id,
-    {reference:'INV-1228',cursor:1,deltaOnly:1}]);
-  await db.pool.query(`INSERT INTO external_full_admission_replay_items(replay_id,event_id,source,external_id,state)
-   VALUES($1,1,'che168','100','already_admitted')`,[replay]);
+  // The two closed windows have 4,527 denials. The last 31 have a
+  // successor at approval time. The durable grant covers only the other 4,496.
+  const checkedAt=new Date();
+  await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,
+    payload_hash,applied_at,error_code,source_type,public_outcome,was_public,received_at)
+    SELECT n,'che168',(500000+n)::text,'upsert',$1::timestamptz,'[]'::jsonb,'fixture',now(),'SYNC_LISTING_LIMIT','new','not_public',false,
+     CASE WHEN n<1935 THEN '2026-12-28 04:20:00+00'::timestamptz ELSE '2026-12-28 08:30:00+00'::timestamptz END
+    FROM generate_series(4,4530) n
+    UNION ALL SELECT n,'che168',(500000+n-31)::text,'withdraw',$1,'[]'::jsonb,'fixture',now(),NULL,'removed','not_public',false,
+     '2026-12-28 12:00:00+00'::timestamptz FROM generate_series(4531,4561) n
+    UNION ALL SELECT n,'dongchedi',(600000+n)::text,'upsert',$1::timestamptz,'[]'::jsonb,'fixture',now(),NULL,'price','not_public',false,
+     CASE WHEN n<19828 THEN '2026-12-28 04:30:00+00'::timestamptz ELSE '2026-12-28 08:50:00+00'::timestamptz END
+    FROM generate_series(4562,39910) n`,[at]);
+  await db.pool.query(`UPDATE external_full_sync SET receive_cursor=39910,received_events=39910,applied_events=39910,
+   account=$1,account_checked_at=$2 WHERE id=1`,
+   [{plan:'business',product:'chinacarapi',sources:['che168','dongchedi'],dailyLimit:null,remainingToday:null},checkedAt]);
+  const originalPlan={id:replay,snapshotId:snapshot,csvSha256:sha,capacityReceipt:sha,expectedLimit:null,targetRows:null,
+    expectedAdmitted:2,eventIds:Array.from({length:4496},(_,i)=>String(i+4))};
+  await prepareAdmissionReplay(db,actor,originalPlan,{workerFence:String((await active.state()).worker_fence),
+    expiresAt:Date.now()+60000,heavyWorkPausePercent:80,projectedPeakPausePercent:90,
+    audited:{nativeEvidenceHash:sha,accountAt:checkedAt.getTime(),required:4496*3,projectedPeakBytes:85,
+      basis:'account-holder-business-no-daily-limit',reference:'INV-1228'}});
   await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
-  await db.pool.query("UPDATE external_full_admission_replays SET state='finished' WHERE id=$1",[replay]);
+  active=await start();
+  assert.equal(await active.replayAdmissions(),25);
+  await active.close();
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_work SET last_error_code='SYNC_REPLAY_SEND_UNCONFIRMED' WHERE source='che168' AND external_id='500004' AND kind='detail'");
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_work SET last_error_code=NULL WHERE source='che168' AND external_id='500004' AND kind='detail'");
+  const replayTurn=async()=>{
+   await db.pool.query('UPDATE external_full_sync SET detail_turn=2 WHERE id=1');
+   await active.details();
+  };
+  const finishSlice=async()=>{
+   for(let turn=0;turn<8;turn++){
+    await replayTurn();
+    if(!(await admissionReplayStatus(db,replay)).items.scheduled)return;
+   }
+   throw new Error('Replay slice did not drain in eight dedicated turns');
+  };
+  active=await start();
+  await finishSlice();
+  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:25,pending:4471});
+  assert.equal(requests.length,6+25*3);
+  await active.close();
+  const grant=async()=>(await db.pool.query('SELECT request_hash,coverage FROM external_full_admission_replays WHERE id=$1',[replay])).rows[0];
+  const checkpoint=await grant();
+  assert.equal(checkpoint.coverage.cursor,25);
+  assert.equal(checkpoint.coverage.sequence.length,4496);
+  // No stale cursor, incomplete grant or ambiguous result may enable the hold.
+  await db.pool.query("UPDATE external_full_admission_replays SET coverage=jsonb_set(coverage,'{cursor}','24') WHERE id=$1",[replay]);
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_admission_replays SET coverage=$2 WHERE id=$1",[replay,checkpoint.coverage]);
+  await db.pool.query("UPDATE external_full_admission_replay_items SET state='unresolved_unverified' WHERE replay_id=$1 AND event_id=4",[replay]);
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_admission_replay_items SET state='verified_active' WHERE replay_id=$1 AND event_id=4",[replay]);
+  await db.pool.query("UPDATE external_full_events SET received_at='2026-12-28 12:00:00+00' WHERE event_id=4562");
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query("UPDATE external_full_events SET received_at='2026-12-28 04:30:00+00' WHERE event_id=4562");
+  await db.pool.query('UPDATE external_full_admission_replays SET request_hash=$2 WHERE id=$1',[replay,sha]);
+  await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
+  await db.pool.query('UPDATE external_full_admission_replays SET request_hash=$2 WHERE id=$1',[replay,checkpoint.request_hash]);
   await assert.rejects(setWorkerPaused(db,{...hold,replayId:randomUUID()},actor,key),/SYNC_NEW_ONLY_NOT_READY/);
   const receipt=await setWorkerPaused(db,hold,actor,key);
   assert.deepEqual(receipt,{version:version+1,paused:false,supplierChanges:'hold',replayId:replay});
   assert.deepEqual(await setWorkerPaused(db,hold,actor,key),receipt);
+  const audit=await db.pool.query("SELECT changes FROM audit_events WHERE operation='external.sync.hold-changes'");
+  assert.equal(audit.rowCount,1);
+  assert.deepEqual(audit.rows[0].changes[1].after,{replayId:replay,requestHash:checkpoint.request_hash,cursor:25,total:4496});
   await setWorkerPaused(db,{action:'pause',version:version+1},actor,randomUUID());
   await setWorkerPaused(db,{action:'resume',version:version+2},actor,randomUUID());
   active=await start();assert.equal(active.newOnly,true);
+  assert.deepEqual(await grant(),checkpoint);
+  const admitted=async()=>(await db.pool.query('SELECT admitted_count::int n FROM external_formal_admission_state')).rows[0].n;
+  const before=await admitted();
+  assert.equal(await active.replayAdmissions(),25);
+  await db.transaction(async tx=>{
+   const docs:SourceDocument[]=(['en','zh','ru'] as const).map(locale=>({
+    identity:{provider:'chinacarapi',source:'che168',externalId:'500029'},kind:'detail',locale,
+    observedAt:new Date().toISOString(),sourceUpdatedAt:later,
+    payload:{source:'che168',id:'500029',status:'withdrawn',updatedAt:later}
+   }));
+   const check=(items:SourceDocument[],generation='1')=>firstPublicationAllowed(tx,'che168','500029',generation,items,true,'29');
+   assert.equal(await check(docs),'verified');
+   assert.equal(await check(docs,'2'),'conflict');
+   assert.equal(await check(docs.slice(0,2)),'conflict');
+   assert.equal(await check([...docs.slice(0,2),{...docs[2]!,payload:{...docs[2]!.payload as object,status:'active'}}]),'conflict');
+   assert.equal(await check([...docs.slice(0,2),{...docs[2]!,identity:{...docs[2]!.identity,externalId:'100'}}]),'conflict');
+   assert.equal(await check([...docs.slice(0,2),{...docs[2]!,sourceUpdatedAt:at}]),'conflict');
+   const published=docs.map(doc=>({...doc,identity:{...doc.identity,externalId:'100'},
+    payload:{source:'che168',id:'100',status:'withdrawn',updatedAt:later}}));
+   assert.equal(await firstPublicationAllowed(tx,'che168','100','2',published,true,'3'),'conflict');
+  });
+  await finishSlice();
+  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:25,verified_withdrawn:25,pending:4446});
+  assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_ingestion_identity_state
+    WHERE source='che168' AND withdrawn AND business_order BETWEEN 29 AND 53`)).rows[0].n,25);
+  assert.equal(await admitted(),before);
+  assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_listings
+    WHERE platform_id='che168' AND external_id BETWEEN '500029' AND '500053'`)).rows[0].n,0);
+  assert.equal(await active.replayAdmissions(),25);
+  await replayTurn();
+  assert.deepEqual((await admissionReplayStatus(db,replay)).items,{verified_active:33,verified_withdrawn:25,scheduled:17,pending:4421});
+  assert.equal((await grant()).request_hash,checkpoint.request_hash);
+  assert.equal((await grant()).coverage.cursor,75);
+  assert.equal(await admitted(),before+8);
+  assert.equal((await db.pool.query(`SELECT count(*)::int n FROM external_catalog_filter f JOIN external_listings l ON l.id=f.listing_id
+    WHERE l.platform_id='che168' AND l.external_id BETWEEN '500054' AND '500061' AND f.active AND f.locale_mask=7`)).rows[0].n,8);
+  assert.equal(requests.length,6+58*3);
+  assert.equal(new Set(requests).size,requests.length);
   requests.length=0;
-  feed=[event(4,'101','removed'),event(5,'100','price'),event(6,'302','new'),event(7,'303','new'),
-    event(8,'303','removed','che168',at),event(9,'304','removed'),event(10,'304','new'),
-    event(11,'305','new'),event(12,'306','new'),event(13,'307','new'),event(14,'308','new','dongchedi')];
+  feed=[event(39911,'101','removed'),event(39912,'100','price'),event(39913,'302','new'),event(39914,'303','new'),
+    event(39915,'303','removed','che168',at),event(39916,'304','removed'),event(39917,'304','new'),
+    event(39918,'305','new'),event(39919,'306','new'),event(39920,'307','new'),event(39921,'308','new','dongchedi')];
   more=true;await active.receiveDelta();assert.equal(await settled(),false);
   assert.equal(await active.applyEvents(),0);
   assert.equal(await active.details(),0);
-  more=false;feed=[event(15,'302','removed'),event(16,'309','new')];await active.receiveDelta();
+  more=false;feed=[event(39922,'302','removed'),event(39923,'309','new')];await active.receiveDelta();
   assert.equal(await settled(),true);
-  await active.receiveDelta();assert.equal((await active.state()).received_events,'16');
+  await active.receiveDelta();assert.equal((await active.state()).received_events,'39923');
   assert.equal(await active.applyEvents(true),0);
   assert.equal(await active.applyEvents(),5);
   assert.equal(await active.applyEvents(),0);
@@ -123,26 +224,26 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   assert.deepEqual((await publicRows()).slice(0,2),original);
   assert.ok(requests.every(id=>!['100','101','302','303','304'].includes(id.slice(0,3))));
   assert.equal(new Set(requests).size,requests.length);
-  assert.equal((await active.state()).applied_events,'8');
+  assert.equal((await active.state()).applied_events,'39915');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_events WHERE applied_at IS NULL AND error_code IS NULL")).rows[0].n,8);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE kind='detail' AND external_id IN ('100','305','306','307')")).rows[0].n,4);
   await active.close();active=await start();assert.equal(active.newOnly,true);
-  await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'8');
+  await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'39915');
   assert.deepEqual((await publicRows()).slice(0,2),original);
   // A later supplier event can arrive with an older business clock. Releasing
   // the hold must never publish the queued first listing on that evidence.
-  feed=[event(17,'310','new'),event(18,'311','new'),event(19,'312','new'),event(20,'313','new')];await active.receiveDelta();
+  feed=[event(39924,'310','new'),event(39925,'311','new'),event(39926,'312','new'),event(39927,'313','new')];await active.receiveDelta();
   assert.equal(await active.applyEvents(),4);
-  feed=[event(21,'310','removed','che168',at),event(22,'311','price','che168',at),
-   {...event(23,'312','price'),oldPrice:{cny:70000},newPrice:{cny:68000}},
-   {...event(24,'313','price'),oldPrice:{cny:68000},newPrice:{cny:70000}}];
+  feed=[event(39928,'310','removed','che168',at),event(39929,'311','price','che168',at),
+   {...event(39930,'312','price'),oldPrice:{cny:70000},newPrice:{cny:68000}},
+   {...event(39931,'313','price'),oldPrice:{cny:68000},newPrice:{cny:70000}}];
   await active.receiveDelta();assert.equal(await active.applyEvents(),0);
   await active.details();
   await active.close();
   const released=await setWorkerPaused(db,{action:'release-changes',version:version+3},actor,randomUUID());
-  assert.deepEqual(released,{version:version+4,paused:false,supplierChanges:'normal',releasedThrough:'24'});
+  assert.deepEqual(released,{version:version+4,paused:false,supplierChanges:'normal',releasedThrough:'39931'});
   active=await start();assert.equal(active.newOnly,false);
-  await active.applyEvents();assert.equal((await active.state()).applied_events,'24');
+  await active.applyEvents();assert.equal((await active.state()).applied_events,'39931');
   assert.equal((await db.pool.query("SELECT state FROM external_full_members WHERE source='che168' AND external_id='101'")).rows[0].state,'withdrawn');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_members WHERE external_id IN ('302','303','304')")).rows[0].n,0);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE external_id='100' AND kind='detail'")).rows[0].n,1);
