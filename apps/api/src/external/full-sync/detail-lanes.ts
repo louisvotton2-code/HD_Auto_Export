@@ -1,6 +1,7 @@
 import type {PoolClient} from 'pg';
 import type {QueuedDetail} from './delta-census.js';
 import type {Source} from './types.js';
+import {firstListingSql} from './supplier-changes.js';
 
 export type ReservedDetailLane='new'|'maintenance';
 export type DetailCandidate=QueuedDetail&{desired_generation:string};
@@ -14,7 +15,7 @@ export const detailLaneBatchSize=8;
 // arbitrarily long queue of previously published prices is outside the new range.
 // Match the complete rotation index order so PostgreSQL can keep IS NULL in the
 // index condition instead of filtering a broad walk of the member primary key.
-const newDetailPage=`SELECT m.source,m.external_id,'detail'::text AS kind,m.event_order,m.business_at,m.canonical_id,m.desired_generation
+const newDetailPage=`SELECT m.source,m.external_id,'detail'::text AS kind,m.event_order,m.business_at,m.canonical_id,m.desired_generation,m.applied_generation,m.state
  FROM external_full_members m
  WHERE m.state<>'withdrawn' AND m.last_detail_at IS NULL AND m.source=$1 AND m.external_id>$2
  ORDER BY m.last_detail_at,m.source,m.external_id LIMIT $3`;
@@ -31,13 +32,13 @@ export const newerPendingDetailEvent=`SELECT 1 FROM external_full_events e
  WHERE (e.source,e.external_id)=(m.source,m.external_id) AND e.event_id>m.event_order
    AND e.business_at>=m.business_at AND e.applied_at IS NULL`;
 
-const newDetailCandidates=`SELECT w.source,w.external_id,w.kind,w.generation::text,w.locales,w.priority,NULL::text AS replay_id,
+const newDetailCandidates=(newOnly:boolean)=>`SELECT w.source,w.external_id,w.kind,w.generation::text,w.locales,w.priority,NULL::text AS replay_id,
  m.desired_generation::text
  FROM page m
  JOIN LATERAL (SELECT w.* FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(m.source,m.external_id,'detail')
    AND w.generation=m.desired_generation AND w.priority=50 AND w.attempts<5 AND w.due_at<=statement_timestamp() LIMIT 1) w ON true
  JOIN LATERAL (SELECT 1 FROM external_full_events e WHERE e.event_id=m.event_order AND (e.source,e.external_id)=(m.source,m.external_id)
-   AND e.detail_generation=w.generation AND e.operation='upsert' AND e.source_type IN ('new','price')
+   AND e.detail_generation=w.generation AND e.operation='upsert' AND e.source_type IN (${newOnly?"'new'":"'new','price'"})
    AND e.public_outcome='pending' AND e.was_public=false AND e.applied_at IS NOT NULL LIMIT 1) event ON true
  JOIN LATERAL (SELECT 1 FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id) LIMIT 1) admission ON true
  LEFT JOIN LATERAL (SELECT true AS found FROM external_full_admission_replay_items i WHERE (i.source,i.external_id)=(m.source,m.external_id)
@@ -45,7 +46,8 @@ const newDetailCandidates=`SELECT w.source,w.external_id,w.kind,w.generation::te
  LEFT JOIN LATERAL (${priorListing} LIMIT 1) prior(found) ON true
  LEFT JOIN LATERAL (${publicRepresentative} LIMIT 1) representative(found) ON true
  LEFT JOIN LATERAL (${newerPendingDetailEvent} LIMIT 1) newer(found) ON true
- WHERE replay.found IS NULL AND prior.found IS NULL AND representative.found IS NULL AND newer.found IS NULL`;
+ WHERE replay.found IS NULL AND prior.found IS NULL AND representative.found IS NULL AND newer.found IS NULL
+ ${newOnly?`AND m.state='pending' AND m.applied_generation=0 AND ${firstListingSql}`:''}`;
 
 const maintenanceDetailCandidates=`SELECT w.source,w.external_id,w.kind,w.generation::text,w.locales,w.priority,i.replay_id::text,
  m.desired_generation::text
@@ -65,9 +67,9 @@ const maintenanceDetailCandidates=`SELECT w.source,w.external_id,w.kind,w.genera
      (m.last_detail_at IS NOT NULL OR e.source_type IS NULL OR e.public_outcome IS DISTINCT FROM 'pending'
       OR e.was_public IS DISTINCT FROM false OR prior.found IS NOT NULL OR representative.found IS NOT NULL)))`;
 
-export function reservedDetailPageSql(lane:ReservedDetailLane){
+export function reservedDetailPageSql(lane:ReservedDetailLane,newOnly=false){
  const page=lane==='new'?newDetailPage:maintenanceDetailPage;
- const candidates=lane==='new'?newDetailCandidates:maintenanceDetailCandidates;
+ const candidates=lane==='new'?newDetailCandidates(newOnly):maintenanceDetailCandidates;
  return `WITH page AS MATERIALIZED (${page}),
  candidates AS MATERIALIZED (${candidates} ORDER BY w.external_id LIMIT $4)
  SELECT (SELECT count(*)::integer FROM page) AS scanned,
@@ -75,12 +77,12 @@ export function reservedDetailPageSql(lane:ReservedDetailLane){
    (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.external_id),'[]'::jsonb) FROM candidates c) AS jobs`;
 }
 
-export async function readReservedDetailPage(tx:PoolClient,lane:ReservedDetailLane,source:Source,after:DetailPageCursor|undefined,limit:number){
+export async function readReservedDetailPage(tx:PoolClient,lane:ReservedDetailLane,source:Source,after:DetailPageCursor|undefined,limit:number,newOnly=false){
  const pageSize=lane==='new'?newDetailPageSize:detailLanePageSize;
  const values=[source,after?.externalId??'',pageSize,limit];
  if(lane==='maintenance')values.push(after?.kind??'');
  const {rows:[row]}=await tx.query<{scanned:number;tail:DetailPageCursor|null;jobs:Array<DetailCandidate&{kind:string}>}>(
-  reservedDetailPageSql(lane),values);
+  reservedDetailPageSql(lane,newOnly),values);
  const last=row!.jobs.at(-1);
  const next=last&&row!.jobs.length===limit?{externalId:last.external_id,kind:last.kind}:
   row!.scanned===pageSize?row!.tail??undefined:undefined;

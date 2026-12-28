@@ -135,8 +135,9 @@ async function main(){
     await releaseSourceReferences(tx,'backup',reference);const snapshots=(await tx.query('DELETE FROM external_full_archive_pins WHERE reference=$1',[reference])).rowCount;return {reference,snapshots,released:true};
    });console.log(JSON.stringify(result));return;
   }else if(command==='configure'){const mode=need('--mode');if(!['full','continuous'].includes(mode))throw new FullSyncError('SYNC_USAGE');await configureFullSync(db,{id:need('--actor'),requestId:'full-sync:configure'},mode as 'full'|'continuous');}
-  else if(command==='control'){const action=need('--action');if(!['pause','resume'].includes(action))throw new FullSyncError('SYNC_USAGE');
-   console.log(JSON.stringify(await setWorkerPaused(db,{version:Number(need('--version')),action:action as 'pause'|'resume'},{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
+  else if(command==='control'){const action=need('--action');if(action!=='pause'&&action!=='resume'&&action!=='hold-changes'&&action!=='release-changes')throw new FullSyncError('SYNC_USAGE');
+   if(flags.size!==4)throw new FullSyncError('SYNC_USAGE');
+   console.log(JSON.stringify(await setWorkerPaused(db,{version:Number(need('--version')),action},{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
   }else if(command!=='status'){
    const directory=env.FULL_SYNC_ARCHIVE_ROOT;if(!directory||!path.isAbsolute(directory))throw new FullSyncError('SYNC_ARCHIVE_ROOT_REQUIRED');await mkdir(directory,{recursive:true,mode:0o700});
    if(!env.CHINACARAPI_KEY_FILE)throw new FullSyncError('SYNC_KEY_FILE_REQUIRED');
@@ -181,7 +182,7 @@ async function main(){
       cause:classifyCapacityFailure(error).code}));
      await delay(Math.min(60_000,Math.max(5000,error instanceof FullSyncError?error.retryAfterMs:5000)));
     }
-    if(!stopped&&stockTickCompleted&&afterRussianPilotTick){
+    if(!stopped&&stockTickCompleted&&afterRussianPilotTick&&!worker.newOnly){
      try{await afterRussianPilotTick();}
      catch{console.error(JSON.stringify({event:'external.ru_refresh.supplemental_refused'}));}
     }

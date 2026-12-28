@@ -7,6 +7,7 @@ import {jsonHash} from '../normalize.js';
 import type {ReplayOperatorApproval} from './replay-approval.js';
 import {defaultHeavyWorkPausePercent} from './disk-policy.js';
 import {checkBulkQuota} from './quota.js';
+import {replayFirstListingSql,replayInputSettledSql} from './supplier-changes.js';
 import {FullSyncError, type Actor, type Source} from './types.js';
 
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
@@ -58,7 +59,7 @@ async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=fal
         AND w.capacity_estimate->'decision'->'targetRows'=w.capacity_estimate->'targetRows'
         AND (w.capacity_estimate->>'targetRows')::bigint>cap.admitted_count))
       AND w.enabled AND NOT w.paused AND NOT w.disk_paused AND NOT w.capacity_pending
-      AND w.received_events=w.applied_events AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
+      AND ${replayInputSettledSql('w')}
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->>'snapshotId'=$1::uuid::text
       AND w.capacity_estimate @> '{"allowed":true,"sampleEvidenceSufficient":true,"sampleRows":10000,
         "heavyWorkPausePercent":80,"projectedPeakPausePercent":90}'::jsonb
@@ -132,6 +133,7 @@ export async function eligibleReplayEvents(tx:PoolClient,snapshotId:string,event
         AND csv.source=e.source AND csv.external_id=e.external_id)
       AND NOT EXISTS (SELECT 1 FROM external_formal_admissions a
         WHERE a.source=e.source AND a.external_id=e.external_id)
+      AND ${replayFirstListingSql('e')}
       AND NOT EXISTS (SELECT 1 FROM external_full_events newer
         WHERE newer.source=e.source AND newer.external_id=e.external_id AND newer.event_id>e.event_id)
       AND NOT EXISTS (SELECT 1 FROM external_ingestion_identity_state w
@@ -369,7 +371,7 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
     w.account,w.account_checked_at,w.account_reserved_ids,w.bulk_ids,clock_timestamp() AS checked_now,
     to_char(w.bulk_day,'YYYY-MM-DD') AS quota_day,
     (SELECT count(*)::int FROM external_full_admission_replay_items WHERE replay_id=r.id) AS staged,
-    w.received_events=w.applied_events AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
+    ${replayInputSettledSql('w')}
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->'allowed'='true'::jsonb AS settled,
     EXISTS(SELECT FROM external_full_admission_replay_items WHERE replay_id=r.id AND state IN ('pending','scheduled')) AS busy,
     EXISTS(SELECT FROM external_full_admission_replay_items WHERE replay_id=r.id AND state IN
@@ -434,8 +436,7 @@ export async function markAuditedReplayRequest(tx:PoolClient,planId:string,ids:s
     WHERE r.id=$1 AND coalesce(r.coverage->>'supplementSource','che168')=$3
       AND r.state IN ('pending','scheduled') AND w.id=1 AND w.enabled AND NOT w.paused
       AND w.account->>'plan'=r.coverage->>'accountPlan' AND w.account->>'product'=r.coverage->>'accountProduct'
-      AND NOT w.disk_paused AND NOT w.capacity_pending AND w.received_events=w.applied_events
-      AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
+      AND NOT w.disk_paused AND NOT w.capacity_pending AND ${replayInputSettledSql('w')}
       AND NOT EXISTS(SELECT FROM external_full_admission_replay_items i
         LEFT JOIN external_full_work d ON (d.source,d.external_id,d.kind)=(i.source,i.external_id,'detail')
           AND d.generation=i.detail_generation
@@ -446,6 +447,7 @@ export async function markAuditedReplayRequest(tx:PoolClient,planId:string,ids:s
     FROM external_full_admission_replay_items i WHERE i.replay_id=$1 AND i.state='scheduled' AND i.source=$5
       AND i.external_id=ANY($3::text[]) AND (d.source,d.external_id,d.kind)=(i.source,i.external_id,'detail')
       AND d.generation=i.detail_generation AND d.attempts<5 AND NOT ($4=ANY(d.locales))
+      AND ${replayFirstListingSql('i')}
       AND NOT EXISTS(SELECT FROM external_full_events e WHERE (e.source,e.external_id)=(i.source,i.external_id)
         AND e.event_id>i.event_id)`,[planId,unconfirmed,ids,locale,source]);
   if(marked.rowCount!==ids.length)throw new FullSyncError('SYNC_REPLAY_CONFLICT');
@@ -476,6 +478,7 @@ export async function checkScheduledReplayDetail(tx:PoolClient,source:Source,id:
           AND denial.source_type='new'
           AND denial.operation='upsert' AND denial.error_code='SYNC_LISTING_LIMIT'
           AND denial.public_outcome='not_public' AND denial.was_public IS FALSE AND denial.detail_generation IS NULL))
+      AND ${replayFirstListingSql('denial')}
       AND NOT EXISTS (SELECT 1 FROM external_full_events newer WHERE newer.source=item.source AND newer.external_id=item.external_id
         AND newer.event_id>item.event_id) AND NOT EXISTS (SELECT 1 FROM external_ingestion_identity_state w
         WHERE w.provider='chinacarapi' AND w.source=item.source AND w.external_id=item.external_id AND w.withdrawn
@@ -487,8 +490,7 @@ export async function checkScheduledReplayDetail(tx:PoolClient,source:Source,id:
         AS "stillCurrent",
       EXISTS (SELECT 1 FROM external_full_sync sync WHERE sync.id=1 AND sync.enabled AND NOT sync.paused
         AND NOT sync.disk_paused AND NOT sync.capacity_pending AND sync.last_capacity_sample>0
-        AND (plan.target_rows<>${auditedReplayLimit} OR (sync.received_events=sync.applied_events
-          AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
+        AND (plan.target_rows<>${auditedReplayLimit} OR (${replayInputSettledSql('sync')}
           AND sync.capacity_estimate->>'snapshotId'=plan.snapshot_id::text
           AND (sync.capacity_estimate->'targetRows'=to_jsonb(plan.target_rows)
            OR (plan.target_rows IS NULL AND sync.capacity_estimate->>'admissionMode'='uncapped'
