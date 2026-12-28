@@ -136,8 +136,10 @@ async function main(){
    });console.log(JSON.stringify(result));return;
   }else if(command==='configure'){const mode=need('--mode');if(!['full','continuous'].includes(mode))throw new FullSyncError('SYNC_USAGE');await configureFullSync(db,{id:need('--actor'),requestId:'full-sync:configure'},mode as 'full'|'continuous');}
   else if(command==='control'){const action=need('--action');if(action!=='pause'&&action!=='resume'&&action!=='hold-changes'&&action!=='release-changes')throw new FullSyncError('SYNC_USAGE');
-   if(flags.size!==4)throw new FullSyncError('SYNC_USAGE');
-   console.log(JSON.stringify(await setWorkerPaused(db,{version:Number(need('--version')),action},{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
+   if(flags.size!==(action==='hold-changes'?5:4))throw new FullSyncError('SYNC_USAGE');
+   const version=Number(need('--version'));
+   const input=action==='hold-changes'?{version,action,replayId:need('--replay-id')} as const:{version,action} as const;
+   console.log(JSON.stringify(await setWorkerPaused(db,input,{id:need('--actor'),requestId:'full-sync:control'},need('--key'))));return;
   }else if(command!=='status'){
    const directory=env.FULL_SYNC_ARCHIVE_ROOT;if(!directory||!path.isAbsolute(directory))throw new FullSyncError('SYNC_ARCHIVE_ROOT_REQUIRED');await mkdir(directory,{recursive:true,mode:0o700});
    if(!env.CHINACARAPI_KEY_FILE)throw new FullSyncError('SYNC_KEY_FILE_REQUIRED');

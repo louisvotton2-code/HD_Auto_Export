@@ -49,8 +49,8 @@ export async function workerExitReceipt(db:Database,fence:string){
 }
 
 type ControlInput={version:number;action:'pause'|'resume'};
-type SupplierControl={version:number;action:'hold-changes'|'release-changes'};
-type ControlReceipt={version:number;paused:boolean;supplierChanges?:'hold'|'normal'};
+type SupplierControl={version:number;action:'hold-changes';replayId:string}|{version:number;action:'release-changes'};
+type ControlReceipt={version:number;paused:boolean;supplierChanges?:'hold'|'normal';releasedThrough?:string;replayId?:string};
 type Status=ReturnType<typeof statusFrom>;
 async function control(db:Database,input:ControlInput|SupplierControl,actor:Actor,key:string,full:boolean){
  const supplier=input.action==='hold-changes'||input.action==='release-changes';
@@ -89,9 +89,15 @@ async function control(db:Database,input:ControlInput|SupplierControl,actor:Acto
    const hold=input.action==='hold-changes';
    const {rows:[current]}=await tx.query(`SELECT ${supplierChangeHoldSql} AS hold`);
    if(current.hold===hold)throw conflict();
-   if(hold)await requireCompletedReplay(tx);
+   if(input.action==='hold-changes'){
+    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input.replayId))throw new FullSyncError('SYNC_USAGE');
+    await requireCompletedReplay(tx,input.replayId);
+   }
    const supplierChanges=hold?'hold':'normal';
-   const receipt={version,paused:state.paused||state.disk_paused||state.capacity_pending,supplierChanges};
+   const releasedThrough=hold?undefined:(await tx.query<{through:string}>(
+    'SELECT coalesce(max(event_id),0)::text AS through FROM external_full_events')).rows[0]!.through;
+   const receipt={version,paused:state.paused||state.disk_paused||state.capacity_pending,supplierChanges,
+    ...(input.action==='hold-changes'?{replayId:input.replayId}:{releasedThrough})};
    await tx.query('UPDATE external_full_sync SET version=$1,updated_at=clock_timestamp() WHERE id=1',[version]);
    await recordAudit(tx,actor,`external.sync.${input.action}`,null,state.version,version,[{
     path:'sync.supplierChanges',before:hold?'normal':'hold',after:supplierChanges,beforePresent:true,afterPresent:true}]);

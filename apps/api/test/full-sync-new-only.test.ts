@@ -68,7 +68,7 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   const original=await publicRows();assert.equal(original.length,2);
   // Pre-existing applied prices already have high-priority detail jobs.
   feed=[event(3,'100','price')];await active.receiveDelta();assert.equal(await active.applyEvents(),1);
-  const version=(await active.state()).version,hold={version,action:'hold-changes' as const},key=randomUUID();
+  const version=(await active.state()).version,hold={version,action:'hold-changes' as const,replayId:replay},key=randomUUID();
   await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_WORKER_RUNNING/);
   await active.close();
   await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
@@ -96,8 +96,9 @@ test('a durable new-only control keeps the change stream intact, isolates first 
    VALUES($1,1,'che168','100','already_admitted')`,[replay]);
   await assert.rejects(setWorkerPaused(db,hold,actor,key),/SYNC_NEW_ONLY_NOT_READY/);
   await db.pool.query("UPDATE external_full_admission_replays SET state='finished' WHERE id=$1",[replay]);
+  await assert.rejects(setWorkerPaused(db,{...hold,replayId:randomUUID()},actor,key),/SYNC_NEW_ONLY_NOT_READY/);
   const receipt=await setWorkerPaused(db,hold,actor,key);
-  assert.deepEqual(receipt,{version:version+1,paused:false,supplierChanges:'hold'});
+  assert.deepEqual(receipt,{version:version+1,paused:false,supplierChanges:'hold',replayId:replay});
   assert.deepEqual(await setWorkerPaused(db,hold,actor,key),receipt);
   await setWorkerPaused(db,{action:'pause',version:version+1},actor,randomUUID());
   await setWorkerPaused(db,{action:'resume',version:version+2},actor,randomUUID());
@@ -127,13 +128,25 @@ test('a durable new-only control keeps the change stream intact, isolates first 
   await active.close();active=await start();assert.equal(active.newOnly,true);
   await active.applyEvents();await active.details();assert.equal((await active.state()).applied_events,'8');
   assert.deepEqual((await publicRows()).slice(0,2),original);
+  // A later supplier event can arrive with an older business clock. Releasing
+  // the hold must never publish the queued first listing on that evidence.
+  feed=[event(17,'310','new'),event(18,'311','new')];await active.receiveDelta();
+  assert.equal(await active.applyEvents(),2);
+  feed=[event(19,'310','removed','che168',at),event(20,'311','price','che168',at)];
+  await active.receiveDelta();assert.equal(await active.applyEvents(),0);
+  await active.details();
   await active.close();
-  await setWorkerPaused(db,{action:'release-changes',version:version+3},actor,randomUUID());
+  const released=await setWorkerPaused(db,{action:'release-changes',version:version+3},actor,randomUUID());
+  assert.deepEqual(released,{version:version+4,paused:false,supplierChanges:'normal',releasedThrough:'20'});
   active=await start();assert.equal(active.newOnly,false);
-  await active.applyEvents();assert.equal((await active.state()).applied_events,'16');
+  await active.applyEvents();assert.equal((await active.state()).applied_events,'20');
   assert.equal((await db.pool.query("SELECT state FROM external_full_members WHERE source='che168' AND external_id='101'")).rows[0].state,'withdrawn');
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_members WHERE external_id IN ('302','303','304')")).rows[0].n,0);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_full_work WHERE external_id='100' AND kind='detail'")).rows[0].n,1);
+  for(let i=0;i<9;i++)await active.details();
+  assert.equal((await db.pool.query("SELECT count(*)::int n FROM external_listings WHERE external_id IN ('305','306','307','310','311')")).rows[0].n,0);
+  assert.equal((await db.pool.query("SELECT state FROM external_full_members WHERE source='che168' AND external_id='310'")).rows[0].state,'withdrawn');
+  assert.deepEqual((await publicRows()).map(x=>x.external_id),['100','308','309']);
  }finally{
   await worker?.close();await db.close();
   if(created)await maintenance.pool.query(`DROP DATABASE "${name}" WITH (FORCE)`);

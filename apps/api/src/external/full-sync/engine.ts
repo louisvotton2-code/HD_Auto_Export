@@ -14,7 +14,7 @@ import {SERVICE_ACTOR} from '../ingestion/worker.js';
 import {jsonHash} from '../normalize.js';
 import {admitFormalListing,clearFormalWithdrawal,formalAdmissionInstalled,formalWithdrawal,isFormalListingAdmitted,permitFullSyncAdmission,rememberFormalWithdrawal,DEFAULT_FORMAL_LISTING_LIMIT,FORMAL_LISTING_LIMIT_CODE} from '../formal-admission.js';
 import {runSourceMaintenance} from './maintenance.js';
-import {completedInputSql,eligibleFirstEvent,firstPublicationAllowed,pendingNewPageSql,supplierChangeHoldSql} from './supplier-changes.js';
+import {completedInputSql,eligibleFirstEvent,firstPublicationAllowed,pendingNewPageSql,releasedThroughSql,supplierChangeHoldSql} from './supplier-changes.js';
 import {syncAccount} from './quota.js';
 import {advanceCapacitySampleLifecycle,capacitySample,capacityBinding,capacityTarget,capacitySampleTarget,verifiedSnapshotTarget,validMeasuredCohort,readCapacityDecision,type CapacityBinding,type MeasuredCohort,type CapacityDisk,type CapacitySample} from './capacity.js';
 import {defaultHeavyWorkPausePercent,reachedHeavyWorkPause,type HeavyWorkPausePercent,type ProjectedPeakPausePercent} from './disk-policy.js';
@@ -96,6 +96,7 @@ export class FullSyncWorker{
  private phase:TickPhase='startup';
  private reportOwed=false;
  private holdSupplierChanges=false;
+ private releasedThrough=0n;
  private afterNewEvent='0';
  get newOnly(){return this.holdSupplierChanges;}
  private readonly detailPages:Record<ReservedDetailLane,Partial<Record<Source,DetailPageCursor>>>={new:{},maintenance:{}};
@@ -115,8 +116,9 @@ export class FullSyncWorker{
   const c=await this.db.pool.connect();if(!(await c.query('SELECT pg_try_advisory_lock(78291333) AS ok')).rows[0].ok){c.release();return false;}
   this.lock=c;c.on('error',()=>{this.lost=true;});
   const state=(await this.db.pool.query(`UPDATE external_full_sync SET worker_fence=worker_fence+1 WHERE id=1
-   RETURNING worker_fence,last_error_code,${supplierChangeHoldSql} AS new_only`)).rows[0]!;
+   RETURNING worker_fence,last_error_code,${supplierChangeHoldSql} AS new_only,${releasedThroughSql} AS released_through`)).rows[0]!;
   this.holdSupplierChanges=state.new_only;this.afterNewEvent='0';
+  this.releasedThrough=BigInt(state.released_through??0);
   this.fence=String(state.worker_fence);this.reportOwed=state.last_error_code===detailMaterializationTimeout;return true;}
  async close(){if(this.lock){try{await this.lock.query('SELECT pg_advisory_unlock(78291333)');}finally{this.lock.release();this.lock=null;}}}
  private async alive(){if(!this.lock||this.lost)throw new FullSyncError('SYNC_LEASE_LOST');await this.lock.query('SELECT 1');}
@@ -348,10 +350,14 @@ export class FullSyncWorker{
     if(admitted){
      const member=await lockMember(tx,event.source,event.external_id)??await ensureMember(tx,event.source,event.external_id);
      outcome='superseded';
-     const newer=BigInt(event.event_id)>BigInt(member.event_order)&&at>=new Date(member.business_at);
+     // A later removal must cancel a never-published first listing even when
+     // its supplier clock is older. Preserve the prior time fence for relists.
+     const heldRemoval=withdraw&&BigInt(event.event_id)<=this.releasedThrough&&member.last_detail_at===null&&
+      BigInt(member.applied_generation)===0n&&member.state==='pending';
+     const newer=BigInt(event.event_id)>BigInt(member.event_order)&&(heldRemoval||at>=new Date(member.business_at));
      if(newer){
       const canActivate=member.state!=='withdrawn'||event.operation==='relist';
-      const {rows:[next]}=await tx.query<{desired_generation:string;canonical_id:string}>(`UPDATE external_full_members SET event_order=$3,business_at=$4,desired_generation=desired_generation+1,verification_pending=false,
+      const {rows:[next]}=await tx.query<{desired_generation:string;canonical_id:string}>(`UPDATE external_full_members SET event_order=$3,business_at=greatest(business_at,$4::timestamptz),desired_generation=desired_generation+1,verification_pending=false,
         state=CASE WHEN $5 THEN 'withdrawn' WHEN $6 THEN 'pending' ELSE state END,locales=CASE WHEN $5 THEN locales ELSE '{}'::text[] END,
         has_report=CASE WHEN $7 THEN false ELSE has_report END,report_state=CASE WHEN $7 THEN 'unknown' ELSE report_state END,
         report_checked_at=CASE WHEN $7 THEN NULL ELSE report_checked_at END WHERE source=$1 AND external_id=$2
@@ -1114,7 +1120,13 @@ export class FullSyncWorker{
   if(job.replay_id&&(!replay?.canApply||!await physicalCleanupAllowed(tx)))return;
   attempt?.enter('load_pending_refs');
   const docs=archived??await loadSourceDocumentRefs(tx,current.document_refs),detail=docs.find(d=>d.kind==='detail'&&d.locale==='en')?.payload as Record<string,unknown>|undefined;
-  if(this.newOnly&&!await firstPublicationAllowed(tx,job.source,job.external_id,String(current.generation),docs,replay?.event_id))return;
+  const eventOrder=BigInt(replay?.event_id??member.event_order);
+  const heldFirst=eventOrder>0n&&eventOrder<=this.releasedThrough&&member.last_detail_at===null&&BigInt(member.applied_generation)===0n;
+  if(this.newOnly||heldFirst){
+   const gate=await firstPublicationAllowed(tx,job.source,job.external_id,String(current.generation),docs,this.newOnly,replay?.event_id);
+   if(gate==='defer')return;
+   if(gate==='conflict')throw new FullSyncError(replay?'SYNC_REPLAY_STATUS_UNVERIFIED':'SYNC_NEW_ONLY_UNVERIFIED');
+  }
   attempt?.enter('prepare_member');
   // Explicit active/removed evidence is different from HTTP notFound, which remains unresolved.
   const removed=(status:unknown)=>status==='removed'||status==='withdrawn';

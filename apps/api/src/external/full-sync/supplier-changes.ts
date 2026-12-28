@@ -9,8 +9,12 @@ export const supplierChangeHoldSql=`coalesce((
  SELECT response->>'supplierChanges'='hold' FROM external_full_controls
  WHERE response ? 'supplierChanges' ORDER BY (response->>'version')::int DESC LIMIT 1
 ),false)`;
+// A transaction may already have staged detail documents when the operator
+// releases the hold. Preserve the final protected event range across restarts.
+export const releasedThroughSql=`(SELECT response->>'releasedThrough' FROM external_full_controls
+ WHERE response->>'supplierChanges'='normal' ORDER BY (response->>'version')::int DESC LIMIT 1)`;
 
-export async function requireCompletedReplay(tx:PoolClient) {
+export async function requireCompletedReplay(tx:PoolClient,replayId:string) {
  const {rows:[state]}=await tx.query(`SELECT
   EXISTS(SELECT FROM external_full_delta_policy p JOIN external_full_sync w USING(id)
    JOIN external_formal_admission_state a USING(id)
@@ -22,12 +26,12 @@ export async function requireCompletedReplay(tx:PoolClient) {
   AND NOT EXISTS(SELECT FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))
   AND NOT EXISTS(SELECT FROM external_full_admission_replays WHERE state IN ('pending','scheduled'))
   AND EXISTS(SELECT FROM external_full_admission_replays r
-   WHERE r.coverage->>'reference'='INV-1228' AND NOT (r.coverage ? 'supplementSource')
+   WHERE r.id=$1 AND r.coverage->>'reference'='INV-1228' AND NOT (r.coverage ? 'supplementSource')
     AND r.target_rows IS NULL AND r.state='finished'
     AND r.coverage->'cursor'=r.coverage->'deltaOnly'
     AND (SELECT count(*) FROM external_full_admission_replay_items i WHERE i.replay_id=r.id
       AND i.state IN ('verified_active','verified_withdrawn','already_admitted','superseded'))=(r.coverage->>'deltaOnly')::int
-  ) AS ready`);
+  ) AS ready`,[replayId]);
  if(!state?.ready)throw new FullSyncError('SYNC_NEW_ONLY_NOT_READY');
 }
 
@@ -47,11 +51,11 @@ export function replayInputSettledSql(alias:'w'|'sync') {
 
 // Deliberately consider both older and newer pending events, irrespective of
 // the vendor clock. The only exception is the candidate event itself.
-export const conflictingNewEventSql=`SELECT 1 FROM external_full_events other
+const conflictingNewEventSql=`SELECT 1 FROM external_full_events other
  WHERE (other.source,other.external_id)=(m.source,m.external_id) AND other.event_id<>m.event_order
  AND (other.applied_at IS NULL OR other.event_id>m.event_order OR other.operation IN ('withdraw','relist'))`;
 
-export const firstListingSql=`m.canonical_id='chinacarapi:'||m.source||':'||m.external_id
+const unusedIdentitySql=`m.canonical_id='chinacarapi:'||m.source||':'||m.external_id
  AND NOT EXISTS(SELECT FROM external_full_members peer WHERE peer.canonical_id=m.canonical_id
    AND (peer.source,peer.external_id)<>(m.source,m.external_id))
  AND NOT EXISTS(SELECT FROM external_full_aliases a WHERE (a.source,a.external_id)=(m.source,m.external_id))
@@ -60,8 +64,8 @@ export const firstListingSql=`m.canonical_id='chinacarapi:'||m.source||':'||m.ex
  AND NOT EXISTS(SELECT FROM external_listings l WHERE l.provider='chinacarapi'
     AND (l.platform_id,l.external_id)=(m.source,m.external_id))
  AND NOT EXISTS(SELECT FROM external_source_heads h WHERE h.provider='chinacarapi'
-    AND (h.source,h.external_id)=(m.source,m.external_id) AND h.kind IN ('detail','csv'))
- AND NOT EXISTS(${conflictingNewEventSql})`;
+    AND (h.source,h.external_id)=(m.source,m.external_id) AND h.kind IN ('detail','csv'))`;
+export const firstListingSql=`${unusedIdentitySql} AND NOT EXISTS(${conflictingNewEventSql})`;
 
 // A replay placeholder has member.event_order=0 until its three documents
 // are verified. Match the original denial rather than that placeholder.
@@ -107,30 +111,38 @@ export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Sou
 // For a first listing, never bind an existing group or merge an older head.
 // Preserve the archived job if any language is missing or conflicts.
 export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
- docs:SourceDocument[],replayEvent?:string) {
- if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return false;
- const {rows:[proof]}=await tx.query<{business_at:Date}>(`SELECT e.business_at FROM external_full_members member
+ docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'> {
+ const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean}>(`SELECT e.business_at,
+   ${completedInputSql('w')} AS ready FROM external_full_members member
    JOIN external_full_events e ON (e.source,e.external_id)=(member.source,member.external_id)
     AND e.event_id=coalesce($4::numeric,member.event_order)
    CROSS JOIN LATERAL (SELECT member.source,member.external_id,member.canonical_id,e.event_id AS event_order) m
    JOIN external_full_sync w ON w.id=1
    WHERE (member.source,member.external_id)=($1,$2) AND member.desired_generation=$3
     AND member.state='pending' AND member.last_detail_at IS NULL AND member.applied_generation=0
-    AND e.source_type='new' AND e.operation='upsert' AND e.applied_at IS NOT NULL
+    AND e.applied_at IS NOT NULL
+    AND ((e.source_type='new' AND e.operation='upsert' AND ${firstListingSql})
+     OR (NOT $5::boolean AND $4::numeric IS NULL AND ${unusedIdentitySql}
+       AND ((e.source_type='price' AND e.operation='upsert' AND NOT EXISTS(${conflictingNewEventSql}))
+        OR (e.source_type='relisted' AND e.operation='relist'
+          AND NOT EXISTS(SELECT FROM external_full_events later WHERE (later.source,later.external_id)=(m.source,m.external_id)
+            AND (later.applied_at IS NULL OR later.event_id>e.event_id))))))
     AND ($4::numeric IS NOT NULL OR (e.detail_generation=member.desired_generation AND e.public_outcome='pending'))
-    AND ${completedInputSql('w')} AND ${firstListingSql}`,[source,id,generation,replayEvent??null]);
- if(!proof)return false;
+    `,[source,id,generation,replayEvent??null,held]);
+ if(!proof)return 'conflict';
+ if(!proof.ready)return 'defer';
+ if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return 'conflict';
  let price:bigint|null=null,updatedAt:string|null=null;
  for(const doc of docs){
   const payload=doc.payload as Record<string,unknown>;
   if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.source!==source||
     doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||payload.status!=='active'||
-    payload.duplicate_of||payload.duplicateOf||payload.alsoListedOn&&(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.length))return false;
+    payload.duplicate_of||payload.duplicateOf||payload.alsoListedOn&&(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.length))return 'conflict';
   const amount=positiveCny((payload.price as {cny?:unknown}|null)?.cny);
   const stamp=doc.sourceUpdatedAt;
   if(amount===null||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
-    Date.parse(stamp)>Date.parse(doc.observedAt)||price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return false;
+    Date.parse(stamp)>Date.parse(doc.observedAt)||price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
   price=amount;updatedAt=stamp;
  }
- return true;
+ return 'verified';
 }
