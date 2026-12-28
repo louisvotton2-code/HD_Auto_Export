@@ -14,6 +14,7 @@ import {SERVICE_ACTOR} from '../ingestion/worker.js';
 import {jsonHash} from '../normalize.js';
 import {admitFormalListing,clearFormalWithdrawal,formalAdmissionInstalled,formalWithdrawal,isFormalListingAdmitted,permitFullSyncAdmission,rememberFormalWithdrawal,DEFAULT_FORMAL_LISTING_LIMIT,FORMAL_LISTING_LIMIT_CODE} from '../formal-admission.js';
 import {runSourceMaintenance} from './maintenance.js';
+import {completedInputSql,eligibleFirstEvent,firstPublicationAllowed,pendingNewPageSql,releasedThroughSql,supplierChangeHoldSql} from './supplier-changes.js';
 import {syncAccount} from './quota.js';
 import {advanceCapacitySampleLifecycle,capacitySample,capacityBinding,capacityTarget,capacitySampleTarget,verifiedSnapshotTarget,validMeasuredCohort,readCapacityDecision,type CapacityBinding,type MeasuredCohort,type CapacityDisk,type CapacitySample} from './capacity.js';
 import {defaultHeavyWorkPausePercent,reachedHeavyWorkPause,type HeavyWorkPausePercent,type ProjectedPeakPausePercent} from './disk-policy.js';
@@ -94,6 +95,10 @@ export class FullSyncWorker{
  private lock:PoolClient|null=null;private lost=false;private fence:string|null=null;
  private phase:TickPhase='startup';
  private reportOwed=false;
+ private holdSupplierChanges=false;
+ private releasedThrough=0n;
+ private afterNewEvent='0';
+ get newOnly(){return this.holdSupplierChanges;}
  private readonly detailPages:Record<ReservedDetailLane,Partial<Record<Source,DetailPageCursor>>>={new:{},maintenance:{}};
  constructor(readonly db:Database,readonly client:FullSyncClient,readonly directory:string,private apply:FullApply=applyFullSource,
   private materializationObserver?:DetailMaterializationObserver,
@@ -110,7 +115,10 @@ export class FullSyncWorker{
    throw new FullSyncError('SYNC_DELTA_POLICY_MIGRATION_REQUIRED');
   const c=await this.db.pool.connect();if(!(await c.query('SELECT pg_try_advisory_lock(78291333) AS ok')).rows[0].ok){c.release();return false;}
   this.lock=c;c.on('error',()=>{this.lost=true;});
-  const state=(await this.db.pool.query('UPDATE external_full_sync SET worker_fence=worker_fence+1 WHERE id=1 RETURNING worker_fence,last_error_code')).rows[0]!;
+  const state=(await this.db.pool.query(`UPDATE external_full_sync SET worker_fence=worker_fence+1 WHERE id=1
+   RETURNING worker_fence,last_error_code,${supplierChangeHoldSql} AS new_only,${releasedThroughSql} AS released_through`)).rows[0]!;
+  this.holdSupplierChanges=state.new_only;this.afterNewEvent='0';
+  this.releasedThrough=BigInt(state.released_through??0);
   this.fence=String(state.worker_fence);this.reportOwed=state.last_error_code===detailMaterializationTimeout;return true;}
  async close(){if(this.lock){try{await this.lock.query('SELECT pg_advisory_unlock(78291333)');}finally{this.lock.release();this.lock=null;}}}
  private async alive(){if(!this.lock||this.lost)throw new FullSyncError('SYNC_LEASE_LOST');await this.lock.query('SELECT 1');}
@@ -267,11 +275,17 @@ export class FullSyncWorker{
    throw error;
   }
  }
+ private async completedInput(){
+  return !!(await this.db.pool.query(`SELECT 1 FROM external_full_sync w WHERE w.id=1 AND ${completedInputSql('w')}`)).rowCount;
+ }
  async applyEvents(withdrawOnly=false){
   await this.alive();
+  if(this.newOnly&&(withdrawOnly||!await this.completedInput()))return 0;
+  const page=this.newOnly?(await this.db.pool.query(pendingNewPageSql,[this.afterNewEvent])).rows[0]:undefined;
+  if(page)this.afterNewEvent=page.jobs.length===100?page.jobs.at(-1).event_id:page.tail??'0';
   // Withdrawal checks run between detail and report batches. Ranking the
   // withdrawal lane needs only admission identity, never the public catalogue.
-  const events=(await this.db.pool.query(withdrawOnly?`WITH withdrawals AS (
+  const events=page?.jobs??(await this.db.pool.query(withdrawOnly?`WITH withdrawals AS (
    SELECT e.*,a.found IS TRUE AS admitted
    FROM external_full_events e
    LEFT JOIN LATERAL (
@@ -309,6 +323,7 @@ export class FullSyncWorker{
    const processed=await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
     const known=await isFormalListingAdmitted(tx,event.source,event.external_id);
+    if(this.newOnly&&(known||!await eligibleFirstEvent(tx,event.event_id,event.source,event.external_id)))return false;
     const at=new Date(event.business_at);
     const tombstone=known||withdraw?undefined:await formalWithdrawal(tx,event.source,event.external_id);
     const blockedByWithdrawal=tombstone&&(event.operation!=='relist'||BigInt(event.event_id)<=BigInt(tombstone.business_order)||at<tombstone.business_at);
@@ -335,10 +350,14 @@ export class FullSyncWorker{
     if(admitted){
      const member=await lockMember(tx,event.source,event.external_id)??await ensureMember(tx,event.source,event.external_id);
      outcome='superseded';
-     const newer=BigInt(event.event_id)>BigInt(member.event_order)&&at>=new Date(member.business_at);
+     // A later removal must cancel a never-published first listing even when
+     // its supplier clock is older. Preserve the prior time fence for relists.
+     const heldRemoval=withdraw&&BigInt(event.event_id)<=this.releasedThrough&&member.last_detail_at===null&&
+      BigInt(member.applied_generation)===0n&&member.state==='pending';
+     const newer=BigInt(event.event_id)>BigInt(member.event_order)&&(heldRemoval||at>=new Date(member.business_at));
      if(newer){
       const canActivate=member.state!=='withdrawn'||event.operation==='relist';
-      const {rows:[next]}=await tx.query<{desired_generation:string;canonical_id:string}>(`UPDATE external_full_members SET event_order=$3,business_at=$4,desired_generation=desired_generation+1,verification_pending=false,
+      const {rows:[next]}=await tx.query<{desired_generation:string;canonical_id:string}>(`UPDATE external_full_members SET event_order=$3,business_at=greatest(business_at,$4::timestamptz),desired_generation=desired_generation+1,verification_pending=false,
         state=CASE WHEN $5 THEN 'withdrawn' WHEN $6 THEN 'pending' ELSE state END,locales=CASE WHEN $5 THEN locales ELSE '{}'::text[] END,
         has_report=CASE WHEN $7 THEN false ELSE has_report END,report_state=CASE WHEN $7 THEN 'unknown' ELSE report_state END,
         report_checked_at=CASE WHEN $7 THEN NULL ELSE report_checked_at END WHERE source=$1 AND external_id=$2
@@ -462,6 +481,7 @@ export class FullSyncWorker{
   });
  }
  async snapshot(onPromotionBlocked?:()=>void){
+  if(this.newOnly)return 0;
   // Freeze CSV expansion while the first detail sample waits for reports/capacity approval.
   if(await this.sampleSaturated())return 0;
   await this.heavy();await mkdir(this.directory,{recursive:true,mode:0o700});
@@ -588,6 +608,7 @@ export class FullSyncWorker{
   if(!allowed)throw new FullSyncError(code!);
  }
  async promoteSnapshot(id:string,onPromotionBlocked?:()=>void){
+  if(this.newOnly)return 0;
   const remaining=await this.sampleRemaining();if(!remaining)return 0;
   const target=Math.min(LIMITS.bulk,remaining);let promoted=0;
   // At most ten 100-row transactions per tick; interleaved sources can fill one real 500-ID bulk.
@@ -754,7 +775,7 @@ export class FullSyncWorker{
    try{
     const page=await this.db.transaction(async tx=>{
      await tx.query("SET LOCAL statement_timeout='250ms'");
-     return readReservedDetailPage(tx,lane,source,cursors[source],Math.min(detailLaneBatchSize,remaining));
+     return readReservedDetailPage(tx,lane,source,cursors[source],Math.min(detailLaneBatchSize,remaining),this.newOnly);
     });
     const advance=()=>{if(page.next)cursors[source]=page.next;else delete cursors[source];};
     if(page.jobs.length)return {jobs:page.jobs,advance};
@@ -766,6 +787,7 @@ export class FullSyncWorker{
   }
  }
  private async hasPendingWithdrawals(){
+  if(this.newOnly)return 0;
   return (await this.db.pool.query("SELECT 1 FROM external_full_events WHERE applied_at IS NULL AND (operation='withdraw')=true LIMIT 1")).rowCount;
  }
  private async archivedPricesForLoan(source:Source,jobs:DetailCandidate[]){
@@ -807,7 +829,8 @@ export class FullSyncWorker{
        AND w.attempts<5 AND w.due_at<=statement_timestamp() AND NOT ($4=ANY(w.locales)) LIMIT 1) work ON true
    JOIN LATERAL (SELECT m.source,m.external_id,m.event_order,m.business_at FROM external_full_members m
      WHERE (m.source,m.external_id)=($3,requested.external_id) AND m.desired_generation=requested.generation LIMIT 1) m ON true
-   LEFT JOIN LATERAL (${newerPendingDetailEvent} LIMIT 1) newer(found) ON true
+   LEFT JOIN LATERAL (${this.newOnly?`SELECT 1 FROM external_full_events e WHERE (e.source,e.external_id)=(m.source,m.external_id)
+    AND e.applied_at IS NULL`:newerPendingDetailEvent} LIMIT 1) newer(found) ON true
    WHERE newer.found IS NULL`,
    [wanted.map(job=>job.external_id),wanted.map(job=>job.generation),source,locale]);
   });
@@ -816,6 +839,7 @@ export class FullSyncWorker{
  }
  async details(sampleOnly=false){
   sampleOnly=sampleOnly||(await this.state()).capacity_pending;
+  if(this.newOnly&&(sampleOnly||!await this.completedInput()))return 0;
   await this.heavy(sampleOnly);const remaining=await this.sampleRemaining(),restrictToSample=sampleOnly||remaining===0;
   // At the boundary only refresh existing sample members invalidated by newer events; never fetch a new identity.
   const turn=await this.transaction(async tx=>Number((await tx.query('UPDATE external_full_sync SET detail_turn=detail_turn+1 WHERE id=1 RETURNING detail_turn')).rows[0]!.detail_turn));
@@ -824,16 +848,18 @@ export class FullSyncWorker{
    JOIN external_full_sync s USING(id) WHERE p.id=1 AND s.last_capacity_sample>0
    AND p.phase='delta' AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive
    AND NOT EXISTS(SELECT 1 FROM external_full_snapshots WHERE state IN ('downloading','staging','verified','applying'))`)).rowCount);
+  if(this.newOnly&&!useLanes)return 0;
   if(useLanes&&!(await this.allowDetailsAfterWithdrawals()).allowed)return 0;
   // Steady delta has six first-publication opportunities per eight turns.
   // The other two turns retain price-first and older/relisted work respectively.
-  const priorityTurn=turn%(useLanes?8:4)===1;
-  const maintenanceTurn=useLanes&&turn%8===5;
+  const priorityTurn=!this.newOnly&&turn%(useLanes?8:4)===1;
+  const maintenanceTurn=!this.newOnly&&useLanes&&turn%8===5;
   const oldest=maintenanceTurn||turn%4===0;
-  const pressurePrices=useLanes&&turn%8===4?await this.pricesUnderPressure():[];
+  const pressurePrices=!this.newOnly&&useLanes&&turn%8===4?await this.pricesUnderPressure():[];
   const priceTurn=pressurePrices.length>0;
   const lane=useLanes&&!priceTurn&&(maintenanceTurn?'maintenance':priorityTurn?undefined:'new');
   const reserved=lane?await this.reservedDetailBatch(lane,turn,remaining):undefined;
+  if(this.newOnly&&!reserved)return 0;
   let candidates:DetailCandidate[];
   if(priceTurn)candidates=pressurePrices;
   else if(reserved)candidates=reserved.jobs;
@@ -902,7 +928,7 @@ export class FullSyncWorker{
    if(wanted.some(job=>job.replay_id))await this.heavy();
    if(auditedJobs.size&&!await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale);
+    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale,source);
    }))return 0;
    const outstanding=new Map<string,DetailJobKey>(wanted.map(job=>[job.external_id,job]));
    let receiving=true,archiveJob:DetailJobKey|undefined;
@@ -958,7 +984,7 @@ export class FullSyncWorker{
   const reservedCount=reserved?jobs.length:0;
   // Borrow only archived prices and only in the remaining part of this budget.
   // The fetch loop has already finished, so these jobs cannot cause a request.
-  if(reserved)jobs.push(...await this.archivedPricesForLoan(selectedSource,jobs));
+  if(reserved&&!this.newOnly)jobs.push(...await this.archivedPricesForLoan(selectedSource,jobs));
   const observation=this.materializationObserver&&observeMaterialization(this.materializationObserver,this.fence,jobs.length,readyPrices.length>0,priceTurn?'price':reserved&&lane||undefined);
   let applied=0,replayFlush=0;
   let stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error'='error';
@@ -977,7 +1003,7 @@ export class FullSyncWorker{
     attempt?pid=>{attempt.backendPid=pid;}:undefined);
    interruptedByWithdrawal=committed==='withdrawals';
    if(committed===true)applied++;
-   else if(index<reservedCount)keepReservedPage=true;
+   else if(index<reservedCount&&!this.newOnly)keepReservedPage=true;
    attempt?.finish(committed===true?'applied':'skipped');
    }catch(error){
     const {code}=classifyCapacityFailure(error);
@@ -1005,6 +1031,7 @@ export class FullSyncWorker{
  }
  /** Replay precisely one exhausted price through the normal stock writer. */
  async recoverArchivedPrice(input:PriceRecoveryRequest,actor:Actor,proof?:PriceRecoveryProof){
+  if(this.newOnly)throw new FullSyncError('SYNC_CHANGES_HELD');
   const parsed=priceRecoveryRequest.safeParse(input);
   requireRecovery(parsed.success,'SYNC_USAGE');
   const request=parsed.data;
@@ -1078,7 +1105,7 @@ export class FullSyncWorker{
   const current=(await tx.query("SELECT * FROM external_full_work WHERE source=$1 AND external_id=$2 AND kind='detail' FOR UPDATE",[job.source,job.external_id])).rows[0];
   if(!current||String(current.generation)!==String(job.generation)||(!archived&&current.attempts>=5)||current.locales.length!==3)return;
   const member=(await tx.query(`SELECT m.*${useLanes?`,
-   EXISTS(SELECT 1 FROM external_full_events e WHERE e.applied_at IS NULL AND (e.operation='withdraw')=true) AS pending_withdrawal,
+   ${this.newOnly?'false':"EXISTS(SELECT 1 FROM external_full_events e WHERE e.applied_at IS NULL AND (e.operation='withdraw')=true)"} AS pending_withdrawal,
    EXISTS(${newerPendingDetailEvent}) AS pending_change`:''}
    FROM external_full_members m WHERE source=$1 AND external_id=$2 FOR UPDATE OF m`,[job.source,job.external_id])).rows[0]!;
   if(useLanes&&member.pending_withdrawal)return 'withdrawals' as const;
@@ -1093,6 +1120,13 @@ export class FullSyncWorker{
   if(job.replay_id&&(!replay?.canApply||!await physicalCleanupAllowed(tx)))return;
   attempt?.enter('load_pending_refs');
   const docs=archived??await loadSourceDocumentRefs(tx,current.document_refs),detail=docs.find(d=>d.kind==='detail'&&d.locale==='en')?.payload as Record<string,unknown>|undefined;
+  const eventOrder=BigInt(replay?.event_id??member.event_order);
+  const heldFirst=eventOrder>0n&&eventOrder<=this.releasedThrough&&member.last_detail_at===null&&BigInt(member.applied_generation)===0n;
+  if(this.newOnly||heldFirst){
+   const gate=await firstPublicationAllowed(tx,job.source,job.external_id,String(current.generation),docs,this.newOnly,replay?.event_id);
+   if(gate==='defer')return;
+   if(gate==='conflict')throw new FullSyncError(replay?'SYNC_REPLAY_STATUS_UNVERIFIED':'SYNC_NEW_ONLY_UNVERIFIED');
+  }
   attempt?.enter('prepare_member');
   // Explicit active/removed evidence is different from HTTP notFound, which remains unresolved.
   const removed=(status:unknown)=>status==='removed'||status==='withdrawn';
@@ -1177,6 +1211,7 @@ export class FullSyncWorker{
    WHERE source=$1 AND external_id=$2 AND kind=$3 AND ($5::bigint IS NULL OR generation=$5) RETURNING attempts`,[source,id,kind,code,target?.generation??null])).rows[0]?.attempts;
  }
  async report(sampleOnly=false){
+  if(this.newOnly)return 0;
   sampleOnly=sampleOnly||(await this.state()).capacity_pending;
   await this.heavy(sampleOnly);
   // Match the ordered capacity cohort and probe report jobs only for real gaps.
@@ -1228,6 +1263,7 @@ export class FullSyncWorker{
   }
  }
  async rotate(){
+  if(this.newOnly)return 0;
   if(await this.sampleSaturated())return 0;await this.heavy();return this.transaction(async tx=>{
    // An old frozen export is not negative evidence for a later delta admission.
    const legacy=!(await readDeltaPolicy(tx));
@@ -1445,9 +1481,9 @@ export class FullSyncWorker{
    let promotionBlocked=false;
    const onPromotionBlocked=()=>{promotionBlocked=true;};
    // Durable intent fences both legacy export triggers before the current CSV finishes.
-   if(active||policy?.phase==='recovery')await this.snapshot(onPromotionBlocked);
-   else if(!policy&&snapshotDue&&current.mode==='continuous')await this.snapshot(onPromotionBlocked);
-   else if(!policy&&snapshotDue&&!current.last_success_at){
+   if(!this.newOnly&&(active||policy?.phase==='recovery'))await this.snapshot(onPromotionBlocked);
+   else if(!this.newOnly&&!policy&&snapshotDue&&current.mode==='continuous')await this.snapshot(onPromotionBlocked);
+   else if(!this.newOnly&&!policy&&snapshotDue&&!current.last_success_at){
     const bootstrapDetailPending=current.since_at&&(await this.db.pool.query("SELECT 1 FROM external_full_work WHERE kind='detail' LIMIT 1")).rowCount;
     if(!bootstrapDetailPending)await this.snapshot(onPromotionBlocked);
    }
@@ -1455,7 +1491,7 @@ export class FullSyncWorker{
    this.phase='withdrawals';await this.applyEvents(true);
    this.phase='reports';for(let n=deferredReports;n<(refreshed?1:20);n++){await this.applyEvents(true);if(!await this.report())break;}
    this.phase='capacity';await this.capacityGate();
-   this.phase='delta_transition';await this.proveDeltaTransition();
+   this.phase='delta_transition';if(!this.newOnly)await this.proveDeltaTransition();
    // Let the ready queue drain after a whole promotion turn was blocked.
    if(!promotionBlocked){this.phase='rotation';await this.rotate();}
    this.phase='archive_cleanup';await this.pruneStaging();

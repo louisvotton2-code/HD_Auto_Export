@@ -1,0 +1,152 @@
+import type {PoolClient} from 'pg';
+import {loadSourceDocumentRefs,type SourceDocument,type SourceDocumentReference} from '../sources/index.js';
+import {jsonHash} from '../normalize.js';
+import {positiveCny} from './relist-audit-evidence.js';
+import {FullSyncError,type Source} from './types.js';
+
+// Only the two explicit operator actions set this marker. A normal pause,
+// resume, a process restart or an idempotent retry cannot change the policy.
+export const supplierChangeHoldSql=`coalesce((
+ SELECT response->>'supplierChanges'='hold' FROM external_full_controls
+ WHERE response ? 'supplierChanges' ORDER BY (response->>'version')::int DESC LIMIT 1
+),false)`;
+// A transaction may already have staged detail documents when the operator
+// releases the hold. Preserve the final protected event range across restarts.
+export const releasedThroughSql=`(SELECT response->>'releasedThrough' FROM external_full_controls
+ WHERE response->>'supplierChanges'='normal' ORDER BY (response->>'version')::int DESC LIMIT 1)`;
+
+// A page can be committed in chunks. The last cursor is only advanced once
+// every chunk is archived. A continuation or a partial page cannot authorize
+// publication even when the currently visible rows look unambiguous.
+export function completedInputSql(alias:'w'|'sync') {
+ return `(${alias}.receive_cursor IS NOT NULL AND ${alias}.next_delta_at>clock_timestamp()
+  AND NOT EXISTS(SELECT FROM external_full_events partial WHERE partial.event_id>${alias}.receive_cursor)
+  AND EXISTS(SELECT FROM external_full_delta_policy p WHERE p.id=1 AND p.phase='delta'
+    AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive AND p.last_terminal_cursor=${alias}.receive_cursor))`;
+}
+export function replayInputSettledSql(alias:'w'|'sync') {
+ return `(CASE WHEN ${supplierChangeHoldSql} THEN ${completedInputSql(alias)}
+  ELSE ${alias}.received_events=${alias}.applied_events AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL) END)`;
+}
+
+// Deliberately consider both older and newer pending events, irrespective of
+// the vendor clock. The only exception is the candidate event itself.
+const conflictingNewEventSql=`SELECT 1 FROM external_full_events other
+ WHERE (other.source,other.external_id)=(m.source,m.external_id) AND other.event_id<>m.event_order
+ AND (other.applied_at IS NULL OR other.event_id>m.event_order OR other.operation IN ('withdraw','relist'))`;
+
+const unusedIdentitySql=`m.canonical_id='chinacarapi:'||m.source||':'||m.external_id
+ AND NOT EXISTS(SELECT FROM external_full_members peer WHERE peer.canonical_id=m.canonical_id
+   AND (peer.source,peer.external_id)<>(m.source,m.external_id))
+ AND NOT EXISTS(SELECT FROM external_full_aliases a WHERE (a.source,a.external_id)=(m.source,m.external_id))
+ AND NOT EXISTS(SELECT FROM external_ingestion_identity_state i WHERE i.provider='chinacarapi'
+    AND (i.source,i.external_id)=(m.source,m.external_id) AND i.withdrawn)
+ AND NOT EXISTS(SELECT FROM external_listings l WHERE l.provider='chinacarapi'
+    AND (l.platform_id,l.external_id)=(m.source,m.external_id))
+ AND NOT EXISTS(SELECT FROM external_source_heads h WHERE h.provider='chinacarapi'
+    AND (h.source,h.external_id)=(m.source,m.external_id) AND h.kind IN ('detail','csv'))`;
+export const firstListingSql=`${unusedIdentitySql} AND NOT EXISTS(${conflictingNewEventSql})`;
+
+// A replay placeholder has member.event_order=0 until its three documents
+// are verified. Match the original denial rather than that placeholder.
+export function replayFirstListingSql(event:'e'|'denial'|'i'){
+ return `(NOT ${supplierChangeHoldSql} OR EXISTS(
+   SELECT FROM (SELECT ${event}.source,${event}.external_id,${event}.event_id AS event_order,
+    'chinacarapi:'||${event}.source||':'||${event}.external_id AS canonical_id) m
+   WHERE ${firstListingSql}))`;
+}
+
+// Use the pending index in bounded physical pages, before filtering by type.
+// The in-process cursor is only a scan hint. Unapplied rows remain durable and
+// the scan wraps, including after a restart or a transient capacity refusal.
+export const pendingNewPageSql=`WITH page AS MATERIALIZED (
+ SELECT event_id,source,external_id,operation,source_type,business_at
+ FROM external_full_events WHERE applied_at IS NULL AND (operation='withdraw')=false
+  AND event_id>$1::numeric ORDER BY event_id LIMIT 1000
+), candidates AS MATERIALIZED (
+ SELECT m.event_id,m.source,m.external_id,m.operation,m.business_at,
+  false AS admitted,false AS at_limit,false AS urgent
+ FROM (SELECT *,event_id AS event_order,'chinacarapi:'||source||':'||external_id AS canonical_id
+   FROM page WHERE source_type='new' AND operation='upsert') m
+ WHERE NOT EXISTS (SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))
+   AND NOT EXISTS (SELECT FROM external_full_members prev WHERE (prev.source,prev.external_id)=(m.source,m.external_id))
+   AND ${firstListingSql}
+ ORDER BY event_id LIMIT 100
+)
+SELECT (SELECT max(event_id)::text FROM page) AS tail,
+ (SELECT coalesce(jsonb_agg(to_jsonb(c)||jsonb_build_object('event_id',c.event_id::text) ORDER BY c.event_id),'[]') FROM candidates c) AS jobs`;
+
+export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Source,id:string) {
+ const result=await tx.query(`SELECT FROM external_full_events m0
+  CROSS JOIN LATERAL (SELECT m0.source,m0.external_id,m0.event_id AS event_order,
+    'chinacarapi:'||m0.source||':'||m0.external_id AS canonical_id) m
+  JOIN external_full_sync w ON w.id=1
+  WHERE m0.event_id=$1 AND (m0.source,m0.external_id)=($2,$3)
+    AND m0.applied_at IS NULL AND m0.source_type='new' AND m0.operation='upsert'
+    AND NOT EXISTS(SELECT FROM external_full_members prev WHERE (prev.source,prev.external_id)=(m.source,m.external_id))
+    AND ${completedInputSql('w')} AND ${firstListingSql}`,[eventId,source,id]);
+ return !!result.rowCount;
+}
+
+// For a first listing, never bind an existing group or merge an older head.
+// Preserve the archived job if any language is missing or conflicts.
+export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
+ docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'> {
+ const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean;event_id:string;source_type:string;
+  document_refs:SourceDocumentReference[];payload_hash:string}>(`SELECT e.business_at,e.event_id::text,e.source_type,e.document_refs,e.payload_hash,
+   ${completedInputSql('w')} AS ready FROM external_full_members member
+   JOIN external_full_events e ON (e.source,e.external_id)=(member.source,member.external_id)
+    AND e.event_id=coalesce($4::numeric,member.event_order)
+   CROSS JOIN LATERAL (SELECT member.source,member.external_id,member.canonical_id,e.event_id AS event_order) m
+   JOIN external_full_sync w ON w.id=1
+   WHERE (member.source,member.external_id)=($1,$2) AND member.desired_generation=$3
+    AND member.state='pending' AND member.last_detail_at IS NULL AND member.applied_generation=0
+    AND e.applied_at IS NOT NULL
+    AND ($4::numeric IS NULL OR (e.was_public IS FALSE AND e.public_outcome='not_public'
+      AND e.error_code='SYNC_LISTING_LIMIT' AND e.detail_generation IS NULL
+      AND NOT EXISTS(SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))))
+    AND ((e.source_type='new' AND e.operation='upsert' AND ${firstListingSql})
+     OR (NOT $5::boolean AND $4::numeric IS NULL AND ${unusedIdentitySql}
+       AND ((e.source_type='price' AND e.operation='upsert' AND NOT EXISTS(${conflictingNewEventSql}))
+        OR (e.source_type='relisted' AND e.operation='relist'
+          AND NOT EXISTS(SELECT FROM external_full_events later WHERE (later.source,later.external_id)=(m.source,m.external_id)
+            AND (later.applied_at IS NULL OR later.event_id>e.event_id))))))
+    AND ($4::numeric IS NOT NULL OR (e.detail_generation=member.desired_generation AND e.public_outcome='pending'))
+    `,[source,id,generation,replayEvent??null,held]);
+ if(!proof)return 'conflict';
+ if(!proof.ready)return 'defer';
+ if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return 'conflict';
+ // Only a never-admitted denial may be retired without a public write. The
+ // existing replay branch archives the evidence and records a tombstone.
+ const removed=replayEvent!==undefined&&docs.every(doc=>{
+  const status=(doc.payload as {status?:string}|null)?.status;
+  return status==='removed'||status==='withdrawn';
+ });
+ let price:bigint|null=null,updatedAt:string|null=null;
+ for(const doc of docs){
+  const payload=doc.payload as Record<string,unknown>;
+  if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
+    doc.identity.externalId!==id||payload?.source!==source||payload.id!==id||(!removed&&payload.status!=='active')||
+    payload.duplicate_of||payload.duplicateOf||payload.alsoListedOn&&(!Array.isArray(payload.alsoListedOn)||payload.alsoListedOn.length))return 'conflict';
+  const amount=removed?null:positiveCny((payload.price as {cny?:unknown}|null)?.cny);
+  const stamp=doc.sourceUpdatedAt;
+  if((!removed&&amount===null)||!stamp||!Number.isFinite(Date.parse(stamp))||stamp!==payload.updatedAt||Date.parse(stamp)<proof.business_at.getTime()||
+    !Number.isFinite(Date.parse(doc.observedAt))||Date.parse(stamp)>Date.parse(doc.observedAt)||
+    price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return 'conflict';
+  price=amount;updatedAt=stamp;
+ }
+ if(removed)return 'verified';
+ // A fresh price or relist can supersede the first event while the hold is
+ // active. Three agreeing translations are insufficient if they all contain
+ // the same stale price. Use the archived event bound to this generation.
+ if(proof.source_type!=='new'){
+  if(!Array.isArray(proof.document_refs)||proof.document_refs.length!==1)return 'conflict';
+  const [doc]=await loadSourceDocumentRefs(tx,proof.document_refs);
+  const event=doc?.payload as {id?:number;vehicleId?:string;type?:string;source?:string;at?:string;newPrice?:{cny?:unknown}}|undefined;
+  if(!event||doc?.kind!=='event'||doc.locale!=='und'||doc.identity.source!==source||doc.identity.externalId!==id||
+    doc.eventSequence!==proof.event_id||String(event.id)!==proof.event_id||event.source!==source||event.vehicleId!==id||
+    event.type!==proof.source_type||event.at!==doc.sourceUpdatedAt||Date.parse(event.at??'')!==proof.business_at.getTime()||
+    jsonHash(event)!==proof.payload_hash||positiveCny(event.newPrice?.cny)!==price)return 'conflict';
+ }
+ return 'verified';
+}

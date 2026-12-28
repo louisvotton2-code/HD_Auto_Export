@@ -9,13 +9,14 @@ import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {admitFormalListing,permitFullSyncAdmission} from '../src/external/formal-admission.js';
 import {AdmissionChangeRequest,changeAdmissionLimit,inspectAdmissionChange,validateAdmissionApproval} from '../src/external/full-sync/admission-operations.js';
-import {admissionReplayStatus,inspectAdmissionReplay,prepareAdmissionReplay} from '../src/external/full-sync/admission-replay.js';
+import {checkScheduledReplayDetail,admissionReplayStatus,inspectAdmissionReplay,prepareAdmissionReplay} from '../src/external/full-sync/admission-replay.js';
 import {FullSyncWorker} from '../src/external/full-sync/engine.js';
 import {FullSyncError,type Locale} from '../src/external/full-sync/types.js';
 import type {FullSyncClient} from '../src/external/full-sync/client.js';
 import {reserveBulkQuota} from '../src/external/full-sync/quota.js';
 
-for(const uncapped of [false,true])test(`operator binds native evidence, preserves both cursors and retrieves committed operations (uncapped=${uncapped})`,async()=>{
+for(const scenario of ['fixed','uncapped','supplement'])test(`operator binds native evidence, preserves both cursors and retrieves committed operations (${scenario})`,async()=>{
+ const uncapped=scenario!=='fixed';
  const address=new URL(process.env.API_TEST_DATABASE_URL??'postgresql://hd_local:local-development-only@127.0.0.1:55432/postgres');
  if(!['postgres:','postgresql:'].includes(address.protocol)||address.hostname!=='127.0.0.1'||
    address.pathname!=='/postgres'||address.search||address.hash)throw new Error('This test requires isolated loopback PostgreSQL.');
@@ -198,6 +199,79 @@ for(const uncapped of [false,true])test(`operator binds native evidence, preserv
     capacityReceipt:'c'.repeat(64),eventIds:ids};
   const approval={workerFence:'7',expiresAt:Date.now()+60000,heavyWorkPausePercent:80 as const,projectedPeakPausePercent:90 as const,
     audited:{nativeEvidenceHash:sourceEvidenceHash,accountAt:accountAt.getTime(),verifiedRemaining:20000,required:ids.length*3,projectedPeakBytes:86}};
+  if(scenario==='supplement'){
+    // Fix just the activation time in this isolated fixture so historical UTC
+    // window tests don't depend on the calendar of the test runner.
+    await db.pool.query(`UPDATE external_formal_admission_state SET uncapped=jsonb_set(uncapped,
+       '{activatedAt}','"2026-12-28T16:00:00Z"') WHERE id=1;
+      INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash,
+        applied_at,error_code,source_type,public_outcome,was_public,received_at)
+      SELECT n,CASE WHEN n=7002 THEN 'che168' ELSE 'dongchedi' END,
+        CASE WHEN n=7002 THEN '7001' ELSE n::text END,'upsert',clock_timestamp(),'[]','fixture',
+        now(),'SYNC_LISTING_LIMIT','new','not_public',false,
+        CASE WHEN n=7003 THEN TIMESTAMPTZ '2026-12-28 04:14:47.468380+00'
+          WHEN n=7004 THEN TIMESTAMPTZ '2026-12-28 16:00:00+00'
+          WHEN n=7005 THEN TIMESTAMPTZ '2026-12-28 04:14:47.468381+00'
+          ELSE TIMESTAMPTZ '2026-12-28 15:50:00+00' END
+      FROM generate_series(7001,7005) n`);
+    const dcd={...plan,eventIds:['7001'],supplementSource:'dongchedi' as const};
+    const che={...plan,id:randomUUID(),eventIds:['7002'],supplementSource:'che168' as const};
+    for(const invalid of [{...che,eventIds:['1001']},{...dcd,eventIds:['7002']},
+      {...plan,eventIds:['7001']},{...dcd,eventIds:['7003']},{...dcd,eventIds:['7004']}]){
+      await assert.rejects(inspectAdmissionReplay(db,invalid),/SYNC_REPLAY_INELIGIBLE/);
+    }
+    const proof={...approval,audited:{...approval.audited,verifiedRemaining:3,required:3}};
+    const signed={...proof,audited:{...proof.audited,supplementSource:dcd.supplementSource}};
+    await assert.rejects(prepareAdmissionReplay(db,actor,dcd,proof),/SYNC_REPLAY_CAPACITY_NOT_READY/);
+    await assert.rejects(prepareAdmissionReplay(db,actor,dcd,signed),/SYNC_REPLAY_QUOTA_UNVERIFIED/);
+    await db.pool.query('UPDATE external_full_sync SET account=$1 WHERE id=1',[{...account,sources:['che168','dongchedi']}]);
+    const calls:string[]=[];
+    const client={async *bulk(source:'che168'|'dongchedi',requested:string[],locale:Locale,options:{splitOnFailure:boolean}){
+      assert.equal(options.splitOnFailure,false);
+      await reserveBulkQuota(db,requested.length,source);
+      calls.push(...requested.map(id=>source+':'+id+':'+locale));
+      const results=requested.map(id=>({source,id,status:'active',hasInspectionReport:false}));
+      const body=JSON.stringify({results,notFound:[]});
+      yield {results,notFound:[],rawResponse:{hash:createHash('sha256').update(body).digest('hex'),body}};
+    }} as unknown as FullSyncClient;
+    const worker=new FullSyncWorker(db,client,'/fixture',async()=>{});
+    worker.heavy=async()=>{};
+    let expectedAdmitted=dcd.expectedAdmitted;
+    // One short legacy plan may coexist in history with multiple serial grants.
+    for(const request of [dcd,che,{...plan,id:randomUUID(),eventIds:['1001']},
+        {...dcd,id:randomUUID(),eventIds:['7005']}]){
+      const bound={...request,expectedAdmitted};
+      const scoped='supplementSource' in request?{supplementSource:request.supplementSource}:{};
+      const grant={...proof,workerFence:String((await worker.state()).worker_fence),audited:{...proof.audited,...scoped}};
+      const receipt=await prepareAdmissionReplay(db,actor,bound,grant);
+      assert.deepEqual(await prepareAdmissionReplay(db,actor,bound,grant),receipt);
+      await assert.rejects(prepareAdmissionReplay(db,actor,{...bound,id:randomUUID()},grant),/SYNC_REPLAY_PLAN_PENDING/);
+      assert.equal(await worker.acquire(),true);
+      try{
+        assert.equal(await worker.replayAdmissions(),1);
+        if(request.eventIds[0]==='7005'){
+          await db.pool.query(`INSERT INTO external_full_events(event_id,source,external_id,operation,business_at,document_refs,payload_hash)
+            VALUES(7100,'dongchedi','7005','withdraw',now(),'[]','fixture')`);
+          const item=await db.transaction(tx=>checkScheduledReplayDetail(tx,'dongchedi','7005','1'));
+          assert.equal(item?.stillCurrent,false);
+          assert.equal(await worker.replayAdmissions(),0);
+          assert.deepEqual((await admissionReplayStatus(db,request.id)).items,{superseded:1});
+          break;
+        }
+        for(let i=0;i<4;i++){
+          await db.pool.query('UPDATE external_full_sync SET detail_turn=2 WHERE id=1');
+          await worker.details();
+        }
+        assert.deepEqual((await admissionReplayStatus(db,request.id)).items,{verified_active:1});
+        expectedAdmitted++;
+        await assert.rejects(inspectAdmissionReplay(db,{...bound,id:randomUUID(),expectedAdmitted}),/SYNC_REPLAY_INELIGIBLE/);
+      }finally{await worker.close();}
+    }
+    assert.equal(calls.length,9);
+    assert.equal(new Set(calls).size,9);
+    assert.equal(calls.some(call=>call.includes(':7005:')),false);
+    return;
+  }
   const inspect=()=>inspectAdmissionReplay(db,plan);
   await db.pool.query('UPDATE external_full_delta_policy SET audit_cursor=1 WHERE id=1');
   await assert.rejects(inspect(),/SYNC_REPLAY_AUDIT_REQUIRED/);

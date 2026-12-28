@@ -3,7 +3,10 @@ import type {PoolClient} from 'pg';
 import type {Database} from '../../db/index.js';
 import {ApiError,conflict} from '../../errors.js';
 import {recordAudit} from '../../activity/service.js';
+import type {ActivityChange} from '../../activity/changes.js';
 import {FullSyncError,type Actor} from './types.js';
+import {supplierChangeHoldSql} from './supplier-changes.js';
+import {requireReplayCheckpoint} from './admission-replay.js';
 const iso=(value:Date|string|null)=>value?new Date(value).toISOString():null;
 async function readTotals(tx:PoolClient){
   const snap=(await tx.query('SELECT * FROM external_full_snapshots ORDER BY created_at DESC LIMIT 1')).rows[0];
@@ -48,10 +51,13 @@ export async function workerExitReceipt(db:Database,fence:string){
 }
 
 type ControlInput={version:number;action:'pause'|'resume'};
-type ControlReceipt={version:number;paused:boolean};
+type SupplierControl={version:number;action:'hold-changes';replayId:string}|{version:number;action:'release-changes'};
+type ControlReceipt={version:number;paused:boolean;supplierChanges?:'hold'|'normal';releasedThrough?:string;replayId?:string};
 type Status=ReturnType<typeof statusFrom>;
-async function control(db:Database,input:ControlInput,actor:Actor,key:string,full:boolean){
- if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(key)||!Number.isSafeInteger(input.version)||!['pause','resume'].includes(input.action))throw new ApiError(400,'INVALID_REQUEST','Invalid synchronization control.');
+async function control(db:Database,input:ControlInput|SupplierControl,actor:Actor,key:string,full:boolean){
+ const supplier=input.action==='hold-changes'||input.action==='release-changes';
+ if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(key)||!Number.isSafeInteger(input.version)||
+   (supplier?full:!['pause','resume'].includes(input.action)))throw new ApiError(400,'INVALID_REQUEST','Invalid synchronization control.');
  const digest=createHash('sha256').update(JSON.stringify(input)).digest('hex');
  const check=async(tx:PoolClient,lock:boolean)=>{
   const admin=await tx.query("SELECT id FROM staff WHERE id=$1 AND role='admin' AND NOT banned",[actor.id]);if(!admin.rowCount)throw new ApiError(403,'FORBIDDEN','Administrator access required.');
@@ -78,7 +84,30 @@ async function control(db:Database,input:ControlInput,actor:Actor,key:string,ful
  return db.transaction(async tx=>{
   const {state,previous}=await check(tx,true);
   if(previous)return previous;
-  const paused=input.action==='pause',version=state.version+1;
+  const version=state.version+1;
+  if(supplier){
+   if(!(await tx.query('SELECT pg_try_advisory_xact_lock(78291333) AS locked')).rows[0]?.locked)
+    throw new FullSyncError('SYNC_WORKER_RUNNING');
+   const hold=input.action==='hold-changes';
+   const {rows:[current]}=await tx.query(`SELECT ${supplierChangeHoldSql} AS hold`);
+   if(current.hold===hold)throw conflict();
+   const supplierChanges=hold?'hold':'normal';
+   const changes:ActivityChange[]=[{path:'sync.supplierChanges',before:hold?'normal':'hold',after:supplierChanges,beforePresent:true,afterPresent:true}];
+   if(input.action==='hold-changes'){
+    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input.replayId))throw new FullSyncError('SYNC_USAGE');
+    const checkpoint=await requireReplayCheckpoint(tx,input.replayId);
+    changes.push({path:'sync.replayCheckpoint',before:null,after:checkpoint,beforePresent:false,afterPresent:true});
+   }
+   const releasedThrough=hold?undefined:(await tx.query<{through:string}>(
+    'SELECT coalesce(max(event_id),0)::text AS through FROM external_full_events')).rows[0]!.through;
+   const receipt={version,paused:state.paused||state.disk_paused||state.capacity_pending,supplierChanges,
+    ...(input.action==='hold-changes'?{replayId:input.replayId}:{releasedThrough})};
+   await tx.query('UPDATE external_full_sync SET version=$1,updated_at=clock_timestamp() WHERE id=1',[version]);
+   await recordAudit(tx,actor,`external.sync.${input.action}`,null,state.version,version,changes);
+   await tx.query('INSERT INTO external_full_controls VALUES($1,$2,$3,$4)',[actor.id,key,digest,JSON.stringify(receipt)]);
+   return receipt;
+  }
+  const paused=input.action==='pause';
   await tx.query('UPDATE external_full_sync SET paused=$1,version=$2,updated_at=clock_timestamp() WHERE id=1',[paused,version]);
   await recordAudit(tx,actor,`external.sync.${input.action}`,null,state.version,version,[{path:'sync.paused',before:state.paused,after:paused,beforePresent:true,afterPresent:true}]);
   // Keep counts, counters and asOf from the same read snapshot. The control
@@ -97,6 +126,6 @@ export async function setFullSyncPaused(db:Database,input:ControlInput,actor:Act
  return result;
 }
 
-export async function setWorkerPaused(db:Database,input:ControlInput,actor:Actor,key:string){
+export async function setWorkerPaused(db:Database,input:ControlInput|SupplierControl,actor:Actor,key:string){
  return control(db,input,actor,key,false);
 }

@@ -122,3 +122,20 @@ for(const targetRows of [1050000,null])test(`only dedicated audited receipts can
  }
  assert.throws(()=>verify({},'replay-prewrite-checked-v1'),{code:'SYNC_REPLAY_APPROVAL_INVALID'});
 });
+
+test('supplementary grants bind the exact source on both receipts and cannot replace legacy approval',()=>{
+ const scope={...basis,expectedLimit:null,targetRows:null,supplementSource:'dongchedi' as const};
+ const bound={...batch,...scope};
+ const validate=(prospectiveBatch:unknown,checkedBatch:unknown)=>{
+  const raw=JSON.stringify({...forecast,batch:prospectiveBatch,kind:'replay-audited-delta-capacity-v1',
+    nativeEvidenceHash:'b'.repeat(64),heavyWorkPausePercent:80,projectedPeakPausePercent:90,currentUsedBytes:66});
+  const proof={kind:'replay-audited-delta-checked-v1',release,batch:checkedBatch,
+    prospectiveReceiptSha256:sha(raw),checkedAt:'2026-11-23T12:59:50Z'};
+  return validateReplayApproval({...scope,eventIds:events,capacityReceipt:sha(raw)},release,raw,JSON.stringify(proof),now,80,90);
+ };
+ assert.equal(validate(bound,bound).audited?.supplementSource,'dongchedi');
+ for(const other of [{...bound,supplementSource:undefined},{...bound,supplementSource:'che168'}]){
+  assert.throws(()=>validate(other,bound),/SYNC_REPLAY_APPROVAL_INVALID/);
+  assert.throws(()=>validate(bound,other),/SYNC_REPLAY_APPROVAL_INVALID/);
+ }
+});
