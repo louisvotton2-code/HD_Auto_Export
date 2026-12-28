@@ -162,10 +162,31 @@ export class FullSyncWorker{
   const snapshot=await this.capacitySnapshot();
   const sample=await capacitySample(this.db),prior=state.capacity_baseline?.detailSample;
   const enough=snapshot&&completeCapacitySample(snapshot,sample)&&validMeasuredCohort(prior,sample);
-  const result=enough?await this.readHostCapacityDecision(
+  const result:Awaited<ReturnType<typeof readCapacityDecision>>=enough?await this.readHostCapacityDecision(
    capacityBinding(snapshot.id,capacityTarget(snapshot),sample,prior,state.capacity_baseline?.sampleLifecycleEpoch??null,snapshot.admission_limit===null),
-   disk):{allowed:false,code:'SYNC_CAPACITY_INSUFFICIENT_SAMPLE'};
+   disk):{allowed:false,code:'SYNC_CAPACITY_INSUFFICIENT_SAMPLE',decision:null};
   if(!result.allowed){await this.db.pool.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');throw new FullSyncError(result.code!);}
+  // Replay precedes the end-of-tick capacity gate. Persist an independently
+  // validated renewal before SQL gates look at the previous, possibly expired
+  // decision. Do not refresh measurement age or clear a concurrent pause.
+  const decision=result.decision,estimate=state.capacity_estimate;
+  if(decision?.admissionMode==='uncapped'&&estimate?.decision?.expiresAt!==decision.expiresAt){
+   const renewed=await this.transaction(async tx=>{
+    const changed=await tx.query(`UPDATE external_full_sync SET capacity_estimate=capacity_estimate||$1::jsonb
+     WHERE id=1 AND enabled AND NOT paused AND NOT disk_paused AND NOT capacity_pending
+       AND capacity_estimate=$2::jsonb AND capacity_baseline=$3::jsonb
+       AND capacity_estimate @> $4::jsonb AND last_capacity_sample=$5
+       AND $6::timestamptz>clock_timestamp()`,
+    [{decision,estimatedBytes:decision.projectedPeakBytes},estimate,state.capacity_baseline,
+     {admissionMode:'uncapped',allowed:true,sampleEvidenceSufficient:true,snapshotId:decision.snapshotId,
+      targetRows:decision.targetRows,sampleRows:decision.sampleRows,evidenceHash:decision.evidenceHash,
+      heavyWorkPausePercent:80,projectedPeakPausePercent:90},decision.sampleRows,decision.expiresAt]);
+    if(changed.rowCount===1)return true;
+    await tx.query('UPDATE external_full_sync SET capacity_pending=true WHERE id=1');
+    return false;
+   });
+   if(!renewed)throw new FullSyncError('SYNC_CAPACITY_PENDING');
+  }
  }
  private async capacitySnapshot(id?:string):Promise<CapacitySnapshot|undefined>{
   return (await this.db.pool.query<CapacitySnapshot>(`SELECT s.id,s.rows,s.target_rows,s.bytes,a.admitted_count,a.admission_limit

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import test from 'node:test';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {capacitySample,capacityBinding} from '../src/external/full-sync/capacity.js';
 import {createDatabase} from '../src/db/index.js';
 import {migrateDatabase} from '../src/db/migrate.js';
 import {admitFormalListing,permitFullSyncAdmission} from '../src/external/formal-admission.js';
@@ -234,7 +238,7 @@ for(const uncapped of [false,true])test(`operator binds native evidence, preserv
     const body=JSON.stringify({results,notFound:[]});
     yield {results,notFound:[],rawResponse:{hash:createHash('sha256').update(body).digest('hex'),body}};
   }} as unknown as FullSyncClient;
-  const worker=new FullSyncWorker(db,client,'/fixture',async()=>{});
+  const worker=new FullSyncWorker(db,client,'/fixture',async()=>{},undefined,80,90);
   // The fixture uses a synthetic native receipt. No external client,
   // filesystem or provider is involved in the test.
   worker.heavy=async()=>{};
@@ -262,7 +266,43 @@ for(const uncapped of [false,true])test(`operator binds native evidence, preserv
     await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":75}'::jsonb WHERE id=1");
     assert.equal(await worker.replayAdmissions(),0);
     await db.pool.query("UPDATE external_full_sync SET account=account||'{\"remainingToday\":null}'::jsonb WHERE id=1");
-    assert.equal(await worker.replayAdmissions(),24);
+    if(uncapped){
+      // A bound host renewal must reach SQL before the next slice, even if the
+      // previous receipt expired between ticks. No end-of-tick gate runs here.
+      await db.pool.query(`INSERT INTO external_formal_admissions(source,external_id)
+        SELECT 'dongchedi',g::text FROM generate_series(200001,210000) g;
+        INSERT INTO external_full_members(source,external_id,canonical_id,state,sampled,last_detail_at,locales,report_state)
+        SELECT 'dongchedi',g::text,'sample:'||g,'active',true,now(),ARRAY['zh','en','ru'],'no_report'
+        FROM generate_series(200001,210000) g`);
+      const sample=await capacitySample(db),at=new Date(Date.now()-120000).toISOString();
+      const prior={model:'measured-cohort-v2' as const,cohortHash:sample.cohort_hash,stateHash:sample.state_hash,
+        sampleRows:sample.details,snapshotId,targetRows:1010000,bytesPerDetail:100,at};
+      const binding=capacityBinding(snapshotId,1010000,sample,prior,null,true);
+      const renewal={...binding,decision:'allow',reason:'SYNC_CAPACITY_VERIFIED',schemaVersion:1,
+        model:'hd-ext09-daily-two-v1',diskTotalBytes:100,currentUsedBytes:70,projectedPeakBytes:85,components:{},
+        heavyWorkPausePercent:80,projectedPeakPausePercent:90,measuredAt:new Date().toISOString(),expiresAt};
+      await db.pool.query('UPDATE external_full_sync SET capacity_baseline=$1,capacity_estimate=$2 WHERE id=1',
+        [{detailSample:prior},{...native,...binding,at,decision:{...renewal,expiresAt:at}}]);
+      // Simulate expiry after the preflight, before SQL stages the next batch.
+      assert.equal(await worker.replayAdmissions(),0);
+      assert.equal((await status()).coverage.cursor,25);
+      const directory=await mkdtemp(path.join(tmpdir(),'hd-renew-')),previous=process.env.FULL_SYNC_CAPACITY_DECISION_FILE;
+      try{
+        process.env.FULL_SYNC_CAPACITY_DECISION_FILE=path.join(directory,'ticket.json');
+        await writeFile(process.env.FULL_SYNC_CAPACITY_DECISION_FILE,JSON.stringify(renewal),{mode:0o600});
+        worker.space=async()=>({total:100,available:30,used:.7});
+        worker.heavy=FullSyncWorker.prototype.heavy.bind(worker);
+        assert.equal(await worker.replayAdmissions(),24);
+        const saved=(await worker.state()).capacity_estimate;
+        assert.equal(saved.at,at);
+        assert.deepEqual(saved.decision,renewal);
+      }finally{
+        worker.heavy=async()=>{};
+        if(previous===undefined)delete process.env.FULL_SYNC_CAPACITY_DECISION_FILE;
+        else process.env.FULL_SYNC_CAPACITY_DECISION_FILE=previous;
+        await rm(directory,{recursive:true,force:true});
+      }
+    }else assert.equal(await worker.replayAdmissions(),24);
     assert.deepEqual((await status()).items,{pending:ids.length-50,scheduled:24,verified_active:25,superseded:1});
     interrupt=true;
     await assert.rejects(turn(),/SYNC_TIMEOUT/);

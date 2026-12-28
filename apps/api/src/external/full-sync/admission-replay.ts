@@ -30,9 +30,10 @@ const operatorQueryLimits="SET LOCAL lock_timeout='200ms'; SET LOCAL statement_t
 
 // The delta audit covers the retained export as of its frozen frontier. It
 // cannot supply the current admitted/withdrawn counts of a fresh CSV scan.
-async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot) {
-  const {rows:[proof]}=await tx.query<{reservationId:string;highWater:string}>(`
-    SELECT r.id AS "reservationId",p.high_water::text AS "highWater"
+async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot,staging=false) {
+  const {rows:[proof]}=await tx.query<{reservationId:string;highWater:string;fresh:boolean}>(`
+    SELECT r.id AS "reservationId",p.high_water::text AS "highWater",
+      $4::bigint IS NOT NULL OR (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp() AS fresh
     FROM external_full_delta_policy p JOIN external_full_sync w USING(id)
     JOIN external_formal_admission_state cap USING(id)
     CROSS JOIN LATERAL (SELECT to_jsonb(cap)->'uncapped' AS policy) mode
@@ -52,8 +53,7 @@ async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot) {
         AND w.capacity_estimate->'decision'->>'decision'='allow'
         AND w.capacity_estimate->'decision'->>'evidenceHash'=w.capacity_estimate->>'evidenceHash'
         AND w.capacity_estimate->'decision'->'targetRows'=w.capacity_estimate->'targetRows'
-        AND (w.capacity_estimate->>'targetRows')::bigint>cap.admitted_count
-        AND (w.capacity_estimate->'decision'->>'expiresAt')::timestamptz>clock_timestamp()))
+        AND (w.capacity_estimate->>'targetRows')::bigint>cap.admitted_count))
       AND w.enabled AND NOT w.paused AND NOT w.disk_paused AND NOT w.capacity_pending
       AND w.received_events=w.applied_events AND NOT EXISTS(SELECT FROM external_full_events WHERE applied_at IS NULL)
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->>'snapshotId'=$1::uuid::text
@@ -65,8 +65,9 @@ async function auditedReplayCoverage(tx:PoolClient,snapshot:Snapshot) {
       AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number<1)
       AND NOT EXISTS(SELECT FROM external_full_stage WHERE snapshot_id=$1 AND row_number>$2)`,
     [snapshot.id,snapshot.rows,snapshot.sha256,snapshot.target]);
-  if(!proof)throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
-  return {basis:'audited-delta' as const,rows:snapshot.rows,...proof};
+  if(!proof||(!staging&&!proof.fresh))throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
+  return {basis:'audited-delta' as const,rows:snapshot.rows,reservationId:proof.reservationId,
+    highWater:proof.highWater,...(staging?{fresh:proof.fresh}:{})};
 }
 
 export async function requireAdmissionReplayMigration(db:Database) {
@@ -376,7 +377,9 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
     plan.account?.product!==plan.coverage.accountProduct||
     !replayQuotaAvailable(plan,accountAt,ids.length*3,plan.coverage.quotaBasis==='account-holder-business-no-daily-limit'&&
       plan.coverage.reference==='INV-1228'))return false;
-  const proof=await auditedReplayCoverage(tx,snapshot);
+  const proof=await auditedReplayCoverage(tx,snapshot,true);
+  // A decision can expire between the host check and taking the admission lock.
+  if(!proof.fresh)return false;
   if(proof.highWater!==csv.highWater||proof.reservationId!==csv.reservationId)throw new FullSyncError('SYNC_REPLAY_AUDIT_REQUIRED');
   const inserted=await tx.query(`INSERT INTO external_full_admission_replay_items(replay_id,event_id,source,external_id)
     SELECT $1,e.event_id,e.source,e.external_id FROM external_full_events e WHERE e.event_id=ANY($2::numeric[])`,[planId,ids]);
