@@ -21,8 +21,11 @@ export const releasedThroughSql=`(SELECT response->>'releasedThrough' FROM exter
 // every chunk is archived. A continuation or a partial page cannot authorize
 // publication even when the currently visible rows look unambiguous.
 export function completedInputSql(alias:'w'|'sync') {
+ // The event key is non-null. Read the ledger tail once in this statement's
+ // snapshot, including any partially archived page, rather than scanning for
+ // an event beyond the cursor on every first listing.
  return `(${alias}.receive_cursor IS NOT NULL AND ${alias}.next_delta_at>clock_timestamp()
-  AND NOT EXISTS(SELECT FROM external_full_events partial WHERE partial.event_id>${alias}.receive_cursor)
+  AND coalesce((SELECT event_id FROM external_full_events ORDER BY event_id DESC LIMIT 1)<=${alias}.receive_cursor,true)
   AND EXISTS(SELECT FROM external_full_delta_policy p WHERE p.id=1 AND p.phase='delta'
     AND NOT p.cursor_invalid AND NOT p.recovery_pending_receive AND p.last_terminal_cursor=${alias}.receive_cursor))`;
 }
