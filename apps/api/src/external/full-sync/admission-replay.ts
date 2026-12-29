@@ -591,17 +591,42 @@ export async function reviewArchivedAlias(tx:PoolClient,planId:string,snapshotId
 
 /** A replay can borrow a Che168 new-car turn, never a withdrawal or price turn. */
 export async function readAuditedReplayJobs(tx:PoolClient,limit:number) {
+  // Check the whole active plan once, including previously reviewed items.
+  // Only the current slice may drive work/member lookups. Keep those probes
+  // correlated even when the planner expects many unrelated detail jobs.
   return (await tx.query<import('./detail-lanes.js').DetailCandidate>(`
+    WITH eligible_replay AS MATERIALIZED (
+      SELECT r.id FROM external_full_admission_replays r
+      WHERE r.state IN ('pending','scheduled') AND (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit})
+        AND (SELECT 1 FROM external_full_admission_replay_items x
+          LEFT JOIN LATERAL (
+            SELECT d.last_error_code FROM external_full_work d
+            WHERE (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
+              AND d.generation=x.detail_generation AND d.last_error_code=$1
+            LIMIT 1
+          ) d ON true
+          WHERE x.replay_id=r.id AND (${replayFailureSql('x')} OR d.last_error_code=$1)
+          LIMIT 1) IS NULL
+    ), scheduled AS MATERIALIZED (
+      SELECT i.replay_id,i.event_id,i.source,i.external_id,i.detail_generation
+      FROM external_full_admission_replay_items i
+      WHERE i.replay_id=(SELECT id FROM eligible_replay) AND i.state='scheduled'
+      ORDER BY i.event_id LIMIT ${ADMISSION_REPLAY_BATCH+1}
+    )
     SELECT w.source,w.external_id,w.generation::text,w.locales,w.priority,i.replay_id,m.desired_generation::text
-    FROM external_full_admission_replays r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
-    JOIN external_full_work w ON (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail') AND w.generation=i.detail_generation
-    JOIN external_full_members m ON (m.source,m.external_id)=(w.source,w.external_id) AND m.desired_generation=w.generation
-    WHERE r.state IN ('pending','scheduled') AND (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit}) AND i.state='scheduled'
-      AND w.attempts<5 AND w.due_at<=statement_timestamp() AND w.last_error_code IS DISTINCT FROM $1
-      AND NOT EXISTS(SELECT FROM external_full_admission_replay_items x
-        LEFT JOIN external_full_work d ON (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
-          AND d.generation=x.detail_generation
-        WHERE x.replay_id=r.id AND (${replayFailureSql('x')} OR d.last_error_code=$1))
+    FROM scheduled i
+    JOIN LATERAL (
+      SELECT w.source,w.external_id,w.generation,w.locales,w.priority FROM external_full_work w
+      WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail') AND w.generation=i.detail_generation
+        AND w.attempts<5 AND w.due_at<=statement_timestamp() AND w.last_error_code IS DISTINCT FROM $1
+      LIMIT 1
+    ) w ON true
+    JOIN LATERAL (
+      SELECT m.desired_generation FROM external_full_members m
+      WHERE (m.source,m.external_id)=(w.source,w.external_id) AND m.desired_generation=w.generation
+      LIMIT 1
+    ) m ON true
+    WHERE (SELECT count(*) FROM scheduled)<=${ADMISSION_REPLAY_BATCH}
     ORDER BY i.event_id LIMIT $2`,[unconfirmed,limit])).rows;
 }
 
