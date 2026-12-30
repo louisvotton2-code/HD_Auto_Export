@@ -71,11 +71,13 @@ function isolated(item:'i'|'x'){
         THEN ${pinnedEvidence(item,receipt,'3')}
       WHEN ${item}.state='unresolved_not_found' AND ${receipt}->>'reason'='confirmedNotFound'
         THEN ${count} BETWEEN 0 AND 2 AND ${pinnedEvidence(item,receipt,count)}
+          AND (SELECT count(*) FROM external_source_document_refs ref WHERE ref.kind='audit'
+            AND ref.reference='full-alias:'||r.id||':'||${item}.event_id)=${count}
           AND ${receipt}->>'locale' IN ('zh','en','ru')
           AND ${receipt}->>'requestIdsHash' ~ '^[a-f0-9]{64}$'
           AND NOT EXISTS(SELECT FROM external_source_document_refs ref JOIN external_source_documents d ON d.id=ref.document_id
             WHERE ref.kind='audit' AND ref.reference='full-alias:'||r.id||':'||${item}.event_id
-              AND (d.locale=${receipt}->>'locale' OR d.response_hash=${receipt}->>'responseHash'))
+              AND (d.locale=${receipt}->>'locale' OR ${receipt}->>'responseHash' IN (d.hash,d.response_hash)))
           AND EXISTS(SELECT FROM external_source_blob_refs b WHERE b.kind='audit'
             AND b.reference='full-alias:'||r.id||':'||${item}.event_id AND b.hash=${receipt}->>'responseHash')
       ELSE false END) IS TRUE`;
