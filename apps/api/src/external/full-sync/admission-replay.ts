@@ -25,21 +25,30 @@ function recoverySlot(plan:'r'|'plan',item:'i'|'x'|'item',historical:string){
     AND ${plan}.coverage->>'reference'='INV-1228' AND NOT (${plan}.coverage ? 'supplementSource')
     AND ${item}.event_id::text=${plan}.coverage->'sequence'->>(CASE WHEN ${historical} THEN 175 ELSE 183 END))`;
 }
-// Keep unresolved_unverified in the original item ledger. Only an exact
-// review receipt backed by three pinned documents can release this blocker.
+// A receipt never changes the original failure state. Its source, generation,
+// signed plan and audit pins must still match when deciding to advance.
+function reviewReceipt(item:'i'|'x'){
+  return `(r.coverage->'aliasReview'->${item}.event_id::text)`;
+}
+function pinnedEvidence(item:'i'|'x',receipt:string,count:string){
+  const owner=`'full-alias:'||r.id||':'||${item}.event_id`;
+  return `(jsonb_array_length(CASE WHEN jsonb_typeof(${receipt}->'documents')='array'
+      THEN ${receipt}->'documents' ELSE '[]'::jsonb END)=${count}
+    AND (SELECT count(DISTINCT d.locale) FROM external_source_document_refs ref
+      JOIN external_source_documents d ON d.id=ref.document_id
+      WHERE ref.kind='audit' AND ref.reference=${owner}
+        AND ${receipt}->'documents' ? d.id::text AND d.kind='detail' AND d.provider='chinacarapi'
+        AND (d.source,d.external_id)=(${item}.source,${item}.external_id) AND d.locale IN ('zh','en','ru')
+        AND (SELECT count(*) FROM external_source_blob_refs b WHERE b.kind='audit' AND b.reference=ref.reference
+          AND b.hash IN (d.hash,d.response_hash))=2)=${count})`;
+}
 function aliasReviewed(item:'i'|'x') {
-  const receipt=`(r.coverage->'aliasReview'->${item}.event_id::text)`;
+  const receipt=reviewReceipt(item);
   return `(${item}.state='unresolved_unverified' AND r.target_rows IS NULL
     AND r.coverage->>'reference'='INV-1228' AND (${receipt}->>'reason'='alsoListedOn'
       OR (${receipt}->>'reason'='unsupportedAlsoListedOn' AND ${receipt}->'historical' IN ('true'::jsonb,'false'::jsonb)
         AND ${recoverySlot('r',item,`${receipt}->'historical'='true'::jsonb`)}
-        AND (SELECT count(DISTINCT d.locale) FROM external_source_document_refs ref
-          JOIN external_source_documents d ON d.id=ref.document_id
-          WHERE ref.kind='audit' AND ref.reference='full-alias:'||r.id||':'||${item}.event_id
-            AND ${receipt}->'documents' ? d.id::text AND d.kind='detail' AND d.provider='chinacarapi'
-            AND (d.source,d.external_id)=(${item}.source,${item}.external_id) AND d.locale IN ('zh','en','ru')
-            AND (SELECT count(*) FROM external_source_blob_refs b WHERE b.kind='audit' AND b.reference=ref.reference
-              AND b.hash IN (d.hash,d.response_hash))=2)=3))
+        AND ${pinnedEvidence(item,receipt,'3')}))
     AND ${receipt}->>'requestHash'=r.request_hash AND ${receipt}->>'source'=${item}.source
     AND ${receipt}->>'externalId'=${item}.external_id AND ${receipt}->>'generation'=${item}.detail_generation::text
     AND ${item}.placeholder_created AND ${item}.processed_at IS NOT NULL
@@ -47,8 +56,33 @@ function aliasReviewed(item:'i'|'x') {
       WHERE p.kind='audit' AND p.reference='full-alias:'||r.id||':'||${item}.event_id
         AND ${receipt}->'documents' ? p.document_id::text)=3) IS TRUE`;
 }
-export const replayFailureSql=(item:'i'|'x')=>`(${item}.state IN ('unresolved_not_found','retry_limit','unresolved_no_work')
-  OR (${item}.state='unresolved_unverified' AND NOT (${aliasReviewed(item)})))`;
+function isolated(item:'i'|'x'){
+  const receipt=reviewReceipt(item);
+  const count=`(CASE WHEN jsonb_typeof(${receipt}->'documents')='array'
+    THEN jsonb_array_length(${receipt}->'documents') ELSE -1 END)`;
+  return `(r.target_rows IS NULL AND r.coverage->>'reference'='INV-1228'
+    AND r.coverage->'sequence' ? ${item}.event_id::text
+    AND coalesce(r.coverage->>'supplementSource','che168')=${item}.source
+    AND ${item}.placeholder_created AND ${item}.detail_generation=1 AND ${item}.processed_at IS NOT NULL
+    AND ${receipt}->>'requestHash'=r.request_hash AND ${receipt}->>'source'=${item}.source
+    AND ${receipt}->>'externalId'=${item}.external_id AND ${receipt}->>'generation'=${item}.detail_generation::text
+    AND ${receipt}->'historical'='false'::jsonb
+    AND CASE WHEN ${item}.state='unresolved_unverified' AND ${receipt}->>'reason'='documentConflict'
+        THEN ${pinnedEvidence(item,receipt,'3')}
+      WHEN ${item}.state='unresolved_not_found' AND ${receipt}->>'reason'='confirmedNotFound'
+        THEN ${count} BETWEEN 0 AND 2 AND ${pinnedEvidence(item,receipt,count)}
+          AND ${receipt}->>'locale' IN ('zh','en','ru')
+          AND ${receipt}->>'requestIdsHash' ~ '^[a-f0-9]{64}$'
+          AND NOT EXISTS(SELECT FROM external_source_document_refs ref JOIN external_source_documents d ON d.id=ref.document_id
+            WHERE ref.kind='audit' AND ref.reference='full-alias:'||r.id||':'||${item}.event_id
+              AND (d.locale=${receipt}->>'locale' OR d.response_hash=${receipt}->>'responseHash'))
+          AND EXISTS(SELECT FROM external_source_blob_refs b WHERE b.kind='audit'
+            AND b.reference='full-alias:'||r.id||':'||${item}.event_id AND b.hash=${receipt}->>'responseHash')
+      ELSE false END) IS TRUE`;
+}
+export const replayFailureSql=(item:'i'|'x')=>`(${item}.state IN ('retry_limit','unresolved_no_work')
+  OR (${item}.state IN ('unresolved_unverified','unresolved_not_found')
+    AND NOT (${aliasReviewed(item)} OR ${isolated(item)})))`;
 // Absent on the original, single-use Che168 two-window approval.
 export const supplementSourceSchema=z.enum(['che168','dongchedi']).optional();
 export const AdmissionReplayRequest=z.strictObject({
@@ -294,12 +328,57 @@ export async function exactReplayCsvCoverage(tx:PoolClient,snapshot:Snapshot) {
   return {rows:rows.rows,admitted:rows.admitted,withdrawn:rows.withdrawn,eligibleMissing:rows.missing};
 }
 
+// Completion is also the precondition for a separately approved supplement.
+// Rebuild the original grant from its recorded fields; neither a terminal
+// label nor aggregate counts prove that the same event sequence was closed.
+export async function replayComplete(tx:PoolClient,id:string){
+  const {rows:[plan]}=await tx.query(`SELECT r.id,r.coverage,r.request_hash,r.snapshot_id,r.csv_sha256,r.capacity_receipt,
+    (SELECT jsonb_agg(i.event_id::text ORDER BY i.event_id) FROM external_full_admission_replay_items i
+      WHERE i.replay_id=r.id) AS processed,
+    NOT EXISTS(SELECT FROM external_full_admission_replay_items i
+      LEFT JOIN LATERAL (SELECT source,external_id,error_code,was_public,public_outcome,applied_at,source_type,operation
+        FROM external_full_events e WHERE e.event_id=i.event_id LIMIT 1) e ON true
+      WHERE i.replay_id=r.id AND (i.processed_at IS NULL OR i.state IN ('pending','scheduled')
+        OR (i.source,i.external_id) IS DISTINCT FROM (e.source,e.external_id)
+        OR i.source IS DISTINCT FROM coalesce(r.coverage->>'supplementSource','che168')
+        OR e.error_code IS DISTINCT FROM $3 OR e.was_public IS DISTINCT FROM false
+        OR e.public_outcome IS DISTINCT FROM 'not_public' OR e.applied_at IS NULL
+        OR e.source_type IS DISTINCT FROM 'new' OR e.operation IS DISTINCT FROM 'upsert'
+        OR CASE i.state
+          WHEN 'verified_active' THEN NOT EXISTS(SELECT FROM external_formal_admissions a
+            JOIN external_full_members m USING(source,external_id)
+            WHERE (a.source,a.external_id)=(i.source,i.external_id) AND m.applied_generation>=i.detail_generation
+              AND m.last_detail_at IS NOT NULL)
+          WHEN 'already_admitted' THEN NOT EXISTS(SELECT FROM external_formal_admissions a
+            WHERE (a.source,a.external_id)=(i.source,i.external_id))
+          WHEN 'verified_withdrawn' THEN NOT EXISTS(SELECT FROM external_ingestion_identity_state t
+            WHERE t.provider='chinacarapi' AND (t.source,t.external_id)=(i.source,i.external_id)
+              AND (t.business_order>i.event_id OR t.business_order=i.event_id AND t.withdrawn))
+          WHEN 'superseded' THEN NOT EXISTS(SELECT FROM external_full_events newer
+            WHERE (newer.source,newer.external_id)=(i.source,i.external_id) AND newer.event_id>i.event_id)
+          ELSE false END
+        OR ${replayFailureSql('i')}
+        OR EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
+          AND (w.generation=i.detail_generation OR w.last_error_code=$2)))) AS settled
+    FROM external_full_admission_replays r WHERE r.id=$1 AND r.target_rows IS NULL
+      AND r.state IN ('scheduled','finished') AND r.coverage->>'reference'='INV-1228'`,[id,unconfirmed,FORMAL_LISTING_LIMIT_CODE]);
+  if(!plan?.settled)return false;
+  const {sequence,cursor,deltaOnly,admitted,priorLimit,supplementSource}=plan.coverage;
+  const request=AdmissionReplayRequest.safeParse({id:plan.id,snapshotId:plan.snapshot_id,csvSha256:plan.csv_sha256,
+    capacityReceipt:plan.capacity_receipt,expectedAdmitted:admitted,expectedLimit:priorLimit,targetRows:null,
+    ...(supplementSource?{supplementSource}:{}),eventIds:sequence});
+  return request.success&&cursor===deltaOnly&&cursor===sequence.length&&plan.processed?.length===cursor&&
+    sequence.every((event:string,index:number)=>plan.processed[index]===event)&&
+    jsonHash({...request.data,eventIds:sequence.slice().sort()})===plan.request_hash;
+}
+
 async function replayStatusInTransaction(tx:PoolClient,id:string) {
   const result=await tx.query(`WITH current AS MATERIALIZED (
     SELECT id FROM external_full_snapshots WHERE state<>'failed' ORDER BY created_at DESC,id DESC LIMIT 1
   ), item_status AS (
     SELECT i.replay_id,CASE
       WHEN ${aliasReviewed('i')} THEN 'alias_review'
+      WHEN ${isolated('i')} THEN CASE WHEN i.state='unresolved_not_found' THEN 'confirmed_not_found' ELSE 'isolated_conflict' END
       WHEN i.state<>'scheduled' THEN i.state
       WHEN (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit}) AND w.last_error_code='SYNC_REPLAY_SEND_UNCONFIRMED' THEN 'send_unconfirmed'
       WHEN current.id IS DISTINCT FROM r.snapshot_id
@@ -329,6 +408,7 @@ async function replayStatusInTransaction(tx:PoolClient,id:string) {
     FROM external_full_admission_replays r WHERE r.id=$1`,[id]);
   if(!result.rows[0])throw new FullSyncError('SYNC_REPLAY_NOT_FOUND');
   const status=result.rows[0];
+  status.complete=status.state==='finished'&&status.targetRows===null&&await replayComplete(tx,id);
   if((status.targetRows===null||status.targetRows===auditedReplayLimit)&&status.state==='pending'){
     const unqueued=status.coverage.deltaOnly-status.coverage.cursor;
     if(unqueued>0)status.items.pending=(status.items.pending??0)+unqueued;
@@ -455,6 +535,15 @@ export async function prepareAdmissionReplay(db:Database,actor:Actor,request:Adm
     const admission=(await tx.query<AdmissionState>(`${admissionStateSql} FOR UPDATE`)).rows[0]!;
     if((await tx.query("SELECT 1 FROM external_full_admission_replays WHERE state IN ('pending','scheduled')")).rowCount)
       throw new FullSyncError('SYNC_REPLAY_PLAN_PENDING');
+    if(input.supplementSource){
+      const {rows:previous}=await tx.query(`SELECT id,state,NOT (coverage ? 'supplementSource') AS original FROM external_full_admission_replays
+        WHERE target_rows IS NULL AND coverage->>'reference'='INV-1228' LIMIT 65`);
+      if(previous.length>64)throw new FullSyncError('SYNC_REPLAY_CONFLICT');
+      if((await tx.query(`SELECT ${supplierChangeHoldSql} AS held`)).rows[0].held&&
+         previous.filter(plan=>plan.original).length!==1)throw new FullSyncError('SYNC_REPLAY_PLAN_PENDING');
+      for(const plan of previous)if(plan.state!=='finished'||!await replayComplete(tx,plan.id))
+        throw new FullSyncError('SYNC_REPLAY_PLAN_PENDING');
+    }
     const basis=await replayBasis(tx,input,admission);
     if(input.targetRows===null||input.targetRows===auditedReplayLimit){
       requireAuditedApproval(state,approval,input.eventIds.length*3,input.supplementSource);
@@ -529,8 +618,16 @@ export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,pl
 
 // Preserve the evidence separately from the queue, which is retired after
 // a decision. Neither the original request hash nor the approved IDs change.
-export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,refs:SourceDocumentReference[],documents:SourceDocument[],historical:boolean,unsupported=false){
-  if(refs.length!==3||new Set(refs.map(ref=>ref.id)).size!==3||new Set(refs.map(ref=>ref.responseHash)).size!==3||
+type ReviewEvidence='alsoListedOn'|'unsupportedAlsoListedOn'|'documentConflict'|
+  {locale:string;responseHash:string;requested:string[]};
+export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,refs:SourceDocumentReference[],documents:SourceDocument[],historical:boolean,evidence:ReviewEvidence='alsoListedOn'){
+  const missing=typeof evidence==='object'?evidence:undefined;
+  const unsupported=evidence==='unsupportedAlsoListedOn';
+  const reason=missing?'confirmedNotFound':evidence;
+  if((missing?refs.length>2:refs.length!==3)||documents.length!==refs.length||
+    new Set(refs.map(ref=>ref.id)).size!==refs.length||new Set(refs.map(ref=>ref.responseHash)).size!==refs.length||
+    new Set(documents.map(doc=>doc.locale)).size!==refs.length||
+    documents.some(doc=>!['zh','en','ru'].includes(doc.locale)||doc.locale===missing?.locale)||
     refs.some(ref=>!ref.responseHash))return false;
   const {rows:[item]}=await tx.query(`SELECT i.source,i.external_id,i.detail_generation::text AS generation,r.request_hash
     FROM external_full_admission_replays r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
@@ -538,6 +635,13 @@ export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,
       AND i.detail_generation=1 AND i.processed_at IS NOT NULL AND r.target_rows IS NULL
       AND r.coverage->>'reference'='INV-1228' AND r.coverage->'sequence' ? i.event_id::text
       AND NOT (coalesce(r.coverage->'aliasReview','{}') ? i.event_id::text)
+      AND r.state IN ('pending','scheduled') AND coalesce(r.coverage->>'supplementSource','che168')=i.source
+      AND ($3='unresolved_unverified' OR EXISTS(SELECT FROM external_full_work d
+        WHERE (d.source,d.external_id,d.kind)=(i.source,i.external_id,'detail')
+          AND d.generation=i.detail_generation AND d.document_refs=$6::jsonb
+          AND cardinality(d.locales)=jsonb_array_length($6::jsonb)
+          AND d.locales @> $7::text[] AND d.attempts<5
+          AND CASE WHEN $8::boolean THEN d.last_error_code=$4 ELSE d.last_error_code IS DISTINCT FROM $4 END))
       AND (NOT $5::boolean OR (${recoverySlot('r','i',"i.state='unresolved_unverified'")}
         AND r.state='pending' AND r.coverage->>'cursor'='200'
         AND (i.state='unresolved_unverified' OR EXISTS(SELECT FROM external_full_work d
@@ -553,12 +657,13 @@ export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,
       AND ${supplierChangeHoldSql}
       AND EXISTS(SELECT FROM external_full_sync w WHERE w.id=1 AND w.enabled AND NOT w.paused
         AND NOT w.disk_paused AND NOT w.capacity_pending AND ${completedInputSql('w')})
-      AND NOT EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
-        AND w.last_error_code=$4)`,[planId,eventId,historical?'unresolved_unverified':'scheduled',unconfirmed,unsupported,JSON.stringify(refs)]);
+      AND ($8::boolean OR NOT EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
+        AND w.last_error_code=$4))`,[planId,eventId,historical?'unresolved_unverified':'scheduled',unconfirmed,unsupported,
+        JSON.stringify(refs),documents.map(doc=>doc.locale),!!missing]);
   if(!item)return false;
   const owner='full-alias:'+planId+':'+eventId;
   const {rows:docs}=await tx.query(`
-    SELECT d.id,d.hash AS document_hash,d.response_hash,d.last_observed_at,d.source_updated_at,b.hash,b.payload,b.raw_text,b.compressed,b.raw_exact
+    SELECT d.id,d.hash AS document_hash,d.response_hash,d.last_observed_at,d.source_updated_at,d.locale,b.hash,b.payload,b.raw_text,b.compressed,b.raw_exact
     FROM external_source_documents d JOIN external_source_responses r
       ON r.document_id=d.id AND r.response_hash=d.response_hash
     JOIN external_source_blobs b ON b.hash=r.response_hash AND b.raw_exact AND b.compressed IS NOT NULL
@@ -566,23 +671,39 @@ export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,
       AND d.last_observed_at=r.observed_at
       AND NOT EXISTS(SELECT FROM external_source_responses other WHERE other.document_id=d.id AND other.response_hash<>r.response_hash)`,
       [refs.map(ref=>ref.id),item.source,item.external_id]);
-  if(docs.length!==3)return false;
+  if(docs.length!==refs.length)return false;
   for(const d of docs){
     const index=refs.findIndex(ref=>ref.id===d.id&&ref.responseHash===d.response_hash);
-    if(index<0||jsonHash(documents[index]?.payload)!==d.document_hash)return false;
-    if(unsupported&&(Date.parse(refs[index]!.observedAt)!==d.last_observed_at.getTime()||
-       Date.parse(refs[index]!.sourceUpdatedAt??'')!==d.source_updated_at?.getTime()))return false;
+    if(index<0||documents[index]!.locale!==d.locale||jsonHash(documents[index]?.payload)!==d.document_hash)return false;
+    const payload=documents[index]!.payload as {source?:string;id?:string};
+    if(payload?.source!==item.source||payload.id!==item.external_id)return false;
+    if(reason!=='alsoListedOn'&&(Date.parse(refs[index]!.observedAt)!==d.last_observed_at.getTime()||
+       (refs[index]!.sourceUpdatedAt===null?d.source_updated_at!==null:
+        Date.parse(refs[index]!.sourceUpdatedAt!)!==d.source_updated_at?.getTime())))return false;
     const body=decodeSourceBlob(d).payload as {results?:unknown[];notFound?:string[]};
     if(!Array.isArray(body?.results)||!Array.isArray(body.notFound)||body.notFound.includes(item.external_id))return false;
     const matches=body.results.filter(value=>(value as {id?:string})?.id===item.external_id);
     if(matches.length!==1||jsonHash(matches[0])!==d.document_hash)return false;
+  }
+  if(missing){
+    if(historical||!['zh','en','ru'].includes(missing.locale)||refs.some(ref=>ref.responseHash===missing.responseHash))return false;
+    const {rows:[blob]}=await tx.query(`SELECT hash,payload,raw_text,compressed,raw_exact FROM external_source_blobs
+      WHERE hash=$1 AND raw_exact AND compressed IS NOT NULL`,[missing.responseHash]);
+    if(!blob)return false;
+    const body=decodeSourceBlob(blob).payload as {results:{source:string;id:string}[];notFound:string[]};
+    if(!Array.isArray(body?.results)||!Array.isArray(body.notFound)||!body.notFound.includes(item.external_id)||
+       body.results.some(row=>row.source!==item.source))return false;
+    const returned=[...body.results.map(row=>row.id),...body.notFound];
+    if(new Set(returned).size!==returned.length||returned.length!==missing.requested.length||
+       missing.requested.some(id=>!returned.includes(id)))return false;
+    await protectSourceBlob(tx,missing.responseHash,{kind:'audit',reference:owner});
   }
   for(const d of docs){
     await tx.query("INSERT INTO external_source_document_refs(document_id,kind,reference) VALUES($1,'audit',$2) ON CONFLICT DO NOTHING",[d.id,owner]);
     await protectSourceBlob(tx,d.document_hash,{kind:'audit',reference:owner});
     await protectSourceBlob(tx,d.response_hash,{kind:'audit',reference:owner});
   }
-  const receipt={reason:unsupported?'unsupportedAlsoListedOn':'alsoListedOn',source:item.source,externalId:item.external_id,generation:item.generation,
+  const receipt={reason,...(missing?{locale:missing.locale,responseHash:missing.responseHash,requestIdsHash:jsonHash(missing.requested)}:{}),source:item.source,externalId:item.external_id,generation:item.generation,
     requestHash:item.request_hash,historical,documents:docs.map(doc=>doc.id)};
   await tx.query(`UPDATE external_full_admission_replays SET coverage=jsonb_set(coverage,'{aliasReview}',
     coalesce(coverage->'aliasReview','{}'::jsonb)||jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1`,
@@ -637,7 +758,7 @@ export async function reviewArchivedAlias(tx:PoolClient,planId:string,snapshotId
     sourceUpdatedAt:row.source_updated_at?.toISOString()??null,responseHash:row.response_hash}));
   const docs=await loadSourceDocumentRefs(tx,refs);
   const result=checkFirstDocuments(docs,item.source,item.external_id,event.business_at,true,true).result;
-  if(!eligible&&result==='unsupported_link_review')await pinAliasReview(tx,planId,item.event_id,refs,docs,true,true);
+  if(!eligible&&result==='unsupported_link_review')await pinAliasReview(tx,planId,item.event_id,refs,docs,true,'unsupportedAlsoListedOn');
   else if(eligible&&result==='alias_review')await pinAliasReview(tx,planId,item.event_id,refs,docs,true);
 }
 

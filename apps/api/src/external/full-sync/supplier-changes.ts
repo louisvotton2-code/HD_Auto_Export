@@ -96,7 +96,7 @@ export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Sou
 // For a first listing, never bind an existing group or merge an older head.
 // Preserve the archived job if any language is missing or conflicts.
 export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
- docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'|'alias_review'|'unsupported_link_review'> {
+ docs:SourceDocument[],held:boolean,replayEvent?:string,reviewConflict=false):Promise<'defer'|'conflict'|'verified'|'alias_review'|'unsupported_link_review'|'document_conflict'> {
  const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean;event_id:string;source_type:string;
   document_refs:SourceDocumentReference[];payload_hash:string}>(`SELECT e.business_at,e.event_id::text,e.source_type,e.document_refs,e.payload_hash,
    ${completedInputSql('w')} AS ready FROM external_full_members member
@@ -121,6 +121,7 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
  if(!proof)return 'conflict';
  if(!proof.ready)return 'defer';
  const verdict=checkFirstDocuments(docs,source,id,proof.business_at,held&&proof.source_type==='new',replayEvent!==undefined);
+ if(verdict.result==='conflict'&&reviewConflict&&held&&replayEvent!==undefined)return 'document_conflict';
  if(verdict.result!=='verified')return verdict.result;
  const price=verdict.price;
  // A fresh price or relist can supersede the first event while the hold is
