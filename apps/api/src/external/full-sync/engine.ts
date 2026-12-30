@@ -1140,9 +1140,9 @@ export class FullSyncWorker{
    attempt?.enter('first_eligibility');
    const gate=await firstPublicationAllowed(tx,job.source,job.external_id,String(current.generation),docs,this.newOnly,replay?.event_id);
    if(gate==='defer')return;
-   if(gate==='alias_review'){
+   if(gate==='alias_review'||gate==='unsupported_link_review'){
     if(replay){
-     if(!await pinAliasReview(tx,replay.replay_id,replay.event_id,current.document_refs,docs,false))
+     if(!await pinAliasReview(tx,replay.replay_id,replay.event_id,current.document_refs,docs,false,gate==='unsupported_link_review'))
       throw new FullSyncError('SYNC_REPLAY_STATUS_UNVERIFIED');
      await retireReplayDetail(tx,replay,job.source,job.external_id,String(current.generation),'unresolved_unverified');
     }else{
@@ -1223,6 +1223,9 @@ export class FullSyncWorker{
     await retireReplayDetail(tx,replay,job.source,job.external_id,String(job.generation),'unresolved_not_found');
     return true;
    }
+   // This is a local evidence check. Keep the original work and its pins
+   // if the review cannot finish, including on a transaction timeout.
+   if(replay.preserveEvidence)return true;
    const attempts=await this.failWork(job.source,job.external_id,'detail',code,{tx,generation:String(job.generation)});
    if(attempts!==undefined&&attempts>=5){
     const state=code==='SYNC_DETAIL_NOT_FOUND'?'unresolved_not_found':code==='SYNC_REPLAY_STATUS_UNVERIFIED'?'unresolved_unverified':'retry_limit';
