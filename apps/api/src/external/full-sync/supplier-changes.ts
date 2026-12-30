@@ -96,7 +96,7 @@ export async function eligibleFirstEvent(tx:PoolClient,eventId:string,source:Sou
 // For a first listing, never bind an existing group or merge an older head.
 // Preserve the archived job if any language is missing or conflicts.
 export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:string,generation:string,
- docs:SourceDocument[],held:boolean,replayEvent?:string):Promise<'defer'|'conflict'|'verified'|'alias_review'> {
+ docs:SourceDocument[],held:boolean,replayEvent?:string,reviewConflict=false):Promise<'defer'|'conflict'|'verified'|'alias_review'|'unsupported_link_review'|'document_conflict'> {
  const {rows:[proof]}=await tx.query<{business_at:Date;ready:boolean;event_id:string;source_type:string;
   document_refs:SourceDocumentReference[];payload_hash:string}>(`SELECT e.business_at,e.event_id::text,e.source_type,e.document_refs,e.payload_hash,
    ${completedInputSql('w')} AS ready FROM external_full_members member
@@ -121,6 +121,7 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
  if(!proof)return 'conflict';
  if(!proof.ready)return 'defer';
  const verdict=checkFirstDocuments(docs,source,id,proof.business_at,held&&proof.source_type==='new',replayEvent!==undefined);
+ if(verdict.result==='conflict'&&reviewConflict&&held&&replayEvent!==undefined)return 'document_conflict';
  if(verdict.result!=='verified')return verdict.result;
  const price=verdict.price;
  // A fresh price or relist can supersede the first event while the hold is
@@ -140,7 +141,7 @@ export async function firstPublicationAllowed(tx:PoolClient,source:Source,id:str
 
 // The alias exception is a review outcome, never permission to publish.
 export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:string,businessAt:Date,
- held:boolean,replay:boolean):{result:'verified'|'conflict'|'alias_review';price?:bigint|null} {
+ held:boolean,replay:boolean):{result:'verified'|'conflict'|'alias_review'|'unsupported_link_review';price?:bigint|null} {
  const conflict={result:'conflict'} as const;
  if(docs.length!==3||new Set(docs.map(doc=>doc.locale)).size!==3)return conflict;
  // Only a never-admitted denial may be retired without a public write. The
@@ -151,6 +152,7 @@ export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:strin
  });
  let price:bigint|null=null,updatedAt:string|null=null;
  let aliases:string|undefined;
+ let unsupported=false;
  for(const doc of docs){
   const payload=doc.payload as Record<string,unknown>;
   if(doc.kind!=='detail'||!['zh','en','ru'].includes(doc.locale)||doc.identity.provider!=='chinacarapi'||doc.identity.source!==source||
@@ -160,6 +162,15 @@ export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:strin
   if(!Array.isArray(links)||links.length>500)return conflict;
   const keys=new Set<string>();
   for(const link of links){
+   // This is evidence for isolation only. Never interpret the unsupported
+   // link as an identity or drop it to make a listing eligible.
+   if(held&&replay&&!removed&&links.length===1&&link&&typeof link==='object'&&!Array.isArray(link)&&
+      typeof link.source==='string'&&link.source.trim()&&!['che168','dongchedi'].includes(link.source)&&
+      typeof link.id==='string'&&link.id.trim()&&!/^\d+$/.test(link.id)){
+    unsupported=true;
+    keys.add('unsupported:'+jsonHash(link));
+    continue;
+   }
    if(!link||typeof link!=='object'||Array.isArray(link)||!['che168','dongchedi'].includes(link.source)||
      link.source===source||typeof link.id!=='string'||!/^\d{1,100}$/.test(link.id))return conflict;
    keys.add(link.source+':'+link.id);
@@ -174,6 +185,7 @@ export function checkFirstDocuments(docs:SourceDocument[],source:Source,id:strin
     price!==null&&price!==amount||updatedAt!==null&&updatedAt!==stamp)return conflict;
   price=amount;updatedAt=stamp;
  }
+ if(unsupported)return {result:'unsupported_link_review'};
  if(aliases)return held&&!removed?{result:'alias_review'}:conflict;
  return {result:'verified',price};
 }
