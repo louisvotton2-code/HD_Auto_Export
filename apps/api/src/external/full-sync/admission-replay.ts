@@ -49,15 +49,20 @@ function reviewReceipt(item:'i'|'x'){
 }
 function pinnedEvidence(item:'i'|'x',receipt:string,count:string){
   const owner=`'full-alias:'||r.id||':'||${item}.event_id`;
+  // (hash, kind, reference) is unique. Two distinct matching hashes are
+  // exactly the old count of two, with one owner lookup per receipt.
   return `(jsonb_array_length(CASE WHEN jsonb_typeof(${receipt}->'documents')='array'
       THEN ${receipt}->'documents' ELSE '[]'::jsonb END)=${count}
-    AND (SELECT count(DISTINCT d.locale) FROM external_source_document_refs ref
+    AND (WITH pins AS MATERIALIZED (
+        SELECT array_agg(b.hash) AS hashes FROM external_source_blob_refs b
+        WHERE b.kind='audit' AND b.reference=${owner}
+      ) SELECT count(DISTINCT d.locale) FROM external_source_document_refs ref
       JOIN external_source_documents d ON d.id=ref.document_id
+      CROSS JOIN pins
       WHERE ref.kind='audit' AND ref.reference=${owner}
         AND ${receipt}->'documents' ? d.id::text AND d.kind='detail' AND d.provider='chinacarapi'
         AND (d.source,d.external_id)=(${item}.source,${item}.external_id) AND d.locale IN ('zh','en','ru')
-        AND (SELECT count(*) FROM external_source_blob_refs b WHERE b.kind='audit' AND b.reference=ref.reference
-          AND b.hash IN (d.hash,d.response_hash))=2)=${count})`;
+        AND d.hash<>d.response_hash AND d.hash=ANY(pins.hashes) AND d.response_hash=ANY(pins.hashes))=${count})`;
 }
 function aliasReviewed(item:'i'|'x') {
   const receipt=reviewReceipt(item);
@@ -103,15 +108,18 @@ const replayFailureSql=(item:'i'|'x')=>`(${item}.state IN ('retry_limit','unreso
   OR (${item}.state IN ('unresolved_unverified','unresolved_not_found')
     AND NOT (${aliasReviewed(item)} OR ${isolated(item)})))`;
 // A later job must never hide an earlier failure or an uncertain send.
-// Probe work by the original identity and generation, across the entire grant.
+// A null generation cannot match a work row. Keep every other generation,
+// including terminal items, and visit work keys in primary-key order.
 function blockedReplay(code:string){
-  return `EXISTS(SELECT FROM replay_rows x
-    LEFT JOIN LATERAL (
-      SELECT d.last_error_code FROM external_full_work d
+  return `(EXISTS(SELECT FROM replay_rows x WHERE x.replay_id=r.id AND ${replayFailureSql('x')})
+    OR EXISTS(SELECT FROM (
+      SELECT source,external_id,detail_generation FROM replay_rows
+      WHERE replay_id=r.id AND detail_generation IS NOT NULL ORDER BY source,external_id
+    ) x JOIN LATERAL (
+      SELECT 1 FROM external_full_work d
       WHERE (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
         AND d.generation=x.detail_generation AND d.last_error_code=${code} LIMIT 1
-    ) d ON true
-    WHERE x.replay_id=r.id AND (${replayFailureSql('x')} OR d.last_error_code=${code}))`;
+    ) d ON true))`;
 }
 export async function replayBlocked(tx:PoolClient,id:string){
   // An unfinished slice already prevents staging. Only inspect all receipts
