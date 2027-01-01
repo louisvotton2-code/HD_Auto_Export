@@ -37,6 +37,10 @@ const workRef=(source:string,id:string,kind:string)=>`full:${source}:${id}:${kin
 const errorCode=(error:unknown)=>error instanceof FullSyncError?error.code:'SYNC_OPERATION_FAILED';
 const capacityMeasurementMaxAgeMs=30_000;
 const detailMaterializationBudgetMs=5_000;
+// A held replay checks the entire grant, unlike the ordinary bounded page.
+// Use the operator read limits in this one transaction. Never hold the
+// admission lock while waiting for a proof or change pool defaults.
+const heldReplayReadLimits="SET TRANSACTION READ ONLY; SET LOCAL lock_timeout='200ms'; SET LOCAL statement_timeout='2s'; SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL jit=off";
 const detailMaterializationTimeout='SYNC_DETAIL_SQL_TIMEOUT';
 const readyPriceBatchMinimum=16;
 const detailLocales=['zh','en','ru'] as const;
@@ -809,16 +813,21 @@ export class FullSyncWorker{
   }
  }
  private async reservedDetailBatch(lane:ReservedDetailLane,turn:number,remaining:number){
+  let replayReadMs=0;
   if(lane==='new'&&turn%16===3){
+   const started=performance.now();
    try{
     const jobs=await this.db.transaction(async tx=>{
-     await tx.query("SET LOCAL statement_timeout='250ms'");
+     await tx.query(this.newOnly?heldReplayReadLimits:"SET LOCAL statement_timeout='250ms'");
      return this.measureRead('replay_selector',()=>readAuditedReplayJobs(tx,Math.min(detailLaneBatchSize,remaining)));
     });
-    if(jobs.length)return {jobs,advance:()=>{}};
+    if(jobs.length)return {jobs,advance:()=>{},replayReadMs:this.newOnly?performance.now()-started:0};
    }catch(error){
-    if(classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
+    const heldLockTimeout=this.newOnly&&error instanceof Error&&'code' in error&&error.code==='55P03';
+    if(!heldLockTimeout&&classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
    }
+   if(this.newOnly)replayReadMs=performance.now()-started;
+   if(replayReadMs>=detailMaterializationBudgetMs)return;
   }
   const che168First=lane==='maintenance'?Math.floor(turn/8)%2!==0:Math.floor(turn/4)%2===0;
   // On the additional turns Che168 retains first choice. Only a proved empty
@@ -833,7 +842,7 @@ export class FullSyncWorker{
      return readReservedDetailPage(tx,lane,source,cursors[source],Math.min(detailLaneBatchSize,remaining),this.newOnly);
     });
     const advance=()=>{if(page.next)cursors[source]=page.next;else delete cursors[source];};
-    if(page.jobs.length)return {jobs:page.jobs,advance};
+    if(page.jobs.length)return {jobs:page.jobs,advance,replayReadMs};
     advance();
    }catch(error){
     if(classifyCapacityFailure(error).code!=='SQL_STATEMENT_CANCELLED')throw error;
@@ -915,6 +924,10 @@ export class FullSyncWorker{
   const lane=useLanes&&!priceTurn&&(maintenanceTurn?'maintenance':priorityTurn?undefined:'new');
   const reserved=lane?await this.reservedDetailBatch(lane,turn,remaining):undefined;
   if(this.newOnly&&!reserved)return 0;
+  // Charge the proof to this batch, including pool acquisition and commit.
+  // A late selection may not initiate a request with no budget left.
+  const materializationBudget=detailMaterializationBudgetMs-(reserved?.replayReadMs??0);
+  if(materializationBudget<=0)return 0;
   let candidates:DetailCandidate[];
   if(priceTurn)candidates=pressurePrices;
   else if(reserved)candidates=reserved.jobs;
@@ -1054,7 +1067,7 @@ export class FullSyncWorker{
   }
   // Archived responses survive the tick. Check the elapsed budget only between
   // vehicle transactions; a transaction already started can finish normally.
-  const materializationDeadline=performance.now()+detailMaterializationBudgetMs;
+  const materializationDeadline=performance.now()+materializationBudget;
   const reservedCount=reserved?jobs.length:0;
   // Borrow only archived prices and only in the remaining part of this budget.
   // The fetch loop has already finished, so these jobs cannot cause a request.
