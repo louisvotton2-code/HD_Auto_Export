@@ -20,15 +20,32 @@ export const maxAuditedReplayEvents=4527;
 export const unconfirmed='SYNC_REPLAY_SEND_UNCONFIRMED';
 // Restrict the recovery to the two approved positions in the held slice.
 // The sequence is zero-based and the receipt must match the original role.
-function recoverySlot(plan:'r'|'plan',item:'i'|'x'|'item',historical:string){
+function recoverySlot(plan:'r'|'plan',item:'i'|'x'|'item',historical:string,projected=false){
+  const sequence=projected?'r.sequence':`${plan}.coverage->'sequence'`;
+  const reference=projected?'r.reference':`${plan}.coverage->>'reference'`;
+  const supplement=projected?'r.supplemental':`(${plan}.coverage ? 'supplementSource')`;
   return `(${item}.source='che168' AND ${plan}.target_rows IS NULL
-    AND ${plan}.coverage->>'reference'='INV-1228' AND NOT (${plan}.coverage ? 'supplementSource')
-    AND ${item}.event_id::text=${plan}.coverage->'sequence'->>(CASE WHEN ${historical} THEN 175 ELSE 183 END))`;
+    AND ${reference}='INV-1228' AND NOT ${supplement}
+    AND ${item}.event_id::text=${sequence}->>(CASE WHEN ${historical} THEN 175 ELSE 183 END))`;
+}
+// Keep the proof in the statement's snapshot. Extract the large JSON fields
+// once per plan and one receipt per failed item, not once per pin or predicate.
+function replayLedger(scope:string){
+  return `replay_plan AS MATERIALIZED (
+    SELECT r.*,r.coverage->'aliasReview' AS reviews,r.coverage->'sequence' AS sequence,
+      r.coverage->>'reference' AS reference,r.coverage ? 'supplementSource' AS supplemental,
+      r.coverage->>'supplementSource' AS source_filter
+    FROM external_full_admission_replays r WHERE ${scope}
+  ), replay_rows AS MATERIALIZED (
+    SELECT i.*,CASE WHEN i.state IN ('unresolved_unverified','unresolved_not_found')
+      THEN r.reviews->i.event_id::text END AS receipt
+    FROM replay_plan r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
+  )`;
 }
 // A receipt never changes the original failure state. Its source, generation,
 // signed plan and audit pins must still match when deciding to advance.
 function reviewReceipt(item:'i'|'x'){
-  return `(r.coverage->'aliasReview'->${item}.event_id::text)`;
+  return `${item}.receipt`;
 }
 function pinnedEvidence(item:'i'|'x',receipt:string,count:string){
   const owner=`'full-alias:'||r.id||':'||${item}.event_id`;
@@ -45,9 +62,9 @@ function pinnedEvidence(item:'i'|'x',receipt:string,count:string){
 function aliasReviewed(item:'i'|'x') {
   const receipt=reviewReceipt(item);
   return `(${item}.state='unresolved_unverified' AND r.target_rows IS NULL
-    AND r.coverage->>'reference'='INV-1228' AND (${receipt}->>'reason'='alsoListedOn'
+    AND r.reference='INV-1228' AND (${receipt}->>'reason'='alsoListedOn'
       OR (${receipt}->>'reason'='unsupportedAlsoListedOn' AND ${receipt}->'historical' IN ('true'::jsonb,'false'::jsonb)
-        AND ${recoverySlot('r',item,`${receipt}->'historical'='true'::jsonb`)}
+        AND ${recoverySlot('r',item,`${receipt}->'historical'='true'::jsonb`,true)}
         AND ${pinnedEvidence(item,receipt,'3')}))
     AND ${receipt}->>'requestHash'=r.request_hash AND ${receipt}->>'source'=${item}.source
     AND ${receipt}->>'externalId'=${item}.external_id AND ${receipt}->>'generation'=${item}.detail_generation::text
@@ -60,9 +77,9 @@ function isolated(item:'i'|'x'){
   const receipt=reviewReceipt(item);
   const count=`(CASE WHEN jsonb_typeof(${receipt}->'documents')='array'
     THEN jsonb_array_length(${receipt}->'documents') ELSE -1 END)`;
-  return `(r.target_rows IS NULL AND r.coverage->>'reference'='INV-1228'
-    AND r.coverage->'sequence' ? ${item}.event_id::text
-    AND coalesce(r.coverage->>'supplementSource','che168')=${item}.source
+  return `(r.target_rows IS NULL AND r.reference='INV-1228'
+    AND r.sequence ? ${item}.event_id::text
+    AND coalesce(r.source_filter,'che168')=${item}.source
     AND ${item}.placeholder_created AND ${item}.detail_generation=1 AND ${item}.processed_at IS NOT NULL
     AND ${receipt}->>'requestHash'=r.request_hash AND ${receipt}->>'source'=${item}.source
     AND ${receipt}->>'externalId'=${item}.external_id AND ${receipt}->>'generation'=${item}.detail_generation::text
@@ -82,9 +99,29 @@ function isolated(item:'i'|'x'){
             AND b.reference='full-alias:'||r.id||':'||${item}.event_id AND b.hash=${receipt}->>'responseHash')
       ELSE false END) IS TRUE`;
 }
-export const replayFailureSql=(item:'i'|'x')=>`(${item}.state IN ('retry_limit','unresolved_no_work')
+const replayFailureSql=(item:'i'|'x')=>`(${item}.state IN ('retry_limit','unresolved_no_work')
   OR (${item}.state IN ('unresolved_unverified','unresolved_not_found')
     AND NOT (${aliasReviewed(item)} OR ${isolated(item)})))`;
+// A later job must never hide an earlier failure or an uncertain send.
+// Probe work by the original identity and generation, across the entire grant.
+function blockedReplay(code:string){
+  return `EXISTS(SELECT FROM replay_rows x
+    LEFT JOIN LATERAL (
+      SELECT d.last_error_code FROM external_full_work d
+      WHERE (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
+        AND d.generation=x.detail_generation AND d.last_error_code=${code} LIMIT 1
+    ) d ON true
+    WHERE x.replay_id=r.id AND (${replayFailureSql('x')} OR d.last_error_code=${code}))`;
+}
+export async function replayBlocked(tx:PoolClient,id:string){
+  // An unfinished slice already prevents staging. Only inspect all receipts
+  // when a new slice could actually be admitted. The caller holds the lock.
+  const busy=await tx.query(`SELECT 1 FROM external_full_admission_replay_items
+    WHERE replay_id=$1 AND state IN ('pending','scheduled') LIMIT 1`,[id]);
+  if(busy.rowCount)return true;
+  return !!(await tx.query(`WITH ${replayLedger('r.id=$1')}
+    SELECT 1 FROM replay_plan r WHERE ${blockedReplay('$2')}`,[id,unconfirmed])).rowCount;
+}
 // Absent on the original, single-use Che168 two-window approval.
 export const supplementSourceSchema=z.enum(['che168','dongchedi']).optional();
 export const AdmissionReplayRequest=z.strictObject({
@@ -334,15 +371,16 @@ export async function exactReplayCsvCoverage(tx:PoolClient,snapshot:Snapshot) {
 // Rebuild the original grant from its recorded fields; neither a terminal
 // label nor aggregate counts prove that the same event sequence was closed.
 export async function replayComplete(tx:PoolClient,id:string){
-  const {rows:[plan]}=await tx.query(`SELECT r.id,r.coverage,r.request_hash,r.snapshot_id,r.csv_sha256,r.capacity_receipt,
-    (SELECT jsonb_agg(i.event_id::text ORDER BY i.event_id) FROM external_full_admission_replay_items i
+  const {rows:[plan]}=await tx.query(`WITH ${replayLedger('r.id=$1')}
+    SELECT r.id,r.coverage,r.request_hash,r.snapshot_id,r.csv_sha256,r.capacity_receipt,
+    (SELECT jsonb_agg(i.event_id::text ORDER BY i.event_id) FROM replay_rows i
       WHERE i.replay_id=r.id) AS processed,
-    NOT EXISTS(SELECT FROM external_full_admission_replay_items i
+    NOT EXISTS(SELECT FROM replay_rows i
       LEFT JOIN LATERAL (SELECT source,external_id,error_code,was_public,public_outcome,applied_at,source_type,operation
         FROM external_full_events e WHERE e.event_id=i.event_id LIMIT 1) e ON true
       WHERE i.replay_id=r.id AND (i.processed_at IS NULL OR i.state IN ('pending','scheduled')
         OR (i.source,i.external_id) IS DISTINCT FROM (e.source,e.external_id)
-        OR i.source IS DISTINCT FROM coalesce(r.coverage->>'supplementSource','che168')
+        OR i.source IS DISTINCT FROM coalesce(r.source_filter,'che168')
         OR e.error_code IS DISTINCT FROM $3 OR e.was_public IS DISTINCT FROM false
         OR e.public_outcome IS DISTINCT FROM 'not_public' OR e.applied_at IS NULL
         OR e.source_type IS DISTINCT FROM 'new' OR e.operation IS DISTINCT FROM 'upsert'
@@ -362,8 +400,8 @@ export async function replayComplete(tx:PoolClient,id:string){
         OR ${replayFailureSql('i')}
         OR EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
           AND (w.generation=i.detail_generation OR w.last_error_code=$2)))) AS settled
-    FROM external_full_admission_replays r WHERE r.id=$1 AND r.target_rows IS NULL
-      AND r.state IN ('scheduled','finished') AND r.coverage->>'reference'='INV-1228'`,[id,unconfirmed,FORMAL_LISTING_LIMIT_CODE]);
+    FROM replay_plan r WHERE r.target_rows IS NULL
+      AND r.state IN ('scheduled','finished') AND r.reference='INV-1228'`,[id,unconfirmed,FORMAL_LISTING_LIMIT_CODE]);
   if(!plan?.settled)return false;
   const {sequence,cursor,deltaOnly,admitted,priorLimit,supplementSource}=plan.coverage;
   const request=AdmissionReplayRequest.safeParse({id:plan.id,snapshotId:plan.snapshot_id,csvSha256:plan.csv_sha256,
@@ -375,7 +413,7 @@ export async function replayComplete(tx:PoolClient,id:string){
 }
 
 async function replayStatusInTransaction(tx:PoolClient,id:string) {
-  const result=await tx.query(`WITH current AS MATERIALIZED (
+  const result=await tx.query(`WITH ${replayLedger('r.id=$1')}, current AS MATERIALIZED (
     SELECT id FROM external_full_snapshots WHERE state<>'failed' ORDER BY created_at DESC,id DESC LIMIT 1
   ), item_status AS (
     SELECT i.replay_id,CASE
@@ -396,18 +434,24 @@ async function replayStatusInTransaction(tx:PoolClient,id:string) {
       WHEN w.source IS NULL THEN 'unresolved_no_work'
       ELSE i.state
     END AS state
-    FROM external_full_admission_replay_items i JOIN external_full_admission_replays r ON r.id=i.replay_id
-    JOIN external_full_events denial ON denial.event_id=i.event_id
+    FROM replay_rows i JOIN replay_plan r ON r.id=i.replay_id
+    JOIN LATERAL (SELECT operation,event_id,business_at FROM external_full_events e WHERE e.event_id=i.event_id LIMIT 1) denial ON true
     LEFT JOIN current ON true
-    LEFT JOIN external_full_members m ON m.source=i.source AND m.external_id=i.external_id
-    LEFT JOIN external_full_work w ON w.source=i.source AND w.external_id=i.external_id
-      AND w.generation=i.detail_generation AND w.kind='detail'
+    LEFT JOIN LATERAL (
+      SELECT state,event_order,business_at,desired_generation FROM external_full_members m
+      WHERE i.state='scheduled' AND (m.source,m.external_id)=(i.source,i.external_id) LIMIT 1
+    ) m ON true
+    LEFT JOIN LATERAL (
+      SELECT source,attempts,last_error_code FROM external_full_work w
+      WHERE i.state='scheduled' AND (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
+        AND w.generation=i.detail_generation LIMIT 1
+    ) w ON true
     WHERE i.replay_id=$1
   ) SELECT r.id,r.snapshot_id AS "snapshotId",r.target_rows::int AS "targetRows",
     r.state,r.coverage-'sequence'-'aliasReview' AS coverage,coalesce((SELECT jsonb_object_agg(item.state,item.count) FROM (
       SELECT state,count(*)::int FROM item_status GROUP BY state
     ) item),'{}') AS items
-    FROM external_full_admission_replays r WHERE r.id=$1`,[id]);
+    FROM replay_plan r`,[id]);
   if(!result.rows[0])throw new FullSyncError('SYNC_REPLAY_NOT_FOUND');
   const status=result.rows[0];
   status.complete=status.state==='finished'&&status.targetRows===null&&await replayComplete(tx,id);
@@ -578,17 +622,18 @@ export async function prepareAdmissionReplay(db:Database,actor:Actor,request:Adm
 }
 
 export async function stageAuditedReplayBatch(tx:PoolClient,snapshot:Snapshot,planId:string) {
-  const {rows:[plan]}=await tx.query(`SELECT r.coverage,r.request_hash,r.capacity_receipt,
+  const {rows:[plan]}=await tx.query(`WITH ${replayLedger('r.id=$1')}
+    SELECT r.coverage,r.request_hash,r.capacity_receipt,
     w.account,w.account_checked_at,w.account_reserved_ids,w.bulk_ids,clock_timestamp() AS checked_now,
     to_char(w.bulk_day,'YYYY-MM-DD') AS quota_day,
-    (SELECT count(*)::int FROM external_full_admission_replay_items WHERE replay_id=r.id) AS staged,
+    (SELECT count(*)::int FROM replay_rows) AS staged,
     ${replayInputSettledSql('w')}
       AND w.last_capacity_sample=10000 AND w.capacity_estimate->'allowed'='true'::jsonb AS settled,
-    EXISTS(SELECT FROM external_full_admission_replay_items WHERE replay_id=r.id AND state IN ('pending','scheduled')) AS busy,
-    EXISTS(SELECT FROM external_full_admission_replay_items i WHERE i.replay_id=r.id AND ${replayFailureSql('i')}) AS failed,
+    EXISTS(SELECT FROM replay_rows WHERE state IN ('pending','scheduled')) AS busy,
+    ${blockedReplay('$2')} AS failed,
     coalesce(a.admission_limit,(w.capacity_estimate->>'targetRows')::bigint)-a.admitted_count AS slots
-    FROM external_full_admission_replays r CROSS JOIN external_full_sync w CROSS JOIN external_formal_admission_state a
-    WHERE r.id=$1 AND w.id=1 AND a.id=1`,[planId]);
+    FROM replay_plan r CROSS JOIN external_full_sync w CROSS JOIN external_formal_admission_state a
+    WHERE w.id=1 AND a.id=1`,[planId,unconfirmed]);
   if(!plan||plan.busy||plan.failed||!plan.settled)return false;
   const {sequence,cursor,deltaOnly,admitted,priorLimit,accountAt,csv}=plan.coverage;
   if(!Array.isArray(sequence)||sequence.length!==deltaOnly||sequence.length>maxAuditedReplayEvents||
@@ -717,15 +762,16 @@ export async function pinAliasReview(tx:PoolClient,planId:string,eventId:string,
 // These observations may justify isolation only. Never restore a job or
 // treat them as a newly verified publication.
 export async function reviewArchivedAlias(tx:PoolClient,planId:string,snapshotId:string){
-  const {rows:[item]}=await tx.query(`SELECT i.event_id::text,i.source,i.external_id,i.processed_at,r.created_at,
-    (${recoverySlot('r','i','true')} AND r.coverage->>'cursor'='200') AS recoverable
-    FROM external_full_admission_replays r JOIN external_full_admission_replay_items i ON i.replay_id=r.id
-    WHERE r.id=$1 AND r.target_rows IS NULL AND i.state='unresolved_unverified'
+  const {rows:[item]}=await tx.query(`WITH ${replayLedger('r.id=$1')}
+    SELECT i.event_id::text,i.source,i.external_id,i.processed_at,r.created_at,
+    (${recoverySlot('r','i','true',true)} AND r.coverage->>'cursor'='200') AS recoverable
+    FROM replay_plan r JOIN replay_rows i ON i.replay_id=r.id
+    WHERE r.target_rows IS NULL AND i.state='unresolved_unverified'
       AND EXISTS(SELECT FROM external_full_sync w WHERE w.id=1 AND ${completedInputSql('w')})
       AND i.placeholder_created AND i.detail_generation=1 AND i.processed_at IS NOT NULL
-      AND NOT (coalesce(r.coverage->'aliasReview','{}') ? i.event_id::text)
-      AND NOT EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id)=(i.source,i.external_id))
-      AND NOT EXISTS(SELECT FROM external_full_members m WHERE (m.source,m.external_id)=(i.source,i.external_id))
+      AND i.receipt IS NULL AND (r.reviews IS NULL OR jsonb_typeof(r.reviews)='object')
+      AND (SELECT NOT EXISTS(SELECT FROM external_full_work w WHERE (w.source,w.external_id)=(i.source,i.external_id))
+        AND NOT EXISTS(SELECT FROM external_full_members m WHERE (m.source,m.external_id)=(i.source,i.external_id)))
     ORDER BY i.event_id LIMIT 1`,[planId]);
   if(!item||!await physicalCleanupAllowed(tx))return;
   const [eligible]=await eligibleReplayEvents(tx,snapshotId,[item.event_id],planId);
@@ -770,21 +816,12 @@ export async function readAuditedReplayJobs(tx:PoolClient,limit:number) {
   // Only the current slice may drive work/member lookups. Keep those probes
   // correlated even when the planner expects many unrelated detail jobs.
   return (await tx.query<import('./detail-lanes.js').DetailCandidate>(`
-    WITH eligible_replay AS MATERIALIZED (
-      SELECT r.id FROM external_full_admission_replays r
-      WHERE r.state IN ('pending','scheduled') AND (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit})
-        AND (SELECT 1 FROM external_full_admission_replay_items x
-          LEFT JOIN LATERAL (
-            SELECT d.last_error_code FROM external_full_work d
-            WHERE (d.source,d.external_id,d.kind)=(x.source,x.external_id,'detail')
-              AND d.generation=x.detail_generation AND d.last_error_code=$1
-            LIMIT 1
-          ) d ON true
-          WHERE x.replay_id=r.id AND (${replayFailureSql('x')} OR d.last_error_code=$1)
-          LIMIT 1) IS NULL
+    WITH ${replayLedger(`r.state IN ('pending','scheduled') AND (r.target_rows IS NULL OR r.target_rows=${auditedReplayLimit})`)},
+    eligible_replay AS MATERIALIZED (
+      SELECT r.id FROM replay_plan r WHERE NOT ${blockedReplay('$1')}
     ), scheduled AS MATERIALIZED (
       SELECT i.replay_id,i.event_id,i.source,i.external_id,i.detail_generation
-      FROM external_full_admission_replay_items i
+      FROM replay_rows i
       WHERE i.replay_id=(SELECT id FROM eligible_replay) AND i.state='scheduled'
       ORDER BY i.event_id LIMIT ${ADMISSION_REPLAY_BATCH+1}
     )
@@ -809,18 +846,16 @@ export async function readAuditedReplayJobs(tx:PoolClient,limit:number) {
  * release it. An ambiguous response stays blocked across worker restarts. */
 export async function markAuditedReplayRequest(tx:PoolClient,planId:string,ids:string[],locale:string,source:Source) {
   const {rows:[gate]}=await tx.query(`
+    WITH ${replayLedger('r.id=$1')}
     SELECT w.account,w.account_checked_at,w.account_reserved_ids,w.bulk_ids,clock_timestamp() AS checked_now,
       to_char(w.bulk_day,'YYYY-MM-DD') AS quota_day,r.coverage->>'accountAt' AS account_at,
       r.coverage->>'quotaBasis'='account-holder-business-no-daily-limit' AND r.coverage->>'reference'='INV-1228' AS confirmed
-    FROM external_full_sync w CROSS JOIN external_full_admission_replays r
-    WHERE r.id=$1 AND coalesce(r.coverage->>'supplementSource','che168')=$3
+    FROM external_full_sync w CROSS JOIN replay_plan r
+    WHERE coalesce(r.source_filter,'che168')=$3
       AND r.state IN ('pending','scheduled') AND w.id=1 AND w.enabled AND NOT w.paused
       AND w.account->>'plan'=r.coverage->>'accountPlan' AND w.account->>'product'=r.coverage->>'accountProduct'
       AND NOT w.disk_paused AND NOT w.capacity_pending AND ${replayInputSettledSql('w')}
-      AND NOT EXISTS(SELECT FROM external_full_admission_replay_items i
-        LEFT JOIN external_full_work d ON (d.source,d.external_id,d.kind)=(i.source,i.external_id,'detail')
-          AND d.generation=i.detail_generation
-        WHERE i.replay_id=r.id AND (${replayFailureSql('i')} OR d.last_error_code=$2))`,[planId,unconfirmed,source]);
+      AND NOT ${blockedReplay('$2')}`,[planId,unconfirmed,source]);
   if(!gate||!replayQuotaAvailable(gate,Number(gate.account_at),ids.length,gate.confirmed,source)||!await physicalCleanupAllowed(tx))return false;
   const marked=await tx.query(`UPDATE external_full_work d SET last_error_code=$2
     FROM external_full_admission_replay_items i WHERE i.replay_id=$1 AND i.state='scheduled' AND i.source=$5

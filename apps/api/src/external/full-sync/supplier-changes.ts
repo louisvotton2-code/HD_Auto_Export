@@ -73,9 +73,11 @@ export const pendingNewPageSql=`WITH page AS MATERIALIZED (
   false AS admitted,false AS at_limit,false AS urgent
  FROM (SELECT *,event_id AS event_order,'chinacarapi:'||source||':'||external_id AS canonical_id
    FROM page WHERE source_type='new' AND operation='upsert') m
- WHERE NOT EXISTS (SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))
+ -- Keep the identity tests correlated to each row of the bounded page.
+ -- Pulling the anti-joins up can scan the full membership and archive tables.
+ WHERE (SELECT NOT EXISTS (SELECT FROM external_formal_admissions a WHERE (a.source,a.external_id)=(m.source,m.external_id))
    AND NOT EXISTS (SELECT FROM external_full_members prev WHERE (prev.source,prev.external_id)=(m.source,m.external_id))
-   AND ${firstListingSql}
+   AND ${firstListingSql})
  ORDER BY event_id LIMIT 100
 )
 SELECT (SELECT max(event_id)::text FROM page) AS tail,

@@ -22,8 +22,8 @@ import {recordReceiveObservation,recordDetailTiming,recordWithdrawalTiming,super
 import {FullSyncClient} from './client.js';
 import {applyFullSource,ensureMember,bindAlias,lockMember,parseAlias} from './apply.js';
 import {ADMISSION_REPLAY_BATCH, auditedReplayLimit, checkScheduledReplayDetail, currentReplaySnapshot, eligibleReplayEvents,
- readAuditedReplayJobs,markAuditedReplayRequest,stageAuditedReplayBatch,pinAliasReview,reviewArchivedAlias,replayComplete,replayFailureSql,unconfirmed} from './admission-replay.js';
-import {observeMaterialization,type DetailMaterializationObserver} from './materialization-log.js';
+ readAuditedReplayJobs,markAuditedReplayRequest,stageAuditedReplayBatch,pinAliasReview,reviewArchivedAlias,replayComplete,replayBlocked,unconfirmed} from './admission-replay.js';
+import {observeMaterialization,type DetailMaterializationObserver,type ReplayReadStage} from './materialization-log.js';
 import {readDeltaPolicy} from './delta-policy.js';
 import {findDeltaAuditDetails,scanDeltaSnapshotChunk,type QueuedDetail} from './delta-census.js';
 import {archivedPriceLoanSql,detailLaneBatchSize,duePricePressureSql,newerPendingDetailEvent,readReservedDetailPage,type DetailCandidate,type DetailPageCursor,type ReservedDetailLane} from './detail-lanes.js';
@@ -113,6 +113,31 @@ export class FullSyncWorker{
   private readonly projectedPeakPausePercent:ProjectedPeakPausePercent=heavyWorkPausePercent,
   private readonly drainReplayId?:string){}
  get tickPhase(){return this.phase;}
+ // At most one event per measured phase per tick. No IDs, payloads or SQL.
+ private readonly observedReads=new Set<ReplayReadStage>();
+ private async measureRead<T>(stage:ReplayReadStage,operation:()=>Promise<T>){
+  const started=performance.now();
+  const emit=(result:'ok'|'empty'|'failed',databaseCode:ReturnType<typeof classifyCapacityFailure>['code']|null)=>{
+   const elapsedMs=Math.round((performance.now()-started)*10)/10;
+   if(!this.materializationObserver||this.observedReads.has(stage))return;
+   if(result!=='failed'&&elapsedMs<100&&stage!=='replay_selector'&&stage!=='replay_send_gate')return;
+   this.observedReads.add(stage);
+   try{this.materializationObserver({event:'external.full_sync.replay_read',workerFence:this.fence,stage,elapsedMs,result,databaseCode});}
+   catch{/* Observation cannot affect an approval or the worker. */}
+  };
+  try{
+   const value=await operation();
+   const skipped=value===false||value===null||Array.isArray(value)&&!value.length||
+    (typeof value==='object'&&value!==null&&
+      (('jobs' in value&&Array.isArray(value.jobs)&&!value.jobs.length)||
+       ('canApply' in value&&'stillCurrent' in value&&(!value.canApply||!value.stillCurrent))));
+   emit(skipped?'empty':'ok',null);
+   return value;
+  }catch(error){
+   emit('failed',classifyCapacityFailure(error).code);
+   throw error;
+  }
+ }
  /** One dedicated connection owns the process lease; pool's remaining connection executes short transactions. */
  async acquire(){
   if(!await formalAdmissionInstalled(this.db.pool))throw new FullSyncError('SYNC_ADMISSION_MIGRATION_REQUIRED');
@@ -295,7 +320,8 @@ export class FullSyncWorker{
  async applyEvents(withdrawOnly=false){
   await this.alive();
   if(this.newOnly&&(withdrawOnly||!await this.completedInput()))return 0;
-  const page=this.newOnly?(await this.db.pool.query(pendingNewPageSql,[this.afterNewEvent])).rows[0]:undefined;
+  const page=this.newOnly?await this.measureRead('pending_new_page',async()=>
+   (await this.db.pool.query(pendingNewPageSql,[this.afterNewEvent])).rows[0]):undefined;
   if(page)this.afterNewEvent=page.jobs.length===100?page.jobs.at(-1).event_id:page.tail??'0';
   // Withdrawal checks run between detail and report batches. Ranking the
   // withdrawal lane needs only admission identity, never the public catalogue.
@@ -408,22 +434,26 @@ export class FullSyncWorker{
   const pending=await this.transaction(async tx=>{
    await tx.query('SELECT pg_advisory_xact_lock(78291332)');
    const snapshot=await currentReplaySnapshot(tx);
-   const plan=(await tx.query(`SELECT r.*,a.admission_limit IS NOT DISTINCT FROM r.target_rows AS ceiling_matches FROM external_full_admission_replays r
+   const plan=(await tx.query(`SELECT r.id,r.target_rows,r.snapshot_id,r.csv_sha256,
+    a.admission_limit IS NOT DISTINCT FROM r.target_rows AS ceiling_matches FROM external_full_admission_replays r
     CROSS JOIN external_formal_admission_state a WHERE r.id=$1 AND a.id=1 FOR UPDATE OF r`,[prepared.id])).rows[0]!;
    const scopeCurrent=snapshot?.active&&snapshot.id===plan.snapshot_id&&snapshot.sha256===plan.csv_sha256
     &&snapshot.target===(plan.target_rows===null?null:Number(plan.target_rows))&&plan.ceiling_matches;
-   const stopped=(await tx.query(`SELECT i.*,i.detail_generation::text AS generation,
+   const stopped=await this.measureRead('replay_reconcile',async()=>(await tx.query(`SELECT i.*,i.detail_generation::text AS generation,
      CASE WHEN w.attempts>=5 AND w.last_error_code='SYNC_DETAIL_NOT_FOUND' THEN 'unresolved_not_found'
           WHEN w.attempts>=5 AND w.last_error_code='SYNC_REPLAY_STATUS_UNVERIFIED' THEN 'unresolved_unverified'
           WHEN w.attempts>=5 THEN 'retry_limit'
           WHEN w.source IS NULL THEN 'unresolved_no_work' ELSE 'superseded' END AS outcome
      FROM external_full_admission_replay_items i
-     LEFT JOIN external_full_work w ON w.source=i.source AND w.external_id=i.external_id
-       AND w.kind='detail' AND w.generation=i.detail_generation
+     LEFT JOIN LATERAL (
+       SELECT source,attempts,last_error_code FROM external_full_work w
+       WHERE (w.source,w.external_id,w.kind)=(i.source,i.external_id,'detail')
+        AND w.generation=i.detail_generation LIMIT 1
+     ) w ON true
      WHERE i.replay_id=$1 AND i.state='scheduled'
        AND ($2=false OR NOT EXISTS (SELECT 1 FROM external_full_admission_replay_reservations r
          WHERE r.replay_id=i.replay_id AND r.event_id=i.event_id))
-     ORDER BY i.event_id LIMIT $3`,[prepared.id,Boolean(scopeCurrent),ADMISSION_REPLAY_BATCH])).rows;
+     ORDER BY i.event_id LIMIT $3`,[prepared.id,Boolean(scopeCurrent),ADMISSION_REPLAY_BATCH])).rows);
    for(const item of stopped)await retireReplayDetail(tx,item,item.source,item.external_id,item.generation,scopeCurrent?item.outcome:'superseded');
    if(!scopeCurrent){
     await tx.query("UPDATE external_full_admission_replay_items SET state='superseded',processed_at=clock_timestamp() WHERE replay_id=$1 AND state='pending'",[prepared.id]);
@@ -432,19 +462,20 @@ export class FullSyncWorker{
     return false;
    }
    if(prepared.state!=='pending'){
-    if(this.newOnly&&plan.target_rows===null&&snapshot)await reviewArchivedAlias(tx,plan.id,snapshot.id);
+    if(this.newOnly&&plan.target_rows===null&&snapshot)
+     await this.measureRead('replay_history',()=>reviewArchivedAlias(tx,plan.id,snapshot.id));
     if(plan.target_rows===null)await finishReplayPlan(tx,plan.id);
     return false;
    }
    // Reconcile scheduled jobs first. Only the next slice waits for the
    // operator's durable hold; a restart after that control resumes the grant.
    if(!this.newOnly&&prepared.id===this.drainReplayId)return false;
-   if(this.newOnly&&plan.target_rows===null&&snapshot)await reviewArchivedAlias(tx,plan.id,snapshot.id);
+   if(this.newOnly&&plan.target_rows===null&&snapshot)
+    await this.measureRead('replay_history',()=>reviewArchivedAlias(tx,plan.id,snapshot.id));
    // Do not repeat the expensive capacity check while a previous slice is
    // still in flight or requires reconciliation.
    if((plan.target_rows===null||Number(plan.target_rows)===auditedReplayLimit)&&
-      (await tx.query(`SELECT 1 FROM external_full_admission_replay_items i JOIN external_full_admission_replays r ON r.id=i.replay_id
-        WHERE i.replay_id=$1 AND (i.state IN ('pending','scheduled') OR ${replayFailureSql('i')}) LIMIT 1`,[plan.id])).rowCount)
+    !await this.measureRead('replay_blocked',async()=>!await replayBlocked(tx,plan.id)))
      return false;
    return true;
   });
@@ -466,11 +497,13 @@ export class FullSyncWorker{
     return 0;
    }
    if(!canAdmit||!await physicalCleanupAllowed(tx))return 0;
-   if((plan.target_rows===null||plan.target_rows===auditedReplayLimit)&&!await stageAuditedReplayBatch(tx,snapshot,plan.id))return 0;
+   if((plan.target_rows===null||plan.target_rows===auditedReplayLimit)&&
+     !await this.measureRead('replay_stage',()=>stageAuditedReplayBatch(tx,snapshot,plan.id)))return 0;
    const requested=(await tx.query<{event_id:string;source:Source;external_id:string}>(`SELECT event_id::text,source,external_id
      FROM external_full_admission_replay_items WHERE replay_id=$1 AND state='pending' ORDER BY event_id LIMIT $2`,
     [plan.id,ADMISSION_REPLAY_BATCH])).rows;
-   const events=new Map((await eligibleReplayEvents(tx,snapshot.id,requested.map(row=>row.event_id),plan.id)).map(event=>[event.event_id,event]));
+   const eligible=await this.measureRead('replay_next_slice',()=>eligibleReplayEvents(tx,snapshot.id,requested.map(row=>row.event_id),plan.id));
+   const events=new Map(eligible.map(event=>[event.event_id,event]));
    let scheduled=0;
    // Serialize temporary work and permanent allocations under the same ledger lock.
    await tx.query('SELECT 1 FROM external_formal_admission_state WHERE id=1 FOR UPDATE');
@@ -780,7 +813,7 @@ export class FullSyncWorker{
    try{
     const jobs=await this.db.transaction(async tx=>{
      await tx.query("SET LOCAL statement_timeout='250ms'");
-     return readAuditedReplayJobs(tx,Math.min(detailLaneBatchSize,remaining));
+     return this.measureRead('replay_selector',()=>readAuditedReplayJobs(tx,Math.min(detailLaneBatchSize,remaining)));
     });
     if(jobs.length)return {jobs,advance:()=>{}};
    }catch(error){
@@ -913,7 +946,7 @@ export class FullSyncWorker{
    if(!job.replay_id){jobs.push(job);continue;}
    const usable=await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-    const item=await checkScheduledReplayDetail(tx,job.source,job.external_id,String(job.generation));
+    const item=await this.measureRead('replay_eligibility',()=>checkScheduledReplayDetail(tx,job.source,job.external_id,String(job.generation)));
     if(item&&!item.stillCurrent)await retireReplayDetail(tx,item,job.source,job.external_id,String(job.generation));
     if(item?.audited&&!(reserved&&lane==='new'&&turn%16===3))return false;
     if(item?.audited&&item.stillCurrent&&item.canApply)auditedJobs.add(job);
@@ -950,7 +983,7 @@ export class FullSyncWorker{
    if(wanted.some(job=>job.replay_id))await this.heavy();
    if(auditedJobs.size&&!await this.transaction(async tx=>{
     await tx.query('SELECT pg_advisory_xact_lock(78291332)');
-    return markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale,source);
+    return this.measureRead('replay_send_gate',()=>markAuditedReplayRequest(tx,wanted[0]!.replay_id!,wanted.map(job=>job.external_id),locale,source));
    }))return 0;
    const outstanding=new Map<string,DetailJobKey>(wanted.map(job=>[job.external_id,job]));
    let receiving=true,archiveJob:DetailJobKey|undefined;
@@ -1504,6 +1537,7 @@ export class FullSyncWorker{
   return 1;
  }
  async tick(){
+  this.observedReads.clear();
   this.phase='startup';
   await this.alive();await mkdir(this.directory,{recursive:true,mode:0o700});const s=await this.state();if(!s.enabled)return;
   try{
