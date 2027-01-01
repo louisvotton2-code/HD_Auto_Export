@@ -9,7 +9,12 @@ export type DetailWriteStage=FormalWriteStage|'source_heads'|'load_source_docume
 type Stage=DetailWriteStage|'lock_job'|'load_pending_refs'|'first_eligibility'|'prepare_member'|'finish_job'|'commit';
 type Result='applied'|'skipped'|'failed';
 type Breakdown=Partial<Record<Stage,number>>;
+export type ReplayReadStage='pending_new_page'|'replay_selector'|'replay_eligibility'|'replay_send_gate'|
+ 'replay_stage'|'replay_history'|'replay_blocked'|'replay_reconcile'|'replay_next_slice';
 export type DetailMaterializationObservation={
+ event:'external.full_sync.replay_read';workerFence:string|null;stage:ReplayReadStage;
+ elapsedMs:number;result:'ok'|'empty'|'failed';databaseCode:CapacityFailureCode|null;
+}|{
  event:'external.full_sync.materialization_slice';workerFence:string|null;elapsedMs:number;
  prepared:number;attempted:number;applied:number;failed:number;stop:'complete'|'budget'|'withdrawals'|'statement_timeout'|'error';
  stageMs:Breakdown;readyPricePrefix?:true;reservedLane?:ObservedDetailLane;
