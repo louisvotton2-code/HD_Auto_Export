@@ -61,13 +61,15 @@ export function replayFirstListingSql(event:'e'|'denial'|'i'){
    WHERE ${firstListingSql}))`;
 }
 
-// Use the pending index in bounded physical pages, before filtering by type.
+// Match both keys of external_full_event_pending. IS FALSE keeps the boolean
+// expression indexable; "= false" can become an operation <> 'withdraw' filter.
+// The first sort key is constant for these rows, so event order is unchanged.
 // The in-process cursor is only a scan hint. Unapplied rows remain durable and
 // the scan wraps, including after a restart or a transient capacity refusal.
 export const pendingNewPageSql=`WITH page AS MATERIALIZED (
  SELECT event_id,source,external_id,operation,source_type,business_at
- FROM external_full_events WHERE applied_at IS NULL AND (operation='withdraw')=false
-  AND event_id>$1::numeric ORDER BY event_id LIMIT 1000
+ FROM external_full_events WHERE applied_at IS NULL AND (operation='withdraw') IS FALSE
+  AND event_id>$1::numeric ORDER BY (operation='withdraw') DESC,event_id LIMIT 1000
 ), candidates AS MATERIALIZED (
  SELECT m.event_id,m.source,m.external_id,m.operation,m.business_at,
   false AS admitted,false AS at_limit,false AS urgent
